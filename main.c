@@ -35,6 +35,106 @@ static void rebuild_hashgrid(HashGrid *hashgrid, Swarm *swarm) {
     }
 }
 
+// Inner surface of the pour. Extra copies are offset outward so a soft contact
+// and a discrete step cannot walk through the shell.
+static const float MOUTH_X0 = 28.0f;
+static const float MOUTH_X1 = 772.0f;
+static const float MOUTH_Y = 158.0f;
+static const float THROAT_X0 = 368.0f;
+static const float THROAT_X1 = 432.0f;
+static const float THROAT_Y = 392.0f;
+static const float NECK_Y = 468.0f;
+static const float CUP_X0 = 160.0f;
+static const float CUP_X1 = 640.0f;
+static const float CUP_Y0 = 430.0f;
+static const float CUP_Y1 = 520.0f;
+static const int SIDE_LAYERS = 16;
+static const int FLOOR_LAYERS = 48;
+static const float LAYER_GAP = 1.0f;
+static const float LAYER_EXTEND = 10.0f;
+static const float SPAWN_X0 = 64.0f;
+static const float SPAWN_X1 = 736.0f;
+static const float SPAWN_Y0 = 32.0f;
+static const float SPAWN_Y1 = 150.0f;
+
+static void add_layers(Walls *walls, float x1, float y1, float x2, float y2,
+                       float ix, float iy, int layers, float spacing, float extend) {
+    float dx = x2 - x1;
+    float dy = y2 - y1;
+    float len = sqrtf(dx * dx + dy * dy);
+    if (len < 1e-3f) return;
+    float ux = dx / len;
+    float uy = dy / len;
+    x1 -= ux * extend;
+    y1 -= uy * extend;
+    x2 += ux * extend;
+    y2 += uy * extend;
+    float nx = -uy;
+    float ny = ux;
+    float mx = 0.5f * (x1 + x2);
+    float my = 0.5f * (y1 + y2);
+    if (nx * (ix - mx) + ny * (iy - my) > 0.0f) {
+        nx = -nx;
+        ny = -ny;
+    }
+    for (int i = 0; i < layers; i++) {
+        float o = (float)i * spacing;
+        walls_add(walls, x1 + nx * o, y1 + ny * o, x2 + nx * o, y2 + ny * o);
+    }
+}
+
+static void build_funnel(Walls *walls) {
+    const float ix = 400.0f;
+    const float iy = 470.0f;
+    add_layers(walls, MOUTH_X0, MOUTH_Y, THROAT_X0, THROAT_Y, ix, iy, SIDE_LAYERS, LAYER_GAP, LAYER_EXTEND);
+    add_layers(walls, MOUTH_X1, MOUTH_Y, THROAT_X1, THROAT_Y, ix, iy, SIDE_LAYERS, LAYER_GAP, LAYER_EXTEND);
+    add_layers(walls, THROAT_X0, THROAT_Y, THROAT_X0, NECK_Y, ix, iy, SIDE_LAYERS, LAYER_GAP, LAYER_EXTEND);
+    add_layers(walls, THROAT_X1, THROAT_Y, THROAT_X1, NECK_Y, ix, iy, SIDE_LAYERS, LAYER_GAP, LAYER_EXTEND);
+    add_layers(walls, CUP_X0, CUP_Y0, CUP_X0, CUP_Y1 + 70.0f, ix, iy, SIDE_LAYERS, LAYER_GAP, LAYER_EXTEND);
+    add_layers(walls, CUP_X1, CUP_Y0, CUP_X1, CUP_Y1 + 70.0f, ix, iy, SIDE_LAYERS, LAYER_GAP, LAYER_EXTEND);
+    add_layers(walls, 8.0f, CUP_Y1, 792.0f, CUP_Y1, ix, iy, FLOOR_LAYERS, LAYER_GAP, 0.0f);
+}
+
+static const size_t POUR_AGENTS = 2400;
+
+static size_t spawn_pour(Swarm *swarm, float radius, size_t limit) {
+    float min_gap = radius * 2.0f + 0.6f;
+    float width = SPAWN_X1 - SPAWN_X0;
+    float height = SPAWN_Y1 - SPAWN_Y0;
+    int max_cols = (int)(width / min_gap);
+    int max_rows = (int)(height / min_gap);
+    if (max_cols < 1) max_cols = 1;
+    if (max_rows < 1) max_rows = 1;
+    size_t fit = (size_t)max_cols * (size_t)max_rows;
+    if (limit == 0 || limit > fit) limit = fit;
+
+    float aspect = width / height;
+    int rows = (int)sqrtf((float)limit / aspect);
+    if (rows < 1) rows = 1;
+    if (rows > max_rows) rows = max_rows;
+    int cols = (int)((limit + (size_t)rows - 1) / (size_t)rows);
+    if (cols > max_cols) cols = max_cols;
+    float step_x = width / (float)cols;
+    float step_y = height / (float)rows;
+    if (step_x < min_gap || step_y < min_gap) {
+        cols = max_cols;
+        rows = max_rows;
+        step_x = width / (float)cols;
+        step_y = height / (float)rows;
+    }
+
+    size_t n = 0;
+    for (int row = 0; row < rows && n < limit; row++) {
+        for (int col = 0; col < cols && n < limit; col++) {
+            float x = SPAWN_X0 + ((float)col + 0.5f) * step_x + randf_range(-0.15f, 0.15f);
+            float y = SPAWN_Y0 + ((float)row + 0.5f) * step_y + randf_range(-0.15f, 0.15f);
+            swarm_add(swarm, radius, x, y, 0.0f, 0.0f, 0.0f, 0.0f);
+            n++;
+        }
+    }
+    return n;
+}
+
 int main(void) {
     SDL_Window *window = NULL;
     SDL_Renderer *renderer = NULL;
@@ -46,10 +146,20 @@ int main(void) {
     HashGrid *hashgrid = NULL;
     Swarm *swarm = NULL;
     Walls *walls = NULL;
+    FILE *perf_csv = NULL;
     bool curr_keys[SDL_NUM_SCANCODES] = {0};
     bool prev_keys[SDL_NUM_SCANCODES] = {0};
-    bool show_debug = false || DEBUG;
+    bool show_debug = false;
     int rc = 1;
+    uint32_t perf_frames = 0;
+    uint32_t perf_stat_frames = 0;
+    uint32_t perf_max_substeps = 0;
+    double perf_sum_fps = 0.0;
+    double perf_sum_dt_ms = 0.0;
+    double perf_sum_substeps = 0.0;
+    float perf_min_fps = 1.0e9f;
+    float perf_max_frame_ms = 0.0f;
+    uint32_t perf_start_ms = 0;
 
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         SDL_Log("SDL_Init failed: %s", SDL_GetError());
@@ -78,9 +188,12 @@ int main(void) {
         goto cleanup;
     }
 
+    Uint32 renderer_flags = SDL_RENDERER_ACCELERATED;
+    const char *novsync = getenv("SWARM_NOVSYNC");
+    if (!(novsync && novsync[0] == '1')) renderer_flags |= SDL_RENDERER_PRESENTVSYNC;
     renderer = SDL_CreateRenderer(
         window, -1,
-        SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC
+        renderer_flags
         // SDL_RENDERER_SOFTWARE
     );
     if (!renderer) {
@@ -95,26 +208,22 @@ int main(void) {
     glyphatlas = glyphatlas_create(renderer, font, (uint16_t)33, (uint16_t)126);
     circleatlas = circleatlas_create(renderer, 254);
     hashgrid = hashgrid_create(16384, 256, CELL_DIM);
-    swarm = swarm_create(16);
-    walls = walls_create(64);
-    if (!world_camera || !screen_camera || !glyphatlas || !circleatlas || !hashgrid || !swarm || !walls) {
+    walls = walls_create(256);
+    if (!world_camera || !screen_camera || !glyphatlas || !circleatlas || !hashgrid || !walls) {
         fprintf(stderr, "Failed to create model\n");
         goto cleanup;
     }
+    build_funnel(walls);
 
-    // Initialize
-    for (size_t i = 0; i < swarm->capacity; ++i) {
-        swarm_add(
-            swarm,
-            i < (int)(swarm->capacity * 0.9) ? randf_range(1.0f, 5.0f) : randf_range(5.0f, AGENT_RADIUS_MAX),  // r
-            randf_range(10, WIN_WIDTH-10),
-            randf_range(10, WIN_HEIGHT-10),
-            randf_range(-80.0f, 80.0f),  // vx
-            randf_range(-80.0f, 80.0f),  // vy
-            0,  // ax
-            0   // ay
-        );
+    size_t pour_limit = POUR_AGENTS;
+    const char *count_env = getenv("SWARM_COUNT");
+    if (count_env && count_env[0]) pour_limit = (size_t)strtoul(count_env, NULL, 10);
+    swarm = swarm_create(pour_limit);
+    if (!swarm) {
+        fprintf(stderr, "Failed to create model\n");
+        goto cleanup;
     }
+    spawn_pour(swarm, AGENT_RADIUS_MAX, pour_limit);
 
     for (size_t i = 0; i < swarm->count; ++i) {
         if (swarm->r[i] * 2.0f > CELL_DIM) {
@@ -124,7 +233,15 @@ int main(void) {
         }
     }
 
-    walls_add(walls, 100, 200, 50, 50);
+    const char *log_path = getenv("SWARM_LOG");
+    if (log_path && log_path[0]) {
+        perf_csv = fopen(log_path, "w");
+        if (!perf_csv) fprintf(stderr, "Failed to open perf log %s\n", log_path);
+        else fprintf(perf_csv, "frame,t_ms,dt_ms,fps,substeps,warmup\n");
+    }
+    float run_seconds = 0.0f;
+    const char *seconds_env = getenv("SWARM_SECONDS");
+    if (seconds_env && seconds_env[0]) run_seconds = strtof(seconds_env, NULL);
 
     // Helbing social force model (contact forces).
     // Cutoff is the cell size, which is at least the widest pair, so a 3x3 query cannot miss an overlap.
@@ -178,8 +295,10 @@ int main(void) {
         // Membership has to match the positions this substep reads. Rebuild again after integrating.
         accumulator += frame_second * PHYSICS_SPEEDUP;
         rebuild_hashgrid(hashgrid, swarm);
+        uint32_t substeps = 0;
         while (accumulator >= PHYSICS_DT) {
             accumulator -= PHYSICS_DT;
+            substeps++;
             for (size_t a = 0; a < swarm->count; ++a) {
                 int32_t cx = cell_coord(hashgrid->cell_dim, swarm->x[a]);
                 int32_t cy = cell_coord(hashgrid->cell_dim, swarm->y[a]);
@@ -200,6 +319,7 @@ int main(void) {
             }
 
             for (size_t a = 0; a < swarm->count; ++a) {
+                swarm->ay[a] += GRAVITY;
                 swarm->vx[a] += swarm->ax[a] * PHYSICS_DT;
                 swarm->vy[a] += swarm->ay[a] * PHYSICS_DT;
                 swarm->x[a]  += swarm->vx[a] * PHYSICS_DT;
@@ -229,10 +349,34 @@ int main(void) {
         for (size_t i = 0; i < swarm->count; ++i) {
             render_circle_float(renderer, world_camera, circleatlas, swarm->r[i], swarm->x[i], swarm->y[i]);
         }
-        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+        SDL_SetRenderDrawColor(renderer, 12, 16, 28, 255);
         for (size_t i = 0; i < walls->count; ++i) {
             render_segment(renderer, world_camera, walls->x1[i], walls->y1[i], walls->x2[i], walls->y2[i]);
         }
+        float fps = frame_tick > 0 ? 1000.0f / (float)frame_tick : 0.0f;
+        char hud[64];
+        snprintf(hud, sizeof(hud), "agents %zu   %.0f fps", swarm->count, fps);
+        render_text_colored(renderer, screen_camera, glyphatlas, hud, 8, 6, 255, 255, 255);
+
+        if (perf_start_ms == 0) perf_start_ms = this_tick;
+        uint32_t elapsed_ms = this_tick - perf_start_ms;
+        int warmup = elapsed_ms < 500;
+        perf_frames++;
+        if (!warmup && frame_tick > 0) {
+            perf_stat_frames++;
+            perf_sum_fps += fps;
+            perf_sum_dt_ms += (double)frame_tick;
+            perf_sum_substeps += (double)substeps;
+            if (fps < perf_min_fps) perf_min_fps = fps;
+            if ((float)frame_tick > perf_max_frame_ms) perf_max_frame_ms = (float)frame_tick;
+            if (substeps > perf_max_substeps) perf_max_substeps = substeps;
+        }
+        if (perf_csv) {
+            fprintf(perf_csv, "%u,%u,%u,%.2f,%u,%d\n",
+                    perf_frames, elapsed_ms, frame_tick, fps, substeps, warmup);
+            fflush(perf_csv);
+        }
+        if (run_seconds > 0.0f && elapsed_ms >= (uint32_t)(run_seconds * 1000.0f)) running = false;
 
         // Debug
         #if DEBUG
@@ -365,6 +509,101 @@ int main(void) {
 
     rc = 0;
 cleanup:
+    if (perf_frames > 0 && swarm) {
+        size_t in_cup = 0, below = 0, above = 0, elsewhere = 0;
+        float bed = CUP_Y1 + (float)(FLOOR_LAYERS - 1) * LAYER_GAP;
+        float side = (float)(SIDE_LAYERS - 1) * LAYER_GAP + 8.0f;
+        for (size_t i = 0; i < swarm->count; ++i) {
+            float x = swarm->x[i];
+            float y = swarm->y[i];
+            if (y > bed + 4.0f) below++;
+            else if (x > CUP_X0 - side && x < CUP_X1 + side && y >= THROAT_Y - 8.0f && y <= bed + 2.0f) in_cup++;
+            else if (y < MOUTH_Y) above++;
+            else elsewhere++;
+        }
+        float mean_fps = perf_stat_frames ? (float)(perf_sum_fps / (double)perf_stat_frames) : 0.0f;
+        float mean_dt = perf_stat_frames ? (float)(perf_sum_dt_ms / (double)perf_stat_frames) : 0.0f;
+        float mean_sub = perf_stat_frames ? (float)(perf_sum_substeps / (double)perf_stat_frames) : 0.0f;
+        float min_fps = perf_stat_frames ? perf_min_fps : 0.0f;
+        int held_60 = perf_stat_frames && min_fps >= 60.0f;
+        FILE *summary = NULL;
+        const char *summary_path = getenv("SWARM_SUMMARY");
+        if (summary_path && summary_path[0]) summary = fopen(summary_path, "w");
+        FILE *outs[2] = {stderr, summary};
+        int nout = summary ? 2 : 1;
+        for (int i = 0; i < nout; i++) {
+            fprintf(outs[i],
+                "agents=%zu\n"
+                "radius=%.2f\n"
+                "gravity=%.2f\n"
+                "physics_dt=%.4f\n"
+                "physics_speedup=%.2f\n"
+                "vsync=%s\n"
+                "cell_dim=%.2f\n"
+                "walls=%zu\n"
+                "side_layers=%d\n"
+                "floor_layers=%d\n"
+                "layer_gap=%.2f\n"
+                "mouth_y=%.1f\n"
+                "throat_x0=%.1f\n"
+                "throat_x1=%.1f\n"
+                "throat_y=%.1f\n"
+                "neck_y=%.1f\n"
+                "cup_x0=%.1f\n"
+                "cup_x1=%.1f\n"
+                "cup_y0=%.1f\n"
+                "cup_y1=%.1f\n"
+                "frames=%u\n"
+                "warmup_ms=500\n"
+                "stat_frames=%u\n"
+                "mean_fps=%.2f\n"
+                "min_fps=%.2f\n"
+                "mean_frame_ms=%.2f\n"
+                "max_frame_ms=%.2f\n"
+                "mean_substeps=%.2f\n"
+                "max_substeps=%u\n"
+                "census_in_beaker=%zu\n"
+                "census_below_floor=%zu\n"
+                "census_above_mouth=%zu\n"
+                "census_elsewhere=%zu\n"
+                "held_60=%s\n",
+                swarm->count,
+                (double)AGENT_RADIUS_MAX,
+                (double)GRAVITY,
+                (double)PHYSICS_DT,
+                (double)PHYSICS_SPEEDUP,
+                (getenv("SWARM_NOVSYNC") && getenv("SWARM_NOVSYNC")[0] == '1') ? "off" : "on",
+                (double)CELL_DIM,
+                walls ? walls->count : 0,
+                SIDE_LAYERS,
+                FLOOR_LAYERS,
+                (double)LAYER_GAP,
+                (double)MOUTH_Y,
+                (double)THROAT_X0,
+                (double)THROAT_X1,
+                (double)THROAT_Y,
+                (double)NECK_Y,
+                (double)CUP_X0,
+                (double)CUP_X1,
+                (double)CUP_Y0,
+                (double)CUP_Y1,
+                perf_frames,
+                perf_stat_frames,
+                mean_fps,
+                min_fps,
+                mean_dt,
+                perf_max_frame_ms,
+                mean_sub,
+                perf_max_substeps,
+                in_cup,
+                below,
+                above,
+                elsewhere,
+                held_60 ? "yes" : "no");
+        }
+        if (summary) fclose(summary);
+    }
+    if (perf_csv) fclose(perf_csv);
     walls_destroy(walls);
     swarm_destroy(swarm);
     hashgrid_destroy(hashgrid);

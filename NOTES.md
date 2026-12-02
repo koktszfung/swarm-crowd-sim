@@ -1,3 +1,9 @@
+# Notes
+
+## Funnel pour
+
+The default scene drops `POUR_AGENTS` (2400) disks of radius `AGENT_RADIUS_MAX` (2) from above a funnel into a beaker. Gravity is `GRAVITY` (10 px/s^2, positive y down). Slopes, the neck, and the cup walls are stacks of the existing circle–segment contact, offset outward by `LAYER_GAP`, because a single segment cannot hold the pile and a step can skip a hairline. The contact coefficients `k`, `c`, and `mu` are unchanged. On this machine, 2400 agents stay above 60 fps with vsync off and the fixed `PHYSICS_DT`; see the run log that accompanies the recording.
+
 # Notes on the d518e51 review
 
 Checked against commit `d518e51` ("walls prototype") of https://github.com/koktszfung/Swarm. Each item below was verified in that snapshot before it was changed.
@@ -40,7 +46,7 @@ Exit and create-failure now share one cleanup path. Failed creates free whatever
 
 Confirmed. `walls_add` stored one segment. The only reader was the `DEBUG_WALLS` cell rasterizer. Physics never loaded `walls`.
 
-The stored data is already a list of segments, which is enough for circle–segment contact. `repel_wall` uses the same `k`, `c`, and `mu` terms as `repel`: distance to the closest point on the segment, spring plus damping along the normal, and the same sliding term. Only the agent accelerates. Each agent tests every segment. That is complete for this list (one segment in the sample, capacity 64) and does not miss a pair the way a half-finished cell rasterizer would. The segment is also stroked in the world view.
+The stored data is already a list of segments, which is enough for circle–segment contact. `repel_wall` uses the same `k`, `c`, and `mu` terms as `repel`: distance to the closest point on the segment, spring plus damping along the normal, and the same sliding term. Only the agent accelerates. Each agent tests every segment. That covered the prototype, which stored one segment. The pour scene uses the same call on a stack of segments, and the segment is stroked in the world view.
 
 The debug rasterizer is unchanged and still does not write the hash. It was only a visualization of cells near the segment, and it is not the collision broad phase.
 

@@ -25,9 +25,11 @@
 #define PHYSICS_SPEEDUP 2.0f
 #define WIN_WIDTH 800
 #define WIN_HEIGHT 600
-#define AGENT_RADIUS_MAX 15.0f
+#define AGENT_RADIUS_MAX 2.0f
 // A 3x3 query only guarantees pairs within one cell. That has to cover two agents.
 #define CELL_DIM (AGENT_RADIUS_MAX * 2.0f)
+// Downward acceleration in px/s^2. Positive y is down. Tuned for the soft contact spring.
+#define GRAVITY 10.0f
 #define CAMERA_SPEED 200.0f
 #define ZOOM_SCALE 2.0f
 #define MIN_SCALE 0.125f
@@ -42,4 +44,4 @@
 #define DEBUG_HASHCELL_COORD 0
 #define DEBUG_SWARM_COORD 0
 #define DEBUG_SWARM_NEIGHBOUR 0
-#define DEBUG_WALLS 1
+#define DEBUG_WALLS 0
