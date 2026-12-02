@@ -26,8 +26,10 @@ Release/
 *.swo
 *.user
 
-# Dependency folders (if not tracked)
-deps/
+# Local dependency drops. Vendored uthash is tracked.
+deps/*
+!deps/uthash.h
+!deps/uthash.LICENSE
 
 # Ignore folder
 backup/

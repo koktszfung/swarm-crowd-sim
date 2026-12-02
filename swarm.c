@@ -1,14 +1,21 @@
 #include "swarm.h"
 
+static bool grow_float_array(float **ptr, size_t count) {
+    float *grown = realloc(*ptr, sizeof(*grown) * count);
+    if (!grown) return false;
+    *ptr = grown;
+    return true;
+}
+
 Swarm* swarm_create(size_t initial_capacity) {
-    Swarm *swarm = malloc(sizeof(*swarm));
-    if (swarm == NULL) {
-        fprintf(stderr, "Failed to allocate memory for Swarm");
+    if (initial_capacity == 0) {
+        fprintf(stderr, "Swarm capacity must not be 0\n");
         return NULL;
     }
 
-    if (initial_capacity == 0) {
-        fprintf(stderr, "Swarm capacity must not be 0");
+    Swarm *swarm = calloc(1, sizeof(*swarm));
+    if (swarm == NULL) {
+        fprintf(stderr, "Failed to allocate memory for Swarm\n");
         return NULL;
     }
 
@@ -20,7 +27,8 @@ Swarm* swarm_create(size_t initial_capacity) {
     swarm->ax = malloc(sizeof(*swarm->ax) * initial_capacity);
     swarm->ay = malloc(sizeof(*swarm->ay) * initial_capacity);
     if (!swarm->r || !swarm->x || !swarm->y || !swarm->vx || !swarm->vy || !swarm->ax || !swarm->ay) {
-        fprintf(stderr, "Failed to allocate memory for Swarm property");
+        fprintf(stderr, "Failed to allocate memory for Swarm property\n");
+        swarm_destroy(swarm);
         return NULL;
     }
     swarm->count = 0;
@@ -29,26 +37,31 @@ Swarm* swarm_create(size_t initial_capacity) {
     return swarm;
 }
 
-void swarm_reserve(Swarm *swarm, size_t extra_capacity) {
-    if (swarm->count + extra_capacity <= swarm->capacity) return;
+bool swarm_reserve(Swarm *swarm, size_t extra_capacity) {
+    if (swarm->count + extra_capacity <= swarm->capacity) return true;
 
     size_t new_capacity = swarm->capacity + extra_capacity;
     if (new_capacity < swarm->capacity * 2) new_capacity = swarm->capacity * 2;  // exponential growth
 
-    swarm->r  = realloc(swarm->r,  sizeof(*swarm->r) * new_capacity);
-    swarm->x  = realloc(swarm->x,  sizeof(*swarm->x) * new_capacity);
-    swarm->y  = realloc(swarm->y,  sizeof(*swarm->y) * new_capacity);
-    swarm->vx = realloc(swarm->vx, sizeof(*swarm->vx) * new_capacity);
-    swarm->vy = realloc(swarm->vy, sizeof(*swarm->vy) * new_capacity);
-    swarm->ax = realloc(swarm->ax, sizeof(*swarm->ax) * new_capacity);
-    swarm->ay = realloc(swarm->ay, sizeof(*swarm->ay) * new_capacity);
+    if (!grow_float_array(&swarm->r, new_capacity) ||
+        !grow_float_array(&swarm->x, new_capacity) ||
+        !grow_float_array(&swarm->y, new_capacity) ||
+        !grow_float_array(&swarm->vx, new_capacity) ||
+        !grow_float_array(&swarm->vy, new_capacity) ||
+        !grow_float_array(&swarm->ax, new_capacity) ||
+        !grow_float_array(&swarm->ay, new_capacity)) {
+        fprintf(stderr, "Failed to grow Swarm\n");
+        return false;
+    }
 
     swarm->capacity = new_capacity;
+    return true;
 }
 
 void swarm_add(Swarm *swarm, float r, float x, float y, float vx, float vy, float ax, float ay) {
-    if (swarm->count == swarm->capacity)
-        swarm_reserve(swarm, swarm->capacity);
+    if (swarm->count == swarm->capacity) {
+        if (!swarm_reserve(swarm, swarm->capacity)) return;
+    }
 
     swarm->r [swarm->count] = r;
     swarm->x [swarm->count] = x;

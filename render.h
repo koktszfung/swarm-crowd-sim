@@ -31,6 +31,7 @@ void render_text_colored(SDL_Renderer* renderer, Camera* camera, GlyphAtlas* gly
 typedef struct {
     SDL_Texture* texture;
     SDL_Rect* rects;
+    size_t idx_min, idx_max; // inclusive range actually packed into rects
     int total_height, total_width;
 } CircleAtlas;
 
@@ -43,3 +44,4 @@ void render_circle_float(SDL_Renderer* renderer, Camera* camera, CircleAtlas* ci
 void render_circle_float_colored(SDL_Renderer* renderer, Camera* camera, CircleAtlas* circleatlas, float radius, float x, float y, uint8_t r, uint8_t g, uint8_t b);
 
 void render_hashcell(SDL_Renderer* renderer, Camera* camera, float cell_dim, int32_t cx, int32_t cy);
+void render_segment(SDL_Renderer* renderer, Camera* camera, float x1, float y1, float x2, float y2);

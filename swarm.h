@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdbool.h>
 #include <math.h>
 
 typedef struct {
@@ -14,7 +15,7 @@ typedef struct {
 } Swarm;
 
 Swarm* swarm_create(size_t initial_capacity);
-void   swarm_reserve(Swarm* swarm, size_t extra_capacity);
+bool   swarm_reserve(Swarm* swarm, size_t extra_capacity);
 void   swarm_add(Swarm* swarm, float r, float x, float y, float vx, float vy, float ax, float ay);
 void   swarm_remove(Swarm* swarm, size_t i);
 void   swarm_destroy(Swarm* swarm);

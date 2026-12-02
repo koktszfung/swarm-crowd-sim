@@ -14,7 +14,10 @@ typedef struct {
 } Walls;
 
 Walls* walls_create(size_t initial_capacity);
-void   walls_reserve(Walls* walls, size_t extra_capacity);
+bool   walls_reserve(Walls* walls, size_t extra_capacity);
 void   walls_add(Walls* walls, float x1, float y1, float x2, float y2);
 void   walls_remove(Walls* walls, size_t i);
 void   walls_destroy(Walls* walls);
+
+// Same contact terms as repel. The segment does not move, so only the agent accelerates.
+void   repel_wall(Swarm* swarm, size_t a, float x1, float y1, float x2, float y2, const float k, const float c, const float mu);
