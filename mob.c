@@ -96,6 +96,11 @@ typedef struct {
     int i;
 } HeapNode;
 
+#define NEAR_CELL 8.0f
+#define NEAR_W 104
+#define NEAR_H 80
+#define NEAR_N (NEAR_W * NEAR_H)
+
 struct World {
     Swarm *swarm;
     Walls *walls;
@@ -137,6 +142,13 @@ struct World {
     float contact_kappa;
     double last_step_ms;
     float *pressure;
+    size_t *near_idx;
+    int *near_cell;
+    int near_off[NEAR_N + 1];
+    size_t near_cap;
+    int near_on;
+    float near_rmax;
+    float near_bmax;
 };
 
 static int mob_ok(const World *w, MobId id) {
@@ -266,6 +278,8 @@ void world_destroy(World *world) {
     free(world->desy);
     free(world->spd);
     free(world->pressure);
+    free(world->near_idx);
+    free(world->near_cell);
     hashgrid_destroy(world->hashgrid);
     swarm_destroy(world->swarm);
     walls_destroy(world->walls);
@@ -468,6 +482,28 @@ static int overlaps_any(const Swarm *s, float x, float y, float r) {
     return 0;
 }
 
+static int overlaps_wall(const Walls *walls, float x, float y, float r) {
+    if (!walls) return 0;
+    float r2 = r * r;
+    for (size_t i = 0; i < walls->count; ++i) {
+        float sx = walls->x2[i] - walls->x1[i];
+        float sy = walls->y2[i] - walls->y1[i];
+        float len2 = sx * sx + sy * sy;
+        float t = 0.0f;
+        if (len2 > 1e-12f) {
+            t = ((x - walls->x1[i]) * sx + (y - walls->y1[i]) * sy) / len2;
+            if (t < 0.0f) t = 0.0f;
+            else if (t > 1.0f) t = 1.0f;
+        }
+        float cx = walls->x1[i] + t * sx;
+        float cy = walls->y1[i] + t * sy;
+        float dx = x - cx;
+        float dy = y - cy;
+        if (dx * dx + dy * dy < r2) return 1;
+    }
+    return 0;
+}
+
 static size_t spawn_agents(World *w, MobId id, size_t n, Region region, int disc, uint32_t seed) {
     Mob *m = mob_ptr(w, id);
     if (!m || n == 0) return 0;
@@ -494,6 +530,7 @@ static size_t spawn_agents(World *w, MobId id, size_t n, Region region, int disc
         if (x - radius < 0.0f || y - radius < 0.0f ||
             x + radius > (float)WIN_WIDTH || y + radius > (float)WIN_HEIGHT) continue;
         if (overlaps_any(w->swarm, x, y, radius)) continue;
+        if (overlaps_wall(w->walls, x, y, radius)) continue;
         size_t before = w->swarm->count;
         swarm_add(w->swarm, radius, x, y, 0.0f, 0.0f, 0.0f, 0.0f);
         if (!ensure_maps(w)) break;
@@ -1257,11 +1294,6 @@ static void panic_blend(World *w, size_t a) {
     }
 }
 
-#define NEAR_CELL 8.0f
-#define NEAR_W 104
-#define NEAR_H 80
-#define NEAR_N (NEAR_W * NEAR_H)
-
 static float exp_lut[97];
 static int exp_ready;
 
@@ -1284,13 +1316,6 @@ static inline float exp_fast(float x) {
     return exp_lut[i] * (1.0f - f) + exp_lut[i + 1] * f;
 }
 
-static size_t *near_idx;
-static int *near_cell;
-static int near_off[NEAR_N + 1];
-static size_t near_cap;
-static int near_on;
-static float near_rmax;
-
 static int near_cell_at(float x, float y) {
     int ix = (int)floorf(x / NEAR_CELL);
     int iy = (int)floorf(y / NEAR_CELL);
@@ -1304,9 +1329,9 @@ static int near_cell_at(float x, float y) {
 static void build_near(World *w) {
     Swarm *s = w->swarm;
     size_t n = s->count;
-    near_on = 0;
+    w->near_on = 0;
     if (n < 1500) return;
-    if (near_cap < n) {
+    if (w->near_cap < n) {
         size_t *idx = malloc(sizeof(size_t) * n);
         int *cells = malloc(sizeof(int) * n);
         if (!idx || !cells) {
@@ -1314,28 +1339,34 @@ static void build_near(World *w) {
             free(cells);
             return;
         }
-        free(near_idx);
-        free(near_cell);
-        near_idx = idx;
-        near_cell = cells;
-        near_cap = n;
+        free(w->near_idx);
+        free(w->near_cell);
+        w->near_idx = idx;
+        w->near_cell = cells;
+        w->near_cap = n;
     }
     int counts[NEAR_N];
     memset(counts, 0, sizeof(counts));
-    near_rmax = 1.0f;
-    for (size_t a = 0; a < n; ++a) {
-        if (s->r[a] > near_rmax) near_rmax = s->r[a];
-        near_cell[a] = near_cell_at(s->x[a], s->y[a]);
-        counts[near_cell[a]]++;
+    w->near_rmax = 1.0f;
+    w->near_bmax = 0.05f;
+    for (int i = 0; i < MOB_MAX; ++i) {
+        if (w->mobs[i].alive && w->mobs[i].params.B > w->near_bmax) {
+            w->near_bmax = w->mobs[i].params.B;
+        }
     }
-    near_off[0] = 0;
-    for (int c = 0; c < NEAR_N; ++c) near_off[c + 1] = near_off[c] + counts[c];
     for (size_t a = 0; a < n; ++a) {
-        int slot = near_off[near_cell[a] + 1] - counts[near_cell[a]];
-        counts[near_cell[a]]--;
-        near_idx[slot] = a;
+        if (s->r[a] > w->near_rmax) w->near_rmax = s->r[a];
+        w->near_cell[a] = near_cell_at(s->x[a], s->y[a]);
+        counts[w->near_cell[a]]++;
     }
-    near_on = 1;
+    w->near_off[0] = 0;
+    for (int c = 0; c < NEAR_N; ++c) w->near_off[c + 1] = w->near_off[c] + counts[c];
+    for (size_t a = 0; a < n; ++a) {
+        int slot = w->near_off[w->near_cell[a] + 1] - counts[w->near_cell[a]];
+        counts[w->near_cell[a]]--;
+        w->near_idx[slot] = a;
+    }
+    w->near_on = 1;
 }
 
 static float agent_aggression(const World *w, size_t a) {
@@ -1479,46 +1510,47 @@ static void integrate_agent(World *w, size_t a) {
     s->x[a] += s->vx[a] * PHYSICS_DT;
     s->y[a] += s->vy[a] * PHYSICS_DT;
     wall_block_tunnel(s, a, w->walls, x0, y0);
-    if (!w->skip_metrics) {
-        for (size_t k = 0; k < w->walls->count; ++k) {
-            float sx = w->walls->x2[k] - w->walls->x1[k];
-            float sy = w->walls->y2[k] - w->walls->y1[k];
-            float len2 = sx * sx + sy * sy;
-            float t = 0.0f;
-            if (len2 > 1.0e-8f) {
-                t = ((s->x[a] - w->walls->x1[k]) * sx + (s->y[a] - w->walls->y1[k]) * sy) / len2;
-            }
-            if (t < 0.0f || t > 1.0f) continue;
-            float cx = w->walls->x1[k] + t * sx;
-            float cy = w->walls->y1[k] + t * sy;
-            float ddx = s->x[a] - cx;
-            float ddy = s->y[a] - cy;
-            float d2 = ddx * ddx + ddy * ddy;
-            if (d2 < 0.60f * 0.60f) {
-                /* The swept test can leave a centre sitting on the segment. Step it back
-                   to the side it came from so a graze is not a tunnel. */
-                float d = sqrtf(d2);
-                float nx, ny;
-                if (d > 1.0e-4f) {
-                    nx = ddx / d;
-                    ny = ddy / d;
-                } else {
-                    float px = x0 - cx;
-                    float py = y0 - cy;
-                    float pd = sqrtf(px * px + py * py);
-                    nx = pd > 1.0e-4f ? px / pd : 0.0f;
-                    ny = pd > 1.0e-4f ? py / pd : 1.0f;
+    for (size_t k = 0; k < w->walls->count; ++k) {
+        float sx = w->walls->x2[k] - w->walls->x1[k];
+        float sy = w->walls->y2[k] - w->walls->y1[k];
+        float len2 = sx * sx + sy * sy;
+        float t = 0.0f;
+        if (len2 > 1.0e-8f) {
+            t = ((s->x[a] - w->walls->x1[k]) * sx + (s->y[a] - w->walls->y1[k]) * sy) / len2;
+        }
+        if (t < 0.0f || t > 1.0f) continue;
+        float cx = w->walls->x1[k] + t * sx;
+        float cy = w->walls->y1[k] + t * sy;
+        float ddx = s->x[a] - cx;
+        float ddy = s->y[a] - cy;
+        float d2 = ddx * ddx + ddy * ddy;
+        if (!w->skip_metrics && d2 < 0.35f * 0.35f) {
+            w->inside_wall++;
+        }
+        if (d2 < 0.60f * 0.60f) {
+            /* The swept test can leave a centre sitting near the segment. Step it back
+               to the incoming side so a graze does not become a tunnel on the next tick. */
+            float px = x0 - cx;
+            float py = y0 - cy;
+            float pd = sqrtf(px * px + py * py);
+            float nx, ny;
+            if (pd > 1.0e-4f && len2 > 1.0e-8f) {
+                float len = sqrtf(len2);
+                float snx = -sy / len;
+                float sny = sx / len;
+                if (px * snx + py * sny < 0.0f) {
+                    snx = -snx;
+                    sny = -sny;
                 }
-                s->x[a] = cx + nx * 0.85f;
-                s->y[a] = cy + ny * 0.85f;
-                ddx = s->x[a] - cx;
-                ddy = s->y[a] - cy;
-                d2 = ddx * ddx + ddy * ddy;
+                nx = snx;
+                ny = sny;
+            } else {
+                float d = sqrtf(d2);
+                nx = d > 1.0e-4f ? ddx / d : 0.0f;
+                ny = d > 1.0e-4f ? ddy / d : 1.0f;
             }
-            if (d2 < 0.35f * 0.35f) {
-                w->inside_wall++;
-                break;
-            }
+            s->x[a] = cx + nx * 0.85f;
+            s->y[a] = cy + ny * 0.85f;
         }
     }
     for (size_t k = 0; k < w->walls->count; ++k) {
@@ -1532,13 +1564,19 @@ static void integrate_agent(World *w, size_t a) {
     if (s->x[a] < 0.0f || s->x[a] > (float)WIN_WIDTH || s->y[a] < 0.0f || s->y[a] > (float)WIN_HEIGHT) {
         w->escapes++;
     }
-    if (s->x[a] - s->r[a] < 0.0f || s->x[a] + s->r[a] > (float)WIN_WIDTH) {
-        s->x[a] -= s->vx[a] * PHYSICS_DT * 2.0f;
-        s->vx[a] *= -1.0f;
+    if (s->x[a] - s->r[a] < 0.0f) {
+        s->x[a] = s->r[a];
+        if (s->vx[a] < 0.0f) s->vx[a] = -s->vx[a];
+    } else if (s->x[a] + s->r[a] > (float)WIN_WIDTH) {
+        s->x[a] = (float)WIN_WIDTH - s->r[a];
+        if (s->vx[a] > 0.0f) s->vx[a] = -s->vx[a];
     }
-    if (s->y[a] - s->r[a] < 0.0f || s->y[a] + s->r[a] > (float)WIN_HEIGHT) {
-        s->y[a] -= s->vy[a] * PHYSICS_DT * 2.0f;
-        s->vy[a] *= -1.0f;
+    if (s->y[a] - s->r[a] < 0.0f) {
+        s->y[a] = s->r[a];
+        if (s->vy[a] < 0.0f) s->vy[a] = -s->vy[a];
+    } else if (s->y[a] + s->r[a] > (float)WIN_HEIGHT) {
+        s->y[a] = (float)WIN_HEIGHT - s->r[a];
+        if (s->vy[a] > 0.0f) s->vy[a] = -s->vy[a];
     }
 }
 
@@ -1620,25 +1658,31 @@ void world_step(World *w) {
         }
         int32_t cx = cell_coord(w->hashgrid->cell_dim, s->x[a]);
         int32_t cy = cell_coord(w->hashgrid->cell_dim, s->y[a]);
-        if (near_on) {
+        if (w->near_on) {
             exp_init();
-            int base = near_cell[a];
+            int base = w->near_cell[a];
             int ix = base % NEAR_W;
             int iy = base / NEAR_W;
             const Mob *ma = m;
-            float Aa = 0.0f, Ba = 2.0f, ha_x = 0.0f, ha_y = 0.0f, ha_len = 0.0f;
+            float Aa = 0.0f, Ba = 0.05f, ha_x = 0.0f, ha_y = 0.0f, ha_len = 0.0f;
             if (ma) {
                 Aa = ma->params.A * ma->params.aggression;
                 Ba = ma->params.B;
                 ha_x = w->desx[a];
                 ha_y = w->desy[a];
                 ha_len = sqrtf(ha_x * ha_x + ha_y * ha_y);
+                if (ha_len < 1.0e-3f) {
+                    ha_x = s->vx[a];
+                    ha_y = s->vy[a];
+                    ha_len = sqrtf(ha_x * ha_x + ha_y * ha_y);
+                }
                 if (ha_len > 1.0e-3f) { ha_x /= ha_len; ha_y /= ha_len; }
             }
             float ra = s->r[a];
-            float lim = ra + near_rmax + 6.0f * (Ba > 0.05f ? Ba : 0.05f);
+            float bmax = Ba > w->near_bmax ? Ba : w->near_bmax;
+            float lim = ra + w->near_rmax + 6.0f * (bmax > 0.05f ? bmax : 0.05f);
             if (lim > CELL_DIM) lim = CELL_DIM;
-            if (lim < ra + near_rmax) lim = ra + near_rmax;
+            if (lim < ra + w->near_rmax) lim = ra + w->near_rmax;
             int rings = (int)(lim / NEAR_CELL) + 1;
             if (rings < 1) rings = 1;
             if (rings > 5) rings = 5;
@@ -1649,8 +1693,8 @@ void world_step(World *w) {
                     int xx = ix + ox;
                     if (xx < 0 || xx >= NEAR_W) continue;
                     int c = yy * NEAR_W + xx;
-                    for (int k = near_off[c]; k < near_off[c + 1]; ++k) {
-                        size_t b = near_idx[k];
+                    for (int k = w->near_off[c]; k < w->near_off[c + 1]; ++k) {
+                        size_t b = w->near_idx[k];
                         if (b <= a) continue;
                         float dx = s->x[b] - s->x[a];
                         float dy = s->y[b] - s->y[a];
@@ -1689,6 +1733,11 @@ void world_step(World *w) {
                                 float hx = w->desx[b];
                                 float hy = w->desy[b];
                                 float hlen = sqrtf(hx * hx + hy * hy);
+                                if (hlen < 1.0e-3f) {
+                                    hx = s->vx[b];
+                                    hy = s->vy[b];
+                                    hlen = sqrtf(hx * hx + hy * hy);
+                                }
                                 float aniso = 1.0f;
                                 if (hlen > 1.0e-3f) {
                                     hx /= hlen;
@@ -1707,6 +1756,8 @@ void world_step(World *w) {
                         }
                         if (d < rad) {
                             float overlap = rad - d;
+                            if (w->pressure && a < w->map_cap) w->pressure[a] += overlap;
+                            if (w->pressure && b < w->map_cap) w->pressure[b] += overlap;
                             float agg = 0.5f * (agent_aggression(w, a) + agent_aggression(w, b));
                             float dvx = s->vx[a] - s->vx[b];
                             float dvy = s->vy[a] - s->vy[b];
@@ -1735,8 +1786,6 @@ void world_step(World *w) {
                                 s->ay[a] += ft * ty;
                                 s->ax[b] -= ft * tx;
                                 s->ay[b] -= ft * ty;
-                                if (w->pressure && a < w->map_cap) w->pressure[a] += overlap;
-                                if (w->pressure && b < w->map_cap) w->pressure[b] += overlap;
                             }
                         }
                     }
@@ -1765,7 +1814,7 @@ void world_step(World *w) {
                 s->ay[a] *= scale;
             }
         }
-        for (int oy = -1; oy <= 1 && !near_on; ++oy) {
+        for (int oy = -1; oy <= 1 && !w->near_on; ++oy) {
             for (int ox = -1; ox <= 1; ++ox) {
                 HashCell *cell = hashgrid_find(w->hashgrid, cx + ox, cy + oy);
                 if (!cell) continue;
@@ -1773,7 +1822,7 @@ void world_step(World *w) {
                     size_t b = cell->indices[n];
                     float agg = 0.5f * (agent_aggression(w, a) + agent_aggression(w, b));
                     repel(s, a, b, w->contact_k * agg, w->contact_c, w->contact_mu, cutoff);
-                    if (w->contact_kappa > 0.0f && a > b) {
+                    if (a > b) {
                         float dx = s->x[b] - s->x[a];
                         float dy = s->y[b] - s->y[a];
                         float d2 = dx * dx + dy * dy;
@@ -1781,18 +1830,20 @@ void world_step(World *w) {
                         if (d2 > 1.0e-8f && d2 < rad * rad) {
                             float d = sqrtf(d2);
                             float overlap = rad - d;
-                            float tx = -dy / d;
-                            float ty = dx / d;
-                            float dvx = s->vx[b] - s->vx[a];
-                            float dvy = s->vy[b] - s->vy[a];
-                            float vt = dvx * tx + dvy * ty;
-                            float ft = w->contact_kappa * overlap * vt;
-                            s->ax[a] += ft * tx;
-                            s->ay[a] += ft * ty;
-                            s->ax[b] -= ft * tx;
-                            s->ay[b] -= ft * ty;
                             if (w->pressure && a < w->map_cap) w->pressure[a] += overlap;
                             if (w->pressure && b < w->map_cap) w->pressure[b] += overlap;
+                            if (w->contact_kappa > 0.0f) {
+                                float tx = -dy / d;
+                                float ty = dx / d;
+                                float dvx = s->vx[b] - s->vx[a];
+                                float dvy = s->vy[b] - s->vy[a];
+                                float vt = dvx * tx + dvy * ty;
+                                float ft = w->contact_kappa * overlap * vt;
+                                s->ax[a] += ft * tx;
+                                s->ay[a] += ft * ty;
+                                s->ax[b] -= ft * tx;
+                                s->ay[b] -= ft * ty;
+                            }
                         }
                     }
                 }

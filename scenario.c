@@ -733,8 +733,9 @@ void scenario_report(const Scenario *sc, const World *w, FILE *fp) {
         float wave = 0.0f;
         wave = phantom_wave(sc);
         float agent_v = sc->speed_n ? (float)(sc->speed_sum / sc->speed_n) : 0.0f;
-        fprintf(fp, "RESULT phantom_jam wave_px_s=%.2f agent_px_s=%.2f escapes=%u inside_wall=%u hash=%llu\n",
-                wave, agent_v, world_escapes(w), world_inside_walls(w), (unsigned long long)hash);
+        fprintf(fp, "RESULT phantom_jam wave_px_s=%.2f agent_px_s=%.2f crossings=%u nan=%u escapes=%u inside_wall=%u hash=%llu\n",
+                wave, agent_v, world_wall_crossings(w), world_nan_events(w),
+                world_escapes(w), world_inside_walls(w), (unsigned long long)hash);
     } else if (strcmp(sc->name, "desire_paths") == 0) {
         float flow = world_flow_length((World *)w, 170.0f, 200.0f, 640.0f, 450.0f);
         fprintf(fp, "RESULT desire_paths flow_len=%.1f paved_len=%.1f escapes=%u hash=%llu\n",
@@ -988,8 +989,10 @@ static int ring_ready;
 
 static void ring_init(void) {
     if (ring_ready) return;
-    const float px[9] = {150.0f, 650.0f, 715.0f, 715.0f, 650.0f, 150.0f, 85.0f, 85.0f, 150.0f};
-    const float py[9] = {85.0f, 85.0f, 150.0f, 450.0f, 515.0f, 515.0f, 450.0f, 150.0f, 85.0f};
+    /* Corridor spans [60,740]x[60,540] minus [110,690]x[110,490] (centerline at 85/715 and 85/515).
+       Chamfer corners stay >= 17.6 px clear of all inner and outer walls. */
+    const float px[9] = {110.0f, 690.0f, 715.0f, 715.0f, 690.0f, 110.0f, 85.0f, 85.0f, 110.0f};
+    const float py[9] = {85.0f, 85.0f, 110.0f, 490.0f, 515.0f, 515.0f, 490.0f, 110.0f, 85.0f};
     ring_len = 0.0f;
     for (int i = 0; i < 8; ++i) {
         float dx = px[i + 1] - px[i];
@@ -1334,9 +1337,9 @@ void scenario_hud(const Scenario *sc, SceneHud *hud) {
         hud->b = sc->behind;
     } else if (name_is(sc->name, "phantom_jam")) {
         snprintf(hud->a_label, sizeof(hud->a_label), "jam bin");
-        snprintf(hud->b_label, sizeof(hud->b_label), "along ring");
+        snprintf(hud->b_label, sizeof(hud->b_label), "speed px/s");
         hud->a = (float)sc->jam_peak_bin;
-        hud->b = (float)sc->jam_peak_bin;
+        hud->b = sc->speed_n ? (float)(sc->speed_sum / sc->speed_n) : 0.0f;
     } else if (name_is(sc->name, "herd")) {
         snprintf(hud->a_label, sizeof(hud->a_label), "spread");
         snprintf(hud->b_label, sizeof(hud->b_label), "px");
