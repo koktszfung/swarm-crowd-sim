@@ -139,3 +139,141 @@ void repel_wall(Swarm *swarm, size_t a, float x1, float y1, float x2, float y2,
     swarm->ax[a] -= f_total_x;
     swarm->ay[a] -= f_total_y;
 }
+
+static float cross2(float ax, float ay, float bx, float by) {
+    return ax * by - ay * bx;
+}
+
+// Earliest time in (0, 1] when the moving circle touches this segment.
+// n points from the segment toward the agent (the side it must stay on).
+static bool sweep_circle_segment(float px, float py, float mx, float my, float radius,
+                                 float ax, float ay, float bx, float by,
+                                 float *out_t, float *out_nx, float *out_ny) {
+    float dx = bx - ax;
+    float dy = by - ay;
+    float len2 = dx * dx + dy * dy;
+    float best_t = 2.0f;
+    float hnx = 0.0f;
+    float hny = 0.0f;
+    bool hit = false;
+
+    if (len2 > 1e-12f) {
+        float len = sqrtf(len2);
+        float sd0 = cross2(px - ax, py - ay, dx, dy) / len;
+        float sdm = cross2(mx, my, dx, dy) / len;
+        float side = sd0;
+        if (fabsf(side) < 1e-4f) side = -sdm;
+        float nx = dy / len;
+        float ny = -dx / len;
+        if (side < 0.0f) {
+            nx = -nx;
+            ny = -ny;
+        }
+
+        if (fabsf(sd0) >= radius - 1e-3f && fabsf(sdm) > 1e-8f) {
+            float t = (copysignf(radius, side) - sd0) / sdm;
+            if (t > 1e-5f && t <= 1.0f) {
+                float qx = px + t * mx;
+                float qy = py + t * my;
+                float s = ((qx - ax) * dx + (qy - ay) * dy) / len2;
+                if (s >= 0.0f && s <= 1.0f && t < best_t) {
+                    best_t = t;
+                    hnx = nx;
+                    hny = ny;
+                    hit = true;
+                }
+            }
+        }
+
+        // Center itself would cross the segment. Stop on the incoming side.
+        if (fabsf(sdm) > 1e-8f) {
+            float t_cross = -sd0 / sdm;
+            if (t_cross > 1e-5f && t_cross <= 1.0f) {
+                float qx = px + t_cross * mx;
+                float qy = py + t_cross * my;
+                float s = ((qx - ax) * dx + (qy - ay) * dy) / len2;
+                float t = t_cross * 0.999f;
+                if (t < 1e-4f) t = t_cross;
+                if (s >= -1e-4f && s <= 1.0f + 1e-4f && t < best_t) {
+                    best_t = t;
+                    hnx = nx;
+                    hny = ny;
+                    hit = true;
+                }
+            }
+        }
+    }
+
+    // Rounded ends. Only the entry from outside, and only in the cap's region.
+    float caps[2][2] = {{ax, ay}, {bx, by}};
+    for (int cap = 0; cap < 2; cap++) {
+        if (len2 <= 1e-12f && cap == 1) break;
+        float cx = caps[cap][0];
+        float cy = caps[cap][1];
+        float ox = px - cx;
+        float oy = py - cy;
+        float qa = mx * mx + my * my;
+        float qb = 2.0f * (ox * mx + oy * my);
+        float qc = ox * ox + oy * oy - radius * radius;
+        if (qa < 1e-12f || qc < -1e-3f) continue;
+        float disc = qb * qb - 4.0f * qa * qc;
+        if (disc < 0.0f) continue;
+        float root = sqrtf(disc);
+        float t = (-qb - root) / (2.0f * qa);
+        if (t <= 1e-5f || t > 1.0f || t >= best_t) continue;
+        if (len2 > 1e-12f) {
+            float qx = px + t * mx;
+            float qy = py + t * my;
+            float s = ((qx - ax) * dx + (qy - ay) * dy) / len2;
+            if (cap == 0 && s > 1e-3f) continue;
+            if (cap == 1 && s < 1.0f - 1e-3f) continue;
+        }
+        float nx = (px + t * mx) - cx;
+        float ny = (py + t * my) - cy;
+        float nlen = sqrtf(nx * nx + ny * ny);
+        if (nlen < 1e-6f) continue;
+        best_t = t;
+        hnx = nx / nlen;
+        hny = ny / nlen;
+        hit = true;
+    }
+
+    if (!hit) return false;
+    *out_t = best_t;
+    *out_nx = hnx;
+    *out_ny = hny;
+    return true;
+}
+
+void wall_block_tunnel(Swarm *swarm, size_t a, const Walls *walls, float x0, float y0) {
+    float mx = swarm->x[a] - x0;
+    float my = swarm->y[a] - y0;
+    if (mx * mx + my * my < 1e-12f) return;
+
+    float best_t = 2.0f;
+    float nx = 0.0f;
+    float ny = 0.0f;
+    bool hit = false;
+    for (size_t w = 0; w < walls->count; ++w) {
+        float t, hx, hy;
+        if (!sweep_circle_segment(x0, y0, mx, my, swarm->r[a],
+                                  walls->x1[w], walls->y1[w], walls->x2[w], walls->y2[w],
+                                  &t, &hx, &hy)) continue;
+        if (!hit || t < best_t) {
+            best_t = t;
+            nx = hx;
+            ny = hy;
+            hit = true;
+        }
+    }
+    if (!hit) return;
+
+    const float skin = 0.02f;
+    swarm->x[a] = x0 + mx * best_t + nx * skin;
+    swarm->y[a] = y0 + my * best_t + ny * skin;
+    float vn = swarm->vx[a] * nx + swarm->vy[a] * ny;
+    if (vn < 0.0f) {
+        swarm->vx[a] -= vn * nx;
+        swarm->vy[a] -= vn * ny;
+    }
+}

@@ -21,3 +21,8 @@ void   walls_destroy(Walls* walls);
 
 // Same contact terms as repel. The segment does not move, so only the agent accelerates.
 void   repel_wall(Swarm* swarm, size_t a, float x1, float y1, float x2, float y2, const float k, const float c, const float mu);
+
+// The center moved from (x0, y0) to its current position this tick. Stop it at the
+// first contact with a segment so it cannot cross to the other side. Resting
+// overlaps that do not reach the segment are left for repel_wall.
+void   wall_block_tunnel(Swarm* swarm, size_t a, const Walls* walls, float x0, float y0);

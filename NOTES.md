@@ -2,7 +2,7 @@
 
 ## Funnel pour
 
-The default scene drops `POUR_AGENTS` (2400) disks of radius `AGENT_RADIUS_MAX` (2) from above a funnel into a beaker. Gravity is `GRAVITY` (10 px/s^2, positive y down). Slopes, the neck, and the cup walls are stacks of the existing circle–segment contact, offset outward by `LAYER_GAP`, because a single segment cannot hold the pile and a step can skip a hairline. The contact coefficients `k`, `c`, and `mu` are unchanged. On this machine, 2400 agents stay above 60 fps with vsync off and the fixed `PHYSICS_DT`; see the run log that accompanies the recording.
+The default scene drops `POUR_AGENTS` (32) disks of mixed radius, from 1 px up to `AGENT_RADIUS_MAX` (15), through a single-segment funnel into a single-segment beaker. Gravity is `GRAVITY` (25 px/s^2, positive y down). `wall_block_tunnel` stops a step at the first contact so a center cannot cross a segment; `repel_wall` still applies `k`, `c`, and `mu` when an agent is already overlapping. `SWARM_HARDCASE=1` fires 16 mixed-size agents at one thin segment.
 
 # Notes on the d518e51 review
 
@@ -46,7 +46,7 @@ Exit and create-failure now share one cleanup path. Failed creates free whatever
 
 Confirmed. `walls_add` stored one segment. The only reader was the `DEBUG_WALLS` cell rasterizer. Physics never loaded `walls`.
 
-The stored data is already a list of segments, which is enough for circle–segment contact. `repel_wall` uses the same `k`, `c`, and `mu` terms as `repel`: distance to the closest point on the segment, spring plus damping along the normal, and the same sliding term. Only the agent accelerates. Each agent tests every segment. That covered the prototype, which stored one segment. The pour scene uses the same call on a stack of segments, and the segment is stroked in the world view.
+The stored data is already a list of segments, which is enough for circle–segment contact. `repel_wall` uses the same `k`, `c`, and `mu` terms as `repel`: distance to the closest point on the segment, spring plus damping along the normal, and the same sliding term. Only the agent accelerates. Each agent tests every segment. That covered the prototype, which stored one segment. The pour scene uses the same call, and `wall_block_tunnel` keeps the center on the incoming side of each segment. The segment is stroked in the world view.
 
 The debug rasterizer is unchanged and still does not write the hash. It was only a visualization of cells near the segment, and it is not the collision broad phase.
 

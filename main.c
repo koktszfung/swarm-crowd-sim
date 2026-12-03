@@ -35,104 +35,75 @@ static void rebuild_hashgrid(HashGrid *hashgrid, Swarm *swarm) {
     }
 }
 
-// Inner surface of the pour. Extra copies are offset outward so a soft contact
-// and a discrete step cannot walk through the shell.
-static const float MOUTH_X0 = 28.0f;
-static const float MOUTH_X1 = 772.0f;
-static const float MOUTH_Y = 158.0f;
-static const float THROAT_X0 = 368.0f;
-static const float THROAT_X1 = 432.0f;
-static const float THROAT_Y = 392.0f;
-static const float NECK_Y = 468.0f;
-static const float CUP_X0 = 160.0f;
-static const float CUP_X1 = 640.0f;
-static const float CUP_Y0 = 430.0f;
+// One segment per edge. Joints overlap by a few pixels so the corner is closed.
+static const float MOUTH_X0 = 36.0f;
+static const float MOUTH_X1 = 764.0f;
+static const float MOUTH_Y = 168.0f;
+static const float THROAT_X0 = 340.0f;
+static const float THROAT_X1 = 460.0f;
+static const float THROAT_Y = 360.0f;
+static const float NECK_Y = 430.0f;
+static const float CUP_X0 = 110.0f;
+static const float CUP_X1 = 690.0f;
+static const float CUP_Y0 = 400.0f;
 static const float CUP_Y1 = 520.0f;
-static const int SIDE_LAYERS = 16;
-static const int FLOOR_LAYERS = 48;
-static const float LAYER_GAP = 1.0f;
-static const float LAYER_EXTEND = 10.0f;
-static const float SPAWN_X0 = 64.0f;
-static const float SPAWN_X1 = 736.0f;
-static const float SPAWN_Y0 = 32.0f;
-static const float SPAWN_Y1 = 150.0f;
-
-static void add_layers(Walls *walls, float x1, float y1, float x2, float y2,
-                       float ix, float iy, int layers, float spacing, float extend) {
-    float dx = x2 - x1;
-    float dy = y2 - y1;
-    float len = sqrtf(dx * dx + dy * dy);
-    if (len < 1e-3f) return;
-    float ux = dx / len;
-    float uy = dy / len;
-    x1 -= ux * extend;
-    y1 -= uy * extend;
-    x2 += ux * extend;
-    y2 += uy * extend;
-    float nx = -uy;
-    float ny = ux;
-    float mx = 0.5f * (x1 + x2);
-    float my = 0.5f * (y1 + y2);
-    if (nx * (ix - mx) + ny * (iy - my) > 0.0f) {
-        nx = -nx;
-        ny = -ny;
-    }
-    for (int i = 0; i < layers; i++) {
-        float o = (float)i * spacing;
-        walls_add(walls, x1 + nx * o, y1 + ny * o, x2 + nx * o, y2 + ny * o);
-    }
-}
+static const float SPAWN_X0 = 160.0f;
+static const float SPAWN_X1 = 640.0f;
+static const float SPAWN_Y0 = 28.0f;
+static const float SPAWN_Y1 = 140.0f;
 
 static void build_funnel(Walls *walls) {
-    const float ix = 400.0f;
-    const float iy = 470.0f;
-    add_layers(walls, MOUTH_X0, MOUTH_Y, THROAT_X0, THROAT_Y, ix, iy, SIDE_LAYERS, LAYER_GAP, LAYER_EXTEND);
-    add_layers(walls, MOUTH_X1, MOUTH_Y, THROAT_X1, THROAT_Y, ix, iy, SIDE_LAYERS, LAYER_GAP, LAYER_EXTEND);
-    add_layers(walls, THROAT_X0, THROAT_Y, THROAT_X0, NECK_Y, ix, iy, SIDE_LAYERS, LAYER_GAP, LAYER_EXTEND);
-    add_layers(walls, THROAT_X1, THROAT_Y, THROAT_X1, NECK_Y, ix, iy, SIDE_LAYERS, LAYER_GAP, LAYER_EXTEND);
-    add_layers(walls, CUP_X0, CUP_Y0, CUP_X0, CUP_Y1 + 70.0f, ix, iy, SIDE_LAYERS, LAYER_GAP, LAYER_EXTEND);
-    add_layers(walls, CUP_X1, CUP_Y0, CUP_X1, CUP_Y1 + 70.0f, ix, iy, SIDE_LAYERS, LAYER_GAP, LAYER_EXTEND);
-    add_layers(walls, 8.0f, CUP_Y1, 792.0f, CUP_Y1, ix, iy, FLOOR_LAYERS, LAYER_GAP, 0.0f);
+    walls_add(walls, MOUTH_X0, MOUTH_Y, THROAT_X0, THROAT_Y);
+    walls_add(walls, MOUTH_X1, MOUTH_Y, THROAT_X1, THROAT_Y);
+    walls_add(walls, THROAT_X0, THROAT_Y, THROAT_X0, NECK_Y);
+    walls_add(walls, THROAT_X1, THROAT_Y, THROAT_X1, NECK_Y);
+    walls_add(walls, CUP_X0, CUP_Y0, CUP_X0, CUP_Y1 + 8.0f);
+    walls_add(walls, CUP_X1, CUP_Y0, CUP_X1, CUP_Y1 + 8.0f);
+    walls_add(walls, CUP_X0 - 8.0f, CUP_Y1, CUP_X1 + 8.0f, CUP_Y1);
 }
 
-static const size_t POUR_AGENTS = 2400;
+static void build_hardcase(Walls *walls) {
+    walls_add(walls, 40.0f, 400.0f, 760.0f, 400.0f);
+}
 
-static size_t spawn_pour(Swarm *swarm, float radius, size_t limit) {
-    float min_gap = radius * 2.0f + 0.6f;
-    float width = SPAWN_X1 - SPAWN_X0;
-    float height = SPAWN_Y1 - SPAWN_Y0;
-    int max_cols = (int)(width / min_gap);
-    int max_rows = (int)(height / min_gap);
-    if (max_cols < 1) max_cols = 1;
-    if (max_rows < 1) max_rows = 1;
-    size_t fit = (size_t)max_cols * (size_t)max_rows;
-    if (limit == 0 || limit > fit) limit = fit;
+static const size_t POUR_AGENTS = 32;
 
-    float aspect = width / height;
-    int rows = (int)sqrtf((float)limit / aspect);
-    if (rows < 1) rows = 1;
-    if (rows > max_rows) rows = max_rows;
-    int cols = (int)((limit + (size_t)rows - 1) / (size_t)rows);
-    if (cols > max_cols) cols = max_cols;
-    float step_x = width / (float)cols;
-    float step_y = height / (float)rows;
-    if (step_x < min_gap || step_y < min_gap) {
-        cols = max_cols;
-        rows = max_rows;
-        step_x = width / (float)cols;
-        step_y = height / (float)rows;
+static float mixed_radius(void) {
+    if (randf() < 0.45f) return randf_range(1.0f, 6.0f);
+    return randf_range(6.0f, AGENT_RADIUS_MAX);
+}
+
+static int spawn_hits(const Swarm *swarm, float x, float y, float r) {
+    for (size_t i = 0; i < swarm->count; ++i) {
+        float dx = swarm->x[i] - x;
+        float dy = swarm->y[i] - y;
+        float gap = (swarm->r[i] + r) * 0.9f;
+        if (dx * dx + dy * dy < gap * gap) return 1;
     }
+    return 0;
+}
 
+static size_t spawn_pour(Swarm *swarm, size_t limit) {
     size_t n = 0;
-    for (int row = 0; row < rows && n < limit; row++) {
-        for (int col = 0; col < cols && n < limit; col++) {
-            float x = SPAWN_X0 + ((float)col + 0.5f) * step_x + randf_range(-0.15f, 0.15f);
-            float y = SPAWN_Y0 + ((float)row + 0.5f) * step_y + randf_range(-0.15f, 0.15f);
-            swarm_add(swarm, radius, x, y, 0.0f, 0.0f, 0.0f, 0.0f);
-            n++;
-        }
+    int attempts = 0;
+    while (n < limit && attempts < 6000) {
+        attempts++;
+        float r = mixed_radius();
+        float x = randf_range(SPAWN_X0 + r, SPAWN_X1 - r);
+        float y = randf_range(SPAWN_Y0 + r, SPAWN_Y1 - r);
+        if (spawn_hits(swarm, x, y, r)) continue;
+        swarm_add(swarm, r, x, y, 0.0f, 0.0f, 0.0f, 0.0f);
+        n++;
     }
     return n;
+}
+
+static void spawn_hardcase(Swarm *swarm) {
+    const float radii[] = {1, 2, 3, 4, 6, 8, 10, 12, 15, 1.5f, 5, 7, 9, 11, 14, 15};
+    const float speeds[] = {1200, 2000, 3500, 800, 2500, 4000, 1500, 5000, 2200, 7000, 1800, 3000, 4500, 900, 5500, 2800};
+    for (int i = 0; i < 16; i++) {
+        swarm_add(swarm, radii[i], 70.0f + (float)i * 42.0f, 120.0f, 0.0f, speeds[i], 0.0f, 0.0f);
+    }
 }
 
 int main(void) {
@@ -213,9 +184,11 @@ int main(void) {
         fprintf(stderr, "Failed to create model\n");
         goto cleanup;
     }
-    build_funnel(walls);
+    int hardcase = getenv("SWARM_HARDCASE") && getenv("SWARM_HARDCASE")[0] == '1';
+    if (hardcase) build_hardcase(walls);
+    else build_funnel(walls);
 
-    size_t pour_limit = POUR_AGENTS;
+    size_t pour_limit = hardcase ? 16 : POUR_AGENTS;
     const char *count_env = getenv("SWARM_COUNT");
     if (count_env && count_env[0]) pour_limit = (size_t)strtoul(count_env, NULL, 10);
     swarm = swarm_create(pour_limit);
@@ -223,7 +196,8 @@ int main(void) {
         fprintf(stderr, "Failed to create model\n");
         goto cleanup;
     }
-    spawn_pour(swarm, AGENT_RADIUS_MAX, pour_limit);
+    if (hardcase) spawn_hardcase(swarm);
+    else spawn_pour(swarm, pour_limit);
 
     for (size_t i = 0; i < swarm->count; ++i) {
         if (swarm->r[i] * 2.0f > CELL_DIM) {
@@ -319,11 +293,14 @@ int main(void) {
             }
 
             for (size_t a = 0; a < swarm->count; ++a) {
+                float x0 = swarm->x[a];
+                float y0 = swarm->y[a];
                 swarm->ay[a] += GRAVITY;
                 swarm->vx[a] += swarm->ax[a] * PHYSICS_DT;
                 swarm->vy[a] += swarm->ay[a] * PHYSICS_DT;
                 swarm->x[a]  += swarm->vx[a] * PHYSICS_DT;
                 swarm->y[a]  += swarm->vy[a] * PHYSICS_DT;
+                wall_block_tunnel(swarm, a, walls, x0, y0);
                 swarm->ax[a] = 0.0f;
                 swarm->ay[a] = 0.0f;
                 
@@ -511,13 +488,14 @@ int main(void) {
 cleanup:
     if (perf_frames > 0 && swarm) {
         size_t in_cup = 0, below = 0, above = 0, elsewhere = 0;
-        float bed = CUP_Y1 + (float)(FLOOR_LAYERS - 1) * LAYER_GAP;
-        float side = (float)(SIDE_LAYERS - 1) * LAYER_GAP + 8.0f;
+        float rmin = 1.0e9f, rmax = 0.0f;
         for (size_t i = 0; i < swarm->count; ++i) {
             float x = swarm->x[i];
             float y = swarm->y[i];
-            if (y > bed + 4.0f) below++;
-            else if (x > CUP_X0 - side && x < CUP_X1 + side && y >= THROAT_Y - 8.0f && y <= bed + 2.0f) in_cup++;
+            if (swarm->r[i] < rmin) rmin = swarm->r[i];
+            if (swarm->r[i] > rmax) rmax = swarm->r[i];
+            if (y > CUP_Y1 + 1.0f) below++;
+            else if (x > CUP_X0 - 12.0f && x < CUP_X1 + 12.0f && y >= THROAT_Y - 8.0f && y <= CUP_Y1 + 1.0f) in_cup++;
             else if (y < MOUTH_Y) above++;
             else elsewhere++;
         }
@@ -534,16 +512,14 @@ cleanup:
         for (int i = 0; i < nout; i++) {
             fprintf(outs[i],
                 "agents=%zu\n"
-                "radius=%.2f\n"
+                "radius_min=%.2f\n"
+                "radius_max=%.2f\n"
                 "gravity=%.2f\n"
                 "physics_dt=%.4f\n"
                 "physics_speedup=%.2f\n"
                 "vsync=%s\n"
                 "cell_dim=%.2f\n"
                 "walls=%zu\n"
-                "side_layers=%d\n"
-                "floor_layers=%d\n"
-                "layer_gap=%.2f\n"
                 "mouth_y=%.1f\n"
                 "throat_x0=%.1f\n"
                 "throat_x1=%.1f\n"
@@ -568,16 +544,14 @@ cleanup:
                 "census_elsewhere=%zu\n"
                 "held_60=%s\n",
                 swarm->count,
-                (double)AGENT_RADIUS_MAX,
+                (double)rmin,
+                (double)rmax,
                 (double)GRAVITY,
                 (double)PHYSICS_DT,
                 (double)PHYSICS_SPEEDUP,
                 (getenv("SWARM_NOVSYNC") && getenv("SWARM_NOVSYNC")[0] == '1') ? "off" : "on",
                 (double)CELL_DIM,
                 walls ? walls->count : 0,
-                SIDE_LAYERS,
-                FLOOR_LAYERS,
-                (double)LAYER_GAP,
                 (double)MOUTH_Y,
                 (double)THROAT_X0,
                 (double)THROAT_X1,
