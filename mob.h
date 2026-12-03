@@ -72,7 +72,10 @@ float  world_randf(World *world);
 float  world_randf_range(World *world, float a, float b);
 void   world_set_gravity(World *world, float gravity);
 void   world_add_wall(World *world, float x1, float y1, float x2, float y2);
+void   world_bump_walls(World *world);
 void   world_add_agent(World *world, float r, float x, float y, float vx, float vy);
+/* Place one agent of a mob at an exact point. Returns 1 if it was added. */
+size_t world_place_in_mob(World *world, MobId id, float r, float x, float y);
 void   world_step(World *world);
 uint64_t world_state_hash(const World *world);
 
@@ -83,9 +86,18 @@ HashGrid *world_hashgrid(World *world);
 uint32_t world_wall_crossings(const World *world);
 uint32_t world_nan_events(const World *world);
 float    world_overlap_peak(const World *world);
+float    world_overlap_now(const World *world);
+void     world_reset_overlap_peak(World *world);
 float    world_overlap_p99(const World *world);
 uint32_t world_touching_peak(const World *world);
 uint32_t world_escapes(const World *world);
+uint32_t world_inside_walls(const World *world);
+double   world_last_step_ms(const World *world);
+float    world_touching_agent_fraction(const World *world);
+float    world_agent_pressure(const World *world, size_t agent);
+float    world_agent_speed(const World *world, size_t agent);
+void     world_set_skip_metrics(World *world, int skip);
+void     world_set_contact(World *world, float k, float damping, float mu, float kappa);
 uint32_t world_clamp_hits(const World *world);
 float    world_clamp_peak_ratio(const World *world);
 
@@ -115,6 +127,7 @@ void   mob_set_waypoints(World *world, MobId id, const Vec2 *pts, size_t n, int 
 void   mob_hold(World *world, MobId id);
 void   mob_stop(World *world, MobId id);
 void   mob_set_speed(World *world, MobId id, float v0);
+void   mob_set_tau(World *world, MobId id, float tau);
 
 void   mob_follow(World *world, MobId id, int leader);
 void   mob_orbit(World *world, MobId id, Vec2 centre, float radius, float dir);
@@ -125,6 +138,7 @@ void   mob_make_way(World *world, MobId id, int mover, float cone);
 void   mob_set_panic(World *world, MobId id, float panic);
 void   mob_set_aggression(World *world, MobId id, float aggression);
 void   mob_set_keep_right(World *world, MobId id, float bias);
+float  mob_keep_right(const World *world, MobId id);
 void   mob_set_approach(World *world, MobId id, float stop_radius, float slow_radius);
 
 void   world_set_ground_cost(World *world, float x, float y, float cost);

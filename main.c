@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #define SDL_MAIN_HANDLED
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
@@ -6,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <time.h>
 #ifdef _WIN32
 #include <direct.h>
 #else
@@ -18,6 +20,7 @@
 #include "scenario.h"
 
 int frame_write_ppm(const char *path, World *world, const Scenario *scenario, int step);
+int frame_fill(uint8_t *dst, int dw, int dh, World *world, const Scenario *scenario, int step, int moblist);
 
 static TTF_Font *open_ui_font(int size) {
     const char *paths[] = {
@@ -53,6 +56,9 @@ static void usage(void) {
             "usage:\n"
             "  ./main [--scenario NAME] [--seed S]\n"
             "  ./main --headless --scenario NAME --seed S --steps N --csv out.csv [--frames dir] [--stride K]\n"
+            "  ./main --bench\n"
+            "  ./main --record NAME --seed S --out file.mp4\n"
+            "  ./main --shot NAME --seed S --out file.ppm\n"
             "scenarios: funnel, door, settle, lanes, compress, circle_pit, two_doors,\n"
             "          make_way, phantom_jam, desire_paths, herd, sandbox, hardcase\n"
             "keys: 0 funnel, 1 door, 2 settle, 3 lanes, 4 circle pit, 5 two doors,\n"
@@ -69,6 +75,10 @@ typedef struct {
     const char *csv;
     const char *frames;
     int stride;
+    int bench;
+    int record;
+    int shot;
+    const char *out;
 } Cli;
 
 static int parse_cli(int argc, char **argv, Cli *cli) {
@@ -86,6 +96,14 @@ static int parse_cli(int argc, char **argv, Cli *cli) {
         else if (strcmp(argv[i], "--csv") == 0 && i + 1 < argc) cli->csv = argv[++i];
         else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) cli->frames = argv[++i];
         else if (strcmp(argv[i], "--stride") == 0 && i + 1 < argc) cli->stride = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--bench") == 0) cli->bench = 1;
+        else if (strcmp(argv[i], "--record") == 0 && i + 1 < argc) {
+            cli->record = 1;
+            cli->scenario = argv[++i];
+        } else if (strcmp(argv[i], "--shot") == 0 && i + 1 < argc) {
+            cli->shot = 1;
+            cli->scenario = argv[++i];
+        } else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) cli->out = argv[++i];
         else if (strcmp(argv[i], "--help") == 0) {
             usage();
             return 0;
@@ -96,6 +114,7 @@ static int parse_cli(int argc, char **argv, Cli *cli) {
         }
     }
     if (!seed_set) cli->seed = cli->headless ? 1u : 0u;
+    if (cli->bench || cli->record || cli->shot) return 1;
     if (cli->headless && (!cli->scenario || !cli->csv || cli->steps <= 0)) {
         usage();
         return 0;
@@ -153,9 +172,151 @@ static int run_headless(const Cli *cli) {
     return 0;
 }
 
+static int run_bench(void) {
+#ifdef _WIN32
+    _mkdir("data");
+#else
+    mkdir("data", 0755);
+#endif
+    FILE *fp = fopen("data/bench.csv", "w");
+    if (!fp) return 1;
+        fprintf(fp, "n,steps,physics_ms,us_per_step,fps,render_ms\n");
+    const int ns[4] = {1000, 5000, 10000, 20000};
+    for (int k = 0; k < 4; ++k) {
+        int n = ns[k];
+        World *world = world_create((size_t)n + 8, 32);
+        if (!world) {
+            fclose(fp);
+            return 1;
+        }
+        world_set_gravity(world, 0.0f);
+        world_set_skip_metrics(world, 1);
+        MobParams p;
+        memset(&p, 0, sizeof(p));
+        p.v0 = 36.0f;
+        p.tau = 0.45f;
+        p.r_min = 2.0f;
+        p.r_max = 2.0f;
+        p.A = 40.0f;
+        p.B = 2.0f;
+        p.aggression = 1.0f;
+        p.colour = 0x2B3A67u;
+        MobId id = mob_create(world, p);
+        int cols = 200;
+        if (cols > n) cols = n;
+        int rows = (n + cols - 1) / cols;
+        for (int i = 0; i < n; ++i) {
+            float x = 6.0f + (float)(i % cols) * (788.0f / (float)cols);
+            float y = 6.0f + (float)(i / cols) * (588.0f / (float)(rows > 1 ? rows : 1));
+            world_place_in_mob(world, id, 2.0f, x, y);
+        }
+        mob_set_goal(world, id, vec2(400.0f, 300.0f));
+        for (int s = 0; s < 8; ++s) world_step(world);
+        int steps = 40;
+        clock_t t0 = clock();
+        for (int s = 0; s < steps; ++s) world_step(world);
+        clock_t t1 = clock();
+        double ms = 1000.0 * (double)(t1 - t0) / (double)CLOCKS_PER_SEC;
+        double us = ms * 1000.0 / (double)steps;
+        double fps = ms > 0.0 ? (1000.0 * (double)steps / ms) : 0.0;
+        clock_t r0 = clock();
+        frame_write_ppm("/tmp/swarm-bench-frame.ppm", world, NULL, 0);
+        clock_t r1 = clock();
+        double render_ms = 1000.0 * (double)(r1 - r0) / (double)CLOCKS_PER_SEC;
+        fprintf(fp, "%d,%d,%.2f,%.1f,%.2f,%.2f\n", n, steps, ms, us, fps, render_ms);
+        fprintf(stdout, "RESULT bench n=%d steps=%d physics_ms=%.2f us_per_step=%.1f fps=%.2f render_ms=%.2f\n",
+                n, steps, ms, us, fps, render_ms);
+        fflush(stdout);
+        world_destroy(world);
+    }
+    fclose(fp);
+    return 0;
+}
+
+static int run_record(const Cli *cli) {
+    const char *out = cli->out ? cli->out : "out.mp4";
+    World *world = world_create(4096, 256);
+    if (!world) return 1;
+    world_seed(world, cli->seed);
+    Scenario *scenario = scenario_begin(world, cli->scenario, cli->seed);
+    if (!scenario) {
+        world_destroy(world);
+        return 1;
+    }
+    char cmd[640];
+    snprintf(cmd, sizeof(cmd),
+             "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgb24 -s 1080x1920 -r 30 -i - "
+             "-c:v libx264 -pix_fmt yuv420p -movflags +faststart \"%s\"",
+             out);
+    FILE *ff = popen(cmd, "w");
+    if (!ff) {
+        scenario_free(scenario);
+        world_destroy(world);
+        return 1;
+    }
+    const int dw = 1080, dh = 1920, frames = 540;
+    uint8_t *buf = malloc((size_t)dw * (size_t)dh * 3u);
+    if (!buf) {
+        pclose(ff);
+        scenario_free(scenario);
+        world_destroy(world);
+        return 1;
+    }
+    int step = 0;
+    for (int frame = 0; frame < frames; ++frame) {
+        for (int s = 0; s < 3; ++s) {
+            world_step(world);
+            scenario_after_step(scenario, world, step++);
+        }
+        if (!frame_fill(buf, dw, dh, world, scenario, step, 0)) break;
+        fwrite(buf, 1, (size_t)dw * (size_t)dh * 3u, ff);
+    }
+    free(buf);
+    int rc = pclose(ff);
+    scenario_report(scenario, world, stdout);
+    scenario_free(scenario);
+    world_destroy(world);
+    return rc == 0 ? 0 : 1;
+}
+
+static int run_shot(const Cli *cli) {
+    const char *out = cli->out ? cli->out : "hud.ppm";
+    World *world = world_create(4096, 256);
+    if (!world) return 1;
+    world_seed(world, cli->seed);
+    Scenario *scenario = scenario_begin(world, cli->scenario ? cli->scenario : "two_doors", cli->seed);
+    if (!scenario) {
+        world_destroy(world);
+        return 1;
+    }
+    for (int step = 0; step < 80; ++step) {
+        world_step(world);
+        scenario_after_step(scenario, world, step);
+    }
+    const int dw = 1280, dh = 800;
+    uint8_t *buf = malloc((size_t)dw * (size_t)dh * 3u);
+    int ok = buf && frame_fill(buf, dw, dh, world, scenario, 80, 1);
+    if (ok) {
+        FILE *fp = fopen(out, "wb");
+        if (!fp) ok = 0;
+        else {
+            fprintf(fp, "P6\n%d %d\n255\n", dw, dh);
+            ok = fwrite(buf, 1, (size_t)dw * (size_t)dh * 3u, fp) == (size_t)dw * (size_t)dh * 3u;
+            fclose(fp);
+        }
+    }
+    free(buf);
+    scenario_free(scenario);
+    world_destroy(world);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     Cli cli;
     if (!parse_cli(argc, argv, &cli)) return argc > 1 ? 1 : 0;
+    if (cli.bench) return run_bench();
+    if (cli.record) return run_record(&cli);
+    if (cli.shot) return run_shot(&cli);
     if (cli.headless) return run_headless(&cli);
 
     SDL_Window *window = NULL;
@@ -191,6 +352,9 @@ int main(int argc, char **argv) {
     int dragging = 0;
     float drag_x0 = 0.0f, drag_y0 = 0.0f, drag_x1 = 0.0f, drag_y1 = 0.0f;
     int sim_step = 0;
+    float sim_mul = 1.0f;
+    int tune = 0;
+    int colour_mode = 0;
 
     snprintf(scenario_name, sizeof(scenario_name), "%s", default_scenario(&cli));
 
@@ -380,6 +544,37 @@ int main(int argc, char **argv) {
             MobId grouped_id = mob_from_selection(world, &selection, grouped);
             if (grouped_id != MOB_NONE) selected = grouped_id;
         }
+        if (curr_keys[SDL_SCANCODE_RIGHTBRACKET] && !prev_keys[SDL_SCANCODE_RIGHTBRACKET] && sim_mul < 8.0f) sim_mul *= 2.0f;
+        if (curr_keys[SDL_SCANCODE_LEFTBRACKET] && !prev_keys[SDL_SCANCODE_LEFTBRACKET] && sim_mul > 0.25f) sim_mul *= 0.5f;
+        if (curr_keys[SDL_SCANCODE_UP] && !prev_keys[SDL_SCANCODE_UP]) tune = (tune + 3) % 4;
+        if (curr_keys[SDL_SCANCODE_DOWN] && !prev_keys[SDL_SCANCODE_DOWN]) tune = (tune + 1) % 4;
+        if (mob_alive(world, selected) &&
+            ((curr_keys[SDL_SCANCODE_RIGHT] && !prev_keys[SDL_SCANCODE_RIGHT]) ||
+             (curr_keys[SDL_SCANCODE_LEFT] && !prev_keys[SDL_SCANCODE_LEFT]))) {
+            float dir = curr_keys[SDL_SCANCODE_RIGHT] ? 1.0f : -1.0f;
+            MobParams cur = mob_params(world, selected);
+            if (tune == 0) mob_set_speed(world, selected, cur.v0 + dir * 5.0f);
+            else if (tune == 1) mob_set_tau(world, selected, cur.tau + dir * 0.05f);
+            else if (tune == 2) mob_set_panic(world, selected, cur.panic + dir * 0.1f);
+            else mob_set_keep_right(world, selected, mob_keep_right(world, selected) + dir * 0.05f);
+        }
+        if (curr_keys[SDL_SCANCODE_C] && !prev_keys[SDL_SCANCODE_C]) colour_mode = (colour_mode + 1) % 3;
+        if (mob_alive(world, selected)) {
+            int mx = 0, my = 0;
+            SDL_GetMouseState(&mx, &my);
+            float wx = screen_to_world_x(world_camera, (float)mx);
+            float wy = screen_to_world_y(world_camera, (float)my);
+            if (curr_keys[SDL_SCANCODE_F] && !prev_keys[SDL_SCANCODE_F]) mob_flee(world, selected, vec2(wx, wy), 160.0f);
+            if (curr_keys[SDL_SCANCODE_T] && !prev_keys[SDL_SCANCODE_T]) mob_attract(world, selected, vec2(wx, wy));
+            if (curr_keys[SDL_SCANCODE_Y] && !prev_keys[SDL_SCANCODE_Y]) mob_disperse(world, selected, vec2(wx, wy), 80.0f, 2.0f);
+            if (curr_keys[SDL_SCANCODE_P] && !prev_keys[SDL_SCANCODE_P]) {
+                float p = mob_params(world, selected).panic >= 0.5f ? 0.0f : 1.0f;
+                mob_set_panic(world, selected, p);
+            }
+            if (curr_keys[SDL_SCANCODE_U] && !prev_keys[SDL_SCANCODE_U] && selection.count > 0) {
+                mob_follow(world, selected, (int)selection.agents[0]);
+            }
+        }
 
         uint32_t this_tick = SDL_GetTicks();
         uint32_t frame_tick = this_tick - last_tick;
@@ -402,7 +597,7 @@ int main(int argc, char **argv) {
         Walls *walls = world_walls(world);
         HashGrid *hashgrid = world_hashgrid(world);
         uint32_t substeps = 0;
-        if (!paused) accumulator += frame_second * PHYSICS_SPEEDUP;
+        if (!paused) accumulator += frame_second * PHYSICS_SPEEDUP * sim_mul;
         while (accumulator >= PHYSICS_DT) {
             accumulator -= PHYSICS_DT;
             world_step(world);
@@ -432,12 +627,37 @@ int main(int argc, char **argv) {
             MobId mob = world_agent_mob(world, i);
             if (mob_alive(world, mob)) mob_rgb(world, mob, &cr, &cg, &cb);
             else if (!crowd_scene) { cr = 255; cg = 255; cb = 255; }
+            if (colour_mode == 1) {
+                float t = world_agent_speed(world, i) / 80.0f;
+                if (t < 0.0f) t = 0.0f;
+                if (t > 1.0f) t = 1.0f;
+                cr = (uint8_t)(43 + t * 180.0f);
+                cg = (uint8_t)(90 - t * 40.0f);
+                cb = (uint8_t)(103 - t * 70.0f);
+            } else if (colour_mode == 2) {
+                float t = world_agent_pressure(world, i) / 300.0f;
+                if (t < 0.0f) t = 0.0f;
+                if (t > 1.0f) t = 1.0f;
+                cr = (uint8_t)(43 + t * 190.0f);
+                cg = (uint8_t)(58 + t * 80.0f);
+                cb = (uint8_t)(103 - t * 40.0f);
+            }
             if (agent_selected(&selection, i)) {
                 render_circle_float_colored(renderer, world_camera, circleatlas, swarm->r[i] + 2.0f,
                                             swarm->x[i], swarm->y[i], 255, 255, 255);
             }
             render_circle_float_colored(renderer, world_camera, circleatlas, swarm->r[i],
                                         swarm->x[i], swarm->y[i], cr, cg, cb);
+            float hvx = swarm->vx[i];
+            float hvy = swarm->vy[i];
+            float hsp = sqrtf(hvx * hvx + hvy * hvy);
+            if (hsp > 2.0f) {
+                SDL_SetRenderDrawColor(renderer, cr, cg, cb, 255);
+                render_segment(renderer, world_camera,
+                               swarm->x[i], swarm->y[i],
+                               swarm->x[i] + hvx / hsp * (swarm->r[i] + 5.0f),
+                               swarm->y[i] + hvy / hsp * (swarm->r[i] + 5.0f));
+            }
         }
         if (crowd_scene) SDL_SetRenderDrawColor(renderer, 27, 36, 68, 255);
         else SDL_SetRenderDrawColor(renderer, 12, 16, 28, 255);
@@ -475,6 +695,17 @@ int main(int argc, char **argv) {
             snprintf(line, sizeof(line), "%s %.1f   %s %.1f", view.a_label, view.a, view.b_label, view.b);
             render_text_colored(renderer, screen_camera, glyphatlas, line, WIN_WIDTH - 280, 18, 27, 36, 68);
             render_text_colored(renderer, screen_camera, glyphatlas, view.caption, 48, WIN_HEIGHT - 36, 27, 36, 68);
+            char mobline[160];
+            const char *fields[] = {"v0", "tau", "panic", "keep_right"};
+            MobParams sel = mob_alive(world, selected) ? mob_params(world, selected) : (MobParams){0};
+            snprintf(mobline, sizeof(mobline),
+                     "N %zu  t %.1fs  x%.2g  %s  phys %.2fms  mob %d %s  v0 %.0f tau %.2f panic %.2f right %.2f  colour %s",
+                     swarm->count, sim_step * 0.01f, sim_mul, paused ? "pause" : "run",
+                     world_last_step_ms(world), (int)selected, fields[tune],
+                     sel.v0, sel.tau, sel.panic,
+                     mob_alive(world, selected) ? mob_keep_right(world, selected) : 0.0f,
+                     colour_mode == 0 ? "mob" : (colour_mode == 1 ? "speed" : "pressure"));
+            render_text_colored(renderer, screen_camera, glyphatlas, mobline, 24, 42, 27, 36, 68);
         } else {
             char hud[160];
             snprintf(hud, sizeof(hud), "%s  mob %d  agents %zu  %s  %.0f fps",

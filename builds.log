@@ -1,0 +1,7 @@
+Linux
+gcc *.c -o main -g -O -Wall -Wextra -Werror -std=c17 -lSDL2 -lSDL2_ttf -lm
+exit 0
+
+mingw cross (not an MSYS2 shell; the README command is unchanged)
+x86_64-w64-mingw32-gcc *.c -o main.exe -g -O -Wall -Wextra -Werror -std=c17 -I$SDL/include -I$SDL/include/SDL2 -I$TTF/include -L$SDL/lib -L$TTF/lib -lmingw32 -lSDL2main -lSDL2 -lSDL2_ttf
+exit 0

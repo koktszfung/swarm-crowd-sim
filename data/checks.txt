@@ -1,0 +1,75 @@
+Step 3 checks. Captions claim only what a RESULT line shows.
+Commit is recorded at the bottom after the push.
+
+compress  seed 7  400 steps  SWARM_CLAMP_CONTACTS unset
+RESULT compress clamp_contacts=drive_social agents=96 peak=0.06072 peak_end=0.03871 p99=0.05859 touching_pairs=253 touching_frac=0.656 nan=0 crossings=0 inside_wall=0 escapes=0 clamp_hits=0 clamp_peak_ratio=0.000 pass=1 hash=16553334512391557170
+
+compress  seed 7  400 steps  SWARM_CLAMP_CONTACTS=1
+RESULT compress clamp_contacts=all agents=96 peak=0.06072 peak_end=0.03871 p99=0.05859 touching_pairs=253 touching_frac=0.656 nan=0 crossings=0 inside_wall=0 escapes=0 clamp_hits=0 clamp_peak_ratio=0.000 pass=1 hash=16553334512391557170
+Pass: touching_frac 0.656 >= 0.5, peak 0.061 < 0.2, nan=crossings=escapes=inside_wall=0. clamp_hits is 0 in both modes (the contact force stays under the cap, so the two modes match).
+
+make_way  seed 7  1200 steps
+RESULT make_way ahead_norm_min=0.143 behind_norm_end=8.600 ahead0=7 behind0=5 transit_step=514 escapes=0 hash=12765653966213216341
+Fixed strips, divided by the step-0 count. The downstream strip falls to 0.143 of its start; the home strip ends at 8.6 times its start. The 18 s clip runs longer and the downstream strip reaches 0.
+
+phantom_jam  seed 7  1000 steps
+RESULT phantom_jam wave_px_s=-40.18 agent_px_s=16.81 escapes=0 inside_wall=0 hash=8308271954242688447
+Wave speed is the unwrapped centroid of the smoothed density excess. Density diagram: docs/phantom_jam.png. The 18 s clip reports the same wave (-40.18 px/s) and agent_px_s=+13.37.
+
+two_doors exit times, panic 0.35, N=60, 1800 steps. t90 is in the RESULT line. Per-agent times: data/exits_v*_s*.csv
+v0=22  seeds 1/4/7  t90_s=16.82 / 16.68 / 16.08   median exit step 1159 / (seed 4 not median'd here) / 1123
+v0=45  seeds 1/4/7  t90_s=8.79 / 8.51 / 8.18
+v0=80  seeds 1/4/7  t90_s=5.41 / 5.34 / 5.32
+v0=110 seeds 1/4/7  t90_s=4.38 / 4.51 / 4.21
+v0=140 seeds 1/4/7  t90_s=3.95 / 3.92 / 3.66
+Once a seed has everyone out, the final hash matches across v0 because exits snap to one pose. The exit CSVs do not match: v0=22 seed 7 median exit step 1123, v0=140 seed 7 median 227.
+
+Faster-is-slower does not appear, so it is not in the caption.
+Narrow door (SWARM_FIS=1, stiffer k and kappa), seed 4, N=50:
+v0=30 t90_s=10.14; v0=60 t90_s=5.25; v0=100 t90_s=3.36; v0=140 t90_s=2.75.
+
+Default two doors, panic 0.85, seed 7, 1600 steps:
+RESULT two_doors door_a=10 door_b=41 share_a=0.196 exited=51 t90_steps=-1 t90_s=-1.00 clog=1 panic=0.85 v0=46.0 escapes=0 inside_wall=0 hash=16605806279777714259
+
+circle_pit seed 7  800 steps
+RESULT circle_pit ang_px2_per_s=3316.73 core=0.00000 ring=0.00185 ratio=0.000 escapes=0 hash=1749903498923786971
+Spin unit is px^2/s (x*vy - y*vx).
+
+desire_paths  900 steps
+seed 7  flow_len=552.0  paved_len=760.0
+seed 11 flow_len=560.0  paved_len=760.0
+seed 21 flow_len=536.0  paved_len=760.0
+Worn-cost correlation: seeds 7 and 11 = 0.90, 7 and 21 = 0.83, 11 and 21 = 0.81.
+Seeds 7 and 11 wear the same shortcut. The lengths are not equal.
+
+herd seed 7, 1620 steps (the 18 s clip)
+RESULT herd rg=23.48 escapes=0 hash=10375534046775553346
+Leader path in that run: (219,298) then (357,228), (403,182), (535,228), (614,271), (563,321). That is one corner, from the top of the ring toward the right.
+
+lanes keep_right=0 seed 7  1000 steps
+RESULT lanes keep_right=0 best_order=0.7312 best_baseline=0.4820 best_gap=0.2492 best_step=894 mean_order=0.5253 mean_baseline=0.4927 samples=1000 forms=0 nan=0 escapes=0 hash=7042071749773128192
+Denser try, SWARM_LANE_N=70 SWARM_ANISO=0.05 SWARM_VNOISE=6:
+RESULT lanes keep_right=0 best_order=0.5840 best_baseline=0.4889 best_gap=0.0951 best_step=984 mean_order=0.5088 mean_baseline=0.5006 samples=1000 forms=0
+forms=0 both times. keep_right stays the labelled option. No scenario turns it on.
+
+door seed 7  800 steps
+RESULT door min_dist=15.563 reached=1 crossings=0 nan=0 inside_wall=0 escapes=0 overlap_peak=0.00000 hash=13596045826674714489
+
+settle seed 11  600 steps, two runs
+RESULT settle overlap_peak=0.00000 nan=0 pass=1 agents=200 hash=17793905716551464525
+same hash the second time.
+
+Robustness, 100000 steps, panic 1 where the scenario has a mob:
+door   min_dist=5.187 reached=1 crossings=0 nan=0 inside_wall=0 escapes=0
+funnel agents=32 in_beaker=32 below_floor=0 crossings=0 nan=0 inside_wall=0 escapes=0 pass=1
+two_doors door_a=37 door_b=35 exited=72 t90_s=164.36 escapes=0 inside_wall=0 nan=0 hash=8100990458941995981
+
+bench (headless physics, 40 steps after warmup; render_ms is one software frame)
+n=1000  fps=1756.23 render_ms=4.91
+n=5000  fps=433.04  render_ms=6.41
+n=10000 fps=117.32  render_ms=11.04
+n=20000 fps=32.04   render_ms=20.08
+5k is above 60 fps. 20k is above 30 fps.
+
+Builds: Linux gcc -Wall -Wextra -Werror exit 0. mingw cross-compile -Wall -Wextra -Werror exit 0.
+See builds.log.

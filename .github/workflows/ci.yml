@@ -1,0 +1,22 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: packages
+        run: sudo apt-get update && sudo apt-get install -y libsdl2-dev libsdl2-ttf-dev
+      - name: build
+        run: gcc *.c -o main -O -Wall -Wextra -Werror -std=c17 -lSDL2 -lSDL2_ttf -lm
+      - name: headless checks
+        run: |
+          ./main --headless --scenario door --seed 7 --steps 400 --csv door.csv
+          ./main --headless --scenario settle --seed 11 --steps 200 --csv settle.csv
+          ./main --headless --scenario compress --seed 7 --steps 200 --csv compress.csv
+          ./main --headless --scenario funnel --seed 3 --steps 400 --csv funnel.csv

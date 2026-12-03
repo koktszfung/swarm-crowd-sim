@@ -180,6 +180,19 @@ int frame_write_ppm(const char *path, World *world, const Scenario *scenario, in
         MobId mob = world_agent_mob(world, i);
         if (mob_alive(world, mob)) mob_rgb(world, mob, &r, &g, &b);
         disk(rgb, w, h, swarm->x[i], swarm->y[i], swarm->r[i], r, g, b);
+        float vx = swarm->vx[i];
+        float vy = swarm->vy[i];
+        float sp = sqrtf(vx * vx + vy * vy);
+        if (sp > 2.0f) {
+            float nx = vx / sp;
+            float ny = vy / sp;
+            thick_line(rgb, w, h,
+                       swarm->x[i] + nx * swarm->r[i] * 0.2f,
+                       swarm->y[i] + ny * swarm->r[i] * 0.2f,
+                       swarm->x[i] + nx * (swarm->r[i] + 4.0f),
+                       swarm->y[i] + ny * (swarm->r[i] + 4.0f),
+                       2.0f, r, g, b);
+        }
     }
     SceneHud hud;
     scenario_hud(scenario, &hud);
@@ -218,4 +231,91 @@ int frame_write_ppm(const char *path, World *world, const Scenario *scenario, in
     fclose(fp);
     free(rgb);
     return wrote == n;
+}
+
+int frame_fill(uint8_t *dst, int dw, int dh, World *world, const Scenario *scenario, int step, int moblist) {
+    if (!dst || dw < 8 || dh < 8 || !world) return 0;
+    char tmp[] = "/tmp/swarm-frame-base.ppm";
+    if (!frame_write_ppm(tmp, world, scenario, step)) return 0;
+    FILE *fp = fopen(tmp, "rb");
+    if (!fp) return 0;
+    int bw = 0, bh = 0;
+    if (fscanf(fp, "P6\n%d %d\n255\n", &bw, &bh) != 2 || bw < 1 || bh < 1) {
+        fclose(fp);
+        return 0;
+    }
+    uint8_t *base = malloc((size_t)bw * (size_t)bh * 3u);
+    if (!base) {
+        fclose(fp);
+        return 0;
+    }
+    size_t need = (size_t)bw * (size_t)bh * 3u;
+    size_t got = fread(base, 1, need, fp);
+    fclose(fp);
+    if (got != need) {
+        free(base);
+        return 0;
+    }
+    for (int i = 0; i < dw * dh; ++i) {
+        dst[(size_t)i * 3u] = 238;
+        dst[(size_t)i * 3u + 1u] = 234;
+        dst[(size_t)i * 3u + 2u] = 226;
+    }
+    float scale = (float)dw / (float)bw;
+    float sy = (float)dh / (float)bh;
+    if (sy < scale) scale = sy;
+    /* A mob list needs a margin, so don't scale the world over the whole frame. */
+    if (moblist && dw >= bw + 220 && dh >= bh) scale = 1.0f;
+    int vw = (int)((float)bw * scale);
+    int vh = (int)((float)bh * scale);
+    if (vw < 1) vw = 1;
+    if (vh < 1) vh = 1;
+    int ox = moblist ? 16 : (dw - vw) / 2;
+    int oy = (dh - vh) / 2;
+    for (int y = 0; y < vh; ++y) {
+        int syi = (int)((float)y / scale);
+        if (syi >= bh) syi = bh - 1;
+        for (int x = 0; x < vw; ++x) {
+            int sxi = (int)((float)x / scale);
+            if (sxi >= bw) sxi = bw - 1;
+            size_t s = ((size_t)syi * (size_t)bw + (size_t)sxi) * 3u;
+            size_t d = ((size_t)(oy + y) * (size_t)dw + (size_t)(ox + x)) * 3u;
+            dst[d] = base[s];
+            dst[d + 1] = base[s + 1];
+            dst[d + 2] = base[s + 2];
+        }
+    }
+    free(base);
+    if (moblist) {
+        style_init();
+        int card_x = ox + vw + 16;
+        int card_w = dw - card_x - 16;
+        if (card_w < 180) {
+            card_x = 24;
+            card_w = 280;
+        }
+        int card_y = 24;
+        int rows = 0;
+        for (int m = 0; m < world_mob_slots(); ++m) if (mob_alive(world, m)) rows++;
+        int card_h = 36 + rows * 22 + 28;
+        if (card_h < 80) card_h = 80;
+        if (card_y + card_h > dh - 8) card_h = dh - card_y - 8;
+        rounded_fill(dst, dw, dh, card_x, card_y, card_w, card_h, 12, 255, 255, 255);
+        SDL_Color ink = {27, 36, 68, 255};
+        blit_text(dst, dw, dh, sans_font, "mobs  v0  tau  panic  right", card_x + 12, card_y + 8, ink);
+        char line[96];
+        snprintf(line, sizeof(line), "physics %.2f ms", world_last_step_ms(world));
+        blit_text(dst, dw, dh, sans_font, line, card_x + 12, card_y + card_h - 22, ink);
+        int ly = card_y + 30;
+        for (int m = 0; m < world_mob_slots(); ++m) {
+            if (!mob_alive(world, m)) continue;
+            MobParams p = mob_params(world, m);
+            snprintf(line, sizeof(line), "%d   %.0f  %.2f  %.2f  %.2f",
+                     m, p.v0, p.tau, p.panic, mob_keep_right(world, m));
+            blit_text(dst, dw, dh, sans_font, line, card_x + 12, ly, ink);
+            ly += 20;
+            if (ly > card_y + card_h - 28) break;
+        }
+    }
+    return 1;
 }
