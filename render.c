@@ -121,6 +121,7 @@ void render_text(SDL_Renderer* renderer, Camera* camera, GlyphAtlas* glyphatlas,
             continue;
         }
 
+        if (c < glyphatlas->first || c > glyphatlas->last) continue;
         SDL_Rect src = glyphatlas->rects[c - glyphatlas->first];
         if (src.h == 0) continue;
 
@@ -345,13 +346,10 @@ void render_discs_batch(SDL_Renderer *renderer, const Camera *camera, SDL_Textur
     static size_t cap;
     if (cap < n) {
         SDL_Vertex *nv = realloc(verts, sizeof(SDL_Vertex) * n * 8u);
-        int *ni = realloc(idxs, sizeof(int) * n * 12u);
-        if (!nv || !ni) {
-            free(nv);
-            free(ni);
-            return;
-        }
+        if (!nv) return;
         verts = nv;
+        int *ni = realloc(idxs, sizeof(int) * n * 12u);
+        if (!ni) return;
         idxs = ni;
         cap = n;
     }

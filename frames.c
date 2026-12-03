@@ -10,19 +10,42 @@
 static TTF_Font *serif_font;
 static TTF_Font *sans_font;
 static int style_ready;
+static int style_owns_sdl;
+static int style_owns_ttf;
+
+static void style_cleanup(void) {
+    if (serif_font) {
+        TTF_CloseFont(serif_font);
+        serif_font = NULL;
+    }
+    if (sans_font) {
+        TTF_CloseFont(sans_font);
+        sans_font = NULL;
+    }
+    if (style_owns_ttf) {
+        TTF_Quit();
+        style_owns_ttf = 0;
+    }
+    if (style_owns_sdl) {
+        SDL_Quit();
+        style_owns_sdl = 0;
+    }
+}
 
 static void style_init(void) {
     if (style_ready) return;
     style_ready = 1;
     if (SDL_WasInit(SDL_INIT_VIDEO) == 0) {
         SDL_SetHint(SDL_HINT_VIDEODRIVER, "dummy");
-        SDL_Init(SDL_INIT_VIDEO);
+        if (SDL_Init(SDL_INIT_VIDEO) == 0) style_owns_sdl = 1;
     }
-    if (TTF_WasInit() == 0) TTF_Init();
+    if (TTF_WasInit() == 0) {
+        if (TTF_Init() == 0) style_owns_ttf = 1;
+    }
+    atexit(style_cleanup);
     const char *serif[] = {
         "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
-        "C:\\Windows\\Fonts\\times.ttf",
         "C:\\Windows\\Fonts\\times.ttf",
     };
     const char *sans[] = {
@@ -149,13 +172,9 @@ static void sparkline(uint8_t *rgb, int w, int h, int x, int y, int bw, int bh,
     }
 }
 
-int frame_write_ppm(const char *path, World *world, const Scenario *scenario, int step) {
+static void frame_render_rgb(uint8_t *rgb, int w, int h, World *world, const Scenario *scenario, int step) {
     (void)step;
     style_init();
-    const int w = WIN_WIDTH;
-    const int h = WIN_HEIGHT;
-    uint8_t *rgb = malloc((size_t)w * (size_t)h * 3u);
-    if (!rgb) return 0;
     int crowd = scenario && strcmp(scenario_name(scenario), "funnel") != 0;
     if (crowd) fill(rgb, w, h, 238, 234, 226);
     else fill(rgb, w, h, 232, 236, 242);
@@ -219,6 +238,14 @@ int frame_write_ppm(const char *path, World *world, const Scenario *scenario, in
         blit_text(rgb, w, h, sans_font, line, w - 196, 48, ink);
     }
     sparkline(rgb, w, h, w - 196, 68, 150, 24, hud.spark, hud.spark_n);
+}
+
+int frame_write_ppm(const char *path, World *world, const Scenario *scenario, int step) {
+    const int w = WIN_WIDTH;
+    const int h = WIN_HEIGHT;
+    uint8_t *rgb = malloc((size_t)w * (size_t)h * 3u);
+    if (!rgb) return 0;
+    frame_render_rgb(rgb, w, h, world, scenario, step);
 
     FILE *fp = fopen(path, "wb");
     if (!fp) {
@@ -235,27 +262,11 @@ int frame_write_ppm(const char *path, World *world, const Scenario *scenario, in
 
 int frame_fill(uint8_t *dst, int dw, int dh, World *world, const Scenario *scenario, int step, int moblist) {
     if (!dst || dw < 8 || dh < 8 || !world) return 0;
-    char tmp[] = "/tmp/swarm-frame-base.ppm";
-    if (!frame_write_ppm(tmp, world, scenario, step)) return 0;
-    FILE *fp = fopen(tmp, "rb");
-    if (!fp) return 0;
-    int bw = 0, bh = 0;
-    if (fscanf(fp, "P6\n%d %d\n255\n", &bw, &bh) != 2 || bw < 1 || bh < 1) {
-        fclose(fp);
-        return 0;
-    }
+    const int bw = WIN_WIDTH;
+    const int bh = WIN_HEIGHT;
     uint8_t *base = malloc((size_t)bw * (size_t)bh * 3u);
-    if (!base) {
-        fclose(fp);
-        return 0;
-    }
-    size_t need = (size_t)bw * (size_t)bh * 3u;
-    size_t got = fread(base, 1, need, fp);
-    fclose(fp);
-    if (got != need) {
-        free(base);
-        return 0;
-    }
+    if (!base) return 0;
+    frame_render_rgb(base, bw, bh, world, scenario, step);
     for (int i = 0; i < dw * dh; ++i) {
         dst[(size_t)i * 3u] = 238;
         dst[(size_t)i * 3u + 1u] = 234;
