@@ -31,6 +31,7 @@
 typedef struct {
     int valid;
     int epoch;
+    int cost_epoch;
     int gx, gy;
     float *dist;
     float *dx;
@@ -57,6 +58,9 @@ typedef struct {
     float disperse_x, disperse_y, disperse_s, disperse_t;
     int mover;
     float cone;
+    float keep_right;
+    float stop_radius; /* < 0 uses STOP_RADIUS; 0 disables */
+    float slow_radius; /* < 0 uses SLOW_RADIUS; 0 disables */
     float centroid_x, centroid_y;
     int centroid_n;
 } Mob;
@@ -87,7 +91,17 @@ struct World {
     Mob mobs[MOB_MAX];
     uint32_t crossings;
     uint32_t nan_events;
+    uint32_t escapes;
+    uint32_t touching_peak;
+    uint32_t clamp_hits;
+    float clamp_peak_ratio;
+    int clamp_contacts; /* 1 = old order, clamp after contacts too */
     float overlap_peak;
+    uint32_t overlap_hist[128];
+    uint64_t overlap_samples;
+    float *ground; /* per-cell traversal cost, 1 = default */
+    int trails;
+    int cost_epoch;
 };
 
 static int mob_ok(const World *w, MobId id) {
@@ -156,7 +170,9 @@ static int alloc_flow(World *w) {
     w->blocked = calloc(FLOW_N, 1);
     w->blocked_tmp = calloc(FLOW_N, 1);
     w->heap = malloc(sizeof(HeapNode) * HEAP_MAX);
-    if (!w->blocked || !w->blocked_tmp || !w->heap) return 0;
+    w->ground = malloc(sizeof(float) * FLOW_N);
+    if (!w->blocked || !w->blocked_tmp || !w->heap || !w->ground) return 0;
+    for (int i = 0; i < FLOW_N; ++i) w->ground[i] = 1.0f;
     for (int i = 0; i < FLOW_CACHE; ++i) {
         w->flow[i].dist = malloc(sizeof(float) * FLOW_N);
         w->flow[i].dx = malloc(sizeof(float) * FLOW_N);
@@ -185,6 +201,8 @@ World *world_create(size_t agent_capacity, size_t wall_capacity) {
         world_destroy(w);
         return NULL;
     }
+    const char *clamp_env = getenv("SWARM_CLAMP_CONTACTS");
+    if (clamp_env && clamp_env[0] == '1') w->clamp_contacts = 1;
     return w;
 }
 
@@ -199,6 +217,7 @@ void world_destroy(World *world) {
     free(world->heap);
     free(world->blocked);
     free(world->blocked_tmp);
+    free(world->ground);
     free(world->agent_mob);
     free(world->desx);
     free(world->desy);
@@ -239,6 +258,22 @@ HashGrid *world_hashgrid(World *world) { return world ? world->hashgrid : NULL; 
 uint32_t world_wall_crossings(const World *world) { return world ? world->crossings : 0; }
 uint32_t world_nan_events(const World *world) { return world ? world->nan_events : 0; }
 float world_overlap_peak(const World *world) { return world ? world->overlap_peak : 0.0f; }
+uint32_t world_touching_peak(const World *world) { return world ? world->touching_peak : 0; }
+uint32_t world_escapes(const World *world) { return world ? world->escapes : 0; }
+uint32_t world_clamp_hits(const World *world) { return world ? world->clamp_hits : 0; }
+float world_clamp_peak_ratio(const World *world) { return world ? world->clamp_peak_ratio : 0.0f; }
+
+float world_overlap_p99(const World *world) {
+    if (!world || world->overlap_samples == 0) return 0.0f;
+    uint64_t target = (world->overlap_samples * 99ull) / 100ull;
+    if (target < 1) target = 1;
+    uint64_t acc = 0;
+    for (int i = 0; i < 128; ++i) {
+        acc += world->overlap_hist[i];
+        if (acc >= target) return ((float)i + 0.5f) / 128.0f;
+    }
+    return 1.0f;
+}
 
 MobId world_agent_mob(const World *world, size_t agent) {
     if (!world || agent >= world->swarm->count || agent >= world->map_cap) return MOB_NONE;
@@ -338,6 +373,9 @@ MobId mob_create(World *world, MobParams params) {
         m->leader = -1;
         m->mover = -1;
         m->mode = MODE_NONE;
+        m->keep_right = 0.0f;
+        m->stop_radius = -1.0f;
+        m->slow_radius = -1.0f;
         return i;
     }
     fprintf(stderr, "mob_create: mob limit reached\n");
@@ -637,6 +675,41 @@ void mob_set_aggression(World *w, MobId id, float aggression) {
     m->params.aggression = aggression;
 }
 
+void mob_set_keep_right(World *w, MobId id, float bias) {
+    Mob *m = mob_ptr(w, id);
+    if (!m) return;
+    m->keep_right = bias;
+}
+
+void mob_set_approach(World *w, MobId id, float stop_radius, float slow_radius) {
+    Mob *m = mob_ptr(w, id);
+    if (!m) return;
+    m->stop_radius = stop_radius;
+    m->slow_radius = slow_radius;
+}
+
+void world_set_ground_cost(World *w, float x, float y, float cost) {
+    if (!w || !w->ground) return;
+    int cx = (int)floorf(x / FLOW_CELL);
+    int cy = (int)floorf(y / FLOW_CELL);
+    if (cx < 0 || cy < 0 || cx >= FLOW_W || cy >= FLOW_H) return;
+    if (cost < 0.12f) cost = 0.12f;
+    w->ground[(size_t)cy * FLOW_W + (size_t)cx] = cost;
+    w->cost_epoch++;
+}
+
+void world_enable_trails(World *w, int on) {
+    if (w) w->trails = on ? 1 : 0;
+}
+
+int world_flow_width(void) { return FLOW_W; }
+int world_flow_height(void) { return FLOW_H; }
+
+float world_ground_cost(const World *w, int cx, int cy) {
+    if (!w || !w->ground || cx < 0 || cy < 0 || cx >= FLOW_W || cy >= FLOW_H) return 1.0f;
+    return w->ground[(size_t)cy * FLOW_W + (size_t)cx];
+}
+
 static void heap_push(HeapNode *h, int *n, HeapNode v) {
     if (*n >= HEAP_MAX) return;
     int i = (*n)++;
@@ -749,7 +822,8 @@ static FlowField *flow_for_goal(World *w, float gx, float gy) {
     nearest_free_cell(w, &goal_x, &goal_y);
     for (int i = 0; i < FLOW_CACHE; ++i) {
         FlowField *f = &w->flow[i];
-        if (f->valid && f->epoch == w->wall_epoch && f->gx == goal_x && f->gy == goal_y) return f;
+        if (f->valid && f->epoch == w->wall_epoch && f->cost_epoch == w->cost_epoch &&
+            f->gx == goal_x && f->gy == goal_y) return f;
     }
     FlowField *f = &w->flow[w->flow_clock % FLOW_CACHE];
     w->flow_clock++;
@@ -781,7 +855,7 @@ static FlowField *flow_for_goal(World *w, float gx, float gy) {
                 int side_b = ny * FLOW_W + x;
                 if (w->blocked[side_a] || w->blocked[side_b]) continue;
             }
-            float nd = node.d + STEP_COST[k];
+            float nd = node.d + STEP_COST[k] * (w->ground ? w->ground[ni] : 1.0f);
             if (nd + 1.0e-6f < f->dist[ni]) {
                 f->dist[ni] = nd;
                 HeapNode nxt;
@@ -815,9 +889,39 @@ static FlowField *flow_for_goal(World *w, float gx, float gy) {
     }
     f->valid = 1;
     f->epoch = w->wall_epoch;
+    f->cost_epoch = w->cost_epoch;
     f->gx = goal_x;
     f->gy = goal_y;
     return f;
+}
+
+static void flow_sample(const World *w, const FlowField *f, float x, float y, float *dx, float *dy, float *dist_px);
+
+float world_flow_length(World *w, float x0, float y0, float x1, float y1) {
+    if (!w) return 0.0f;
+    FlowField *f = flow_for_goal(w, x1, y1);
+    float x = x0;
+    float y = y0;
+    float len = 0.0f;
+    for (int i = 0; i < 500; ++i) {
+        float dx, dy, dist;
+        flow_sample(w, f, x, y, &dx, &dy, &dist);
+        float pdx = x1 - x;
+        float pdy = y1 - y;
+        if (pdx * pdx + pdy * pdy < 18.0f * 18.0f) break;
+        if (dx * dx + dy * dy < 1.0e-6f) {
+            float plen = sqrtf(pdx * pdx + pdy * pdy);
+            if (plen < 1.0f) break;
+            dx = pdx / plen;
+            dy = pdy / plen;
+        }
+        float step = FLOW_CELL * 0.5f;
+        x += dx * step;
+        y += dy * step;
+        len += step;
+        if (x < 0.0f || y < 0.0f || x >= (float)WIN_WIDTH || y >= (float)WIN_HEIGHT) break;
+    }
+    return len;
 }
 
 static void flow_sample(const World *w, const FlowField *f, float x, float y, float *dx, float *dy, float *dist_px) {
@@ -933,9 +1037,8 @@ static void prefer_direction(World *w, size_t a, Mob *m, Steer *st, float *goal_
         if (pd > 20.0f) {
             if (fdx * fdx + fdy * fdy > 1.0e-6f) {
                 steer_add(st, fdx, fdy, 1.0f);
-                /* Right of the travel direction (y grows downward). Opposite
-                   flows drift to opposite walls and the corridor sorts into lanes. */
-                steer_add(st, -fdy, fdx, 0.22f);
+                /* Optional keep-right. Default weight is 0, so goals do not impose lanes. */
+                if (m->keep_right > 0.0f) steer_add(st, -fdy, fdx, m->keep_right);
             } else steer_add(st, pdx, pdy, 1.0f);
         } else if (pd > STOP_RADIUS) {
             steer_add(st, pdx, pdy, 1.0f);
@@ -1116,33 +1219,43 @@ static void rebuild_hash(World *w) {
     for (size_t i = 0; i < s->count; ++i) hashgrid_add(w->hashgrid, s->x[i], s->y[i], i);
 }
 
+static void note_pair(World *w, float ratio, uint32_t *touching) {
+    if (ratio < 0.0f) ratio = 0.0f;
+    int bin = (int)(ratio * 128.0f);
+    if (bin < 0) bin = 0;
+    if (bin > 127) bin = 127;
+    w->overlap_hist[bin]++;
+    w->overlap_samples++;
+    if (ratio > 1.0e-4f) (*touching)++;
+    if (ratio > w->overlap_peak) w->overlap_peak = ratio;
+}
+
 static void measure_overlap(World *w) {
     Swarm *s = w->swarm;
     int nans = 0;
+    uint32_t touching = 0;
     for (size_t a = 0; a < s->count; ++a) {
         if (!isfinite(s->x[a]) || !isfinite(s->y[a]) || !isfinite(s->vx[a]) || !isfinite(s->vy[a])) nans++;
-        int32_t cx = cell_coord(w->hashgrid->cell_dim, s->x[a]);
-        int32_t cy = cell_coord(w->hashgrid->cell_dim, s->y[a]);
-        for (int oy = -1; oy <= 1; ++oy) {
-            for (int ox = -1; ox <= 1; ++ox) {
-                HashCell *cell = hashgrid_find(w->hashgrid, cx + ox, cy + oy);
-                if (!cell) continue;
-                for (size_t n = 0; n < cell->count; ++n) {
-                    size_t b = cell->indices[n];
-                    if (b <= a) continue;
-                    float dx = s->x[b] - s->x[a];
-                    float dy = s->y[b] - s->y[a];
-                    float d = sqrtf(dx * dx + dy * dy);
-                    float overlap = s->r[a] + s->r[b] - d;
-                    if (overlap <= 0.0f) continue;
-                    float basis = s->r[a] < s->r[b] ? s->r[a] : s->r[b];
-                    if (basis < 1.0e-3f) continue;
-                    float ratio = overlap / basis;
-                    if (ratio > w->overlap_peak) w->overlap_peak = ratio;
-                }
+    }
+    /* Near pairs only: d < ri+rj+8. Far pairs are a zero overlap and would
+       bury the percentile. Brute force so a crush cannot hide between hash cells. */
+    if (s->count <= 400) {
+        for (size_t a = 0; a < s->count; ++a) {
+            for (size_t b = a + 1; b < s->count; ++b) {
+                float dx = s->x[b] - s->x[a];
+                float dy = s->y[b] - s->y[a];
+                float d = sqrtf(dx * dx + dy * dy);
+                float reach = s->r[a] + s->r[b] + 8.0f;
+                if (d > reach) continue;
+                float basis = s->r[a] < s->r[b] ? s->r[a] : s->r[b];
+                if (basis < 1.0e-3f) continue;
+                float ratio = (s->r[a] + s->r[b] - d) / basis;
+                if (ratio < 0.0f) ratio = 0.0f;
+                note_pair(w, ratio, &touching);
             }
         }
     }
+    if (touching > w->touching_peak) w->touching_peak = touching;
     if (nans > 0) w->nan_events += (uint32_t)nans;
 }
 
@@ -1151,10 +1264,13 @@ static void integrate_agent(World *w, size_t a) {
     float x0 = s->x[a];
     float y0 = s->y[a];
     int is_mob = a < w->map_cap && mob_ok(w, w->agent_mob[a]);
-    if (is_mob) {
+    if (is_mob && w->clamp_contacts) {
         float am = sqrtf(s->ax[a] * s->ax[a] + s->ay[a] * s->ay[a]);
         if (am > MOB_ACCEL_MAX) {
             float scale = MOB_ACCEL_MAX / am;
+            float ratio = am / MOB_ACCEL_MAX;
+            w->clamp_hits++;
+            if (ratio > w->clamp_peak_ratio) w->clamp_peak_ratio = ratio;
             s->ax[a] *= scale;
             s->ay[a] *= scale;
         }
@@ -1181,6 +1297,9 @@ static void integrate_agent(World *w, size_t a) {
     }
     s->ax[a] = 0.0f;
     s->ay[a] = 0.0f;
+    if (s->x[a] < 0.0f || s->x[a] > (float)WIN_WIDTH || s->y[a] < 0.0f || s->y[a] > (float)WIN_HEIGHT) {
+        w->escapes++;
+    }
     if (s->x[a] - s->r[a] < 0.0f || s->x[a] + s->r[a] > (float)WIN_WIDTH) {
         s->x[a] -= s->vx[a] * PHYSICS_DT * 2.0f;
         s->vx[a] *= -1.0f;
@@ -1219,8 +1338,10 @@ void world_step(World *w) {
         speed *= (1.0f - p) + p * 1.8f;
         if (m->mode == MODE_HOLD || m->mode == MODE_STOP) speed = 0.0f;
         if (goal_dist >= 0.0f) {
-            if (goal_dist <= STOP_RADIUS) speed = 0.0f;
-            else if (goal_dist < SLOW_RADIUS) speed *= goal_dist / SLOW_RADIUS;
+            float stop_r = m->stop_radius < 0.0f ? STOP_RADIUS : m->stop_radius;
+            float slow_r = m->slow_radius < 0.0f ? SLOW_RADIUS : m->slow_radius;
+            if (stop_r > 0.0f && goal_dist <= stop_r) speed = 0.0f;
+            else if (slow_r > 0.0f && goal_dist < slow_r) speed *= goal_dist / slow_r;
         }
         w->spd[a] = speed;
     }
@@ -1249,6 +1370,26 @@ void world_step(World *w) {
                 for (size_t n = 0; n < cell->count; ++n) {
                     size_t b = cell->indices[n];
                     if (b != a) social_on(w, a, b);
+                }
+            }
+        }
+        if (m && !w->clamp_contacts) {
+            float am = sqrtf(s->ax[a] * s->ax[a] + s->ay[a] * s->ay[a]);
+            if (am > MOB_ACCEL_MAX) {
+                float ratio = am / MOB_ACCEL_MAX;
+                w->clamp_hits++;
+                if (ratio > w->clamp_peak_ratio) w->clamp_peak_ratio = ratio;
+                float scale = MOB_ACCEL_MAX / am;
+                s->ax[a] *= scale;
+                s->ay[a] *= scale;
+            }
+        }
+        for (int oy = -1; oy <= 1; ++oy) {
+            for (int ox = -1; ox <= 1; ++ox) {
+                HashCell *cell = hashgrid_find(w->hashgrid, cx + ox, cy + oy);
+                if (!cell) continue;
+                for (size_t n = 0; n < cell->count; ++n) {
+                    size_t b = cell->indices[n];
                     float agg = 0.5f * (agent_aggression(w, a) + agent_aggression(w, b));
                     repel(s, a, b, CONTACT_K * agg, CONTACT_C, CONTACT_MU, cutoff);
                 }
@@ -1258,6 +1399,16 @@ void world_step(World *w) {
             repel_wall(s, a, w->walls->x1[k], w->walls->y1[k], w->walls->x2[k], w->walls->y2[k],
                        CONTACT_K, CONTACT_C, CONTACT_MU);
         }
+    }
+    if (w->trails && w->ground) {
+        for (size_t a = 0; a < s->count; ++a) {
+            int cx = (int)floorf(s->x[a] / FLOW_CELL);
+            int cy = (int)floorf(s->y[a] / FLOW_CELL);
+            if (cx < 0 || cy < 0 || cx >= FLOW_W || cy >= FLOW_H) continue;
+            float *g = &w->ground[(size_t)cy * FLOW_W + (size_t)cx];
+            *g = fmaxf(0.16f, *g * 0.985f);
+        }
+        w->cost_epoch++;
     }
     for (size_t a = 0; a < s->count; ++a) integrate_agent(w, a);
     rebuild_hash(w);

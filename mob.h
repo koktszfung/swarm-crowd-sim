@@ -83,6 +83,11 @@ HashGrid *world_hashgrid(World *world);
 uint32_t world_wall_crossings(const World *world);
 uint32_t world_nan_events(const World *world);
 float    world_overlap_peak(const World *world);
+float    world_overlap_p99(const World *world);
+uint32_t world_touching_peak(const World *world);
+uint32_t world_escapes(const World *world);
+uint32_t world_clamp_hits(const World *world);
+float    world_clamp_peak_ratio(const World *world);
 
 MobId  world_agent_mob(const World *world, size_t agent);
 int    world_mob_slots(void);
@@ -119,3 +124,12 @@ void   mob_disperse(World *world, MobId id, Vec2 centre, float strength, float d
 void   mob_make_way(World *world, MobId id, int mover, float cone);
 void   mob_set_panic(World *world, MobId id, float panic);
 void   mob_set_aggression(World *world, MobId id, float aggression);
+void   mob_set_keep_right(World *world, MobId id, float bias);
+void   mob_set_approach(World *world, MobId id, float stop_radius, float slow_radius);
+
+void   world_set_ground_cost(World *world, float x, float y, float cost);
+void   world_enable_trails(World *world, int on);
+int    world_flow_width(void);
+int    world_flow_height(void);
+float  world_ground_cost(const World *world, int cx, int cy);
+float  world_flow_length(World *world, float x0, float y0, float x1, float y1);

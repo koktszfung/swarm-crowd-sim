@@ -17,7 +17,7 @@
 #include "mob.h"
 #include "scenario.h"
 
-int frame_write_ppm(const char *path, World *world);
+int frame_write_ppm(const char *path, World *world, const Scenario *scenario, int step);
 
 static TTF_Font *open_ui_font(int size) {
     const char *paths[] = {
@@ -53,8 +53,10 @@ static void usage(void) {
             "usage:\n"
             "  ./main [--scenario NAME] [--seed S]\n"
             "  ./main --headless --scenario NAME --seed S --steps N --csv out.csv [--frames dir] [--stride K]\n"
-            "scenarios: funnel (default), door, settle, lanes, sandbox, hardcase\n"
-            "keys: 1 funnel, 2 door, 3 settle, 4 lanes, 5 sandbox, Tab cycle mobs,\n"
+            "scenarios: funnel, door, settle, lanes, compress, circle_pit, two_doors,\n"
+            "          make_way, phantom_jam, desire_paths, herd, sandbox, hardcase\n"
+            "keys: 0 funnel, 1 door, 2 settle, 3 lanes, 4 circle pit, 5 two doors,\n"
+            "      6 make way, 7 phantom jam, 8 desire paths, 9 herd. Tab cycles mobs,\n"
             "      right-click sets the selected mob goal, drag selects, G groups the selection,\n"
             "      space pauses, period steps, F1 debug, WASD pan, -/= zoom, R resets the camera\n");
 }
@@ -140,7 +142,7 @@ static int run_headless(const Cli *cli) {
         if (cli->frames && cli->frames[0] && (step % cli->stride) == 0) {
             char path[512];
             snprintf(path, sizeof(path), "%s/frame_%04d.ppm", cli->frames, step / cli->stride);
-            if (!frame_write_ppm(path, world)) fprintf(stderr, "Failed to write %s\n", path);
+            if (!frame_write_ppm(path, world, scenario, step)) fprintf(stderr, "Failed to write %s\n", path);
         }
     }
     scenario_report(scenario, world, stdout);
@@ -313,9 +315,13 @@ int main(int argc, char **argv) {
             }
         }
 
-        const char *switch_names[] = {"funnel", "door", "settle", "lanes", "sandbox"};
-        for (int i = 0; i < 5; ++i) {
-            SDL_Scancode code = (SDL_Scancode)(SDL_SCANCODE_1 + i);
+        const char *switch_names[] = {
+            "funnel", "door", "settle", "lanes",
+            "circle_pit", "two_doors", "make_way", "phantom_jam",
+            "desire_paths", "herd"
+        };
+        for (int i = 0; i < 10; ++i) {
+            SDL_Scancode code = (i == 0) ? SDL_SCANCODE_0 : (SDL_Scancode)(SDL_SCANCODE_1 + (i - 1));
             if (!(curr_keys[code] && !prev_keys[code])) continue;
             World *rebuilt = world_create(4096, 256);
             if (!rebuilt) break;
@@ -417,20 +423,24 @@ int main(int argc, char **argv) {
         }
         UNUSED(hashgrid);
 
-        SDL_SetRenderDrawColor(renderer, 50, 150, 255, 255);
+        int crowd_scene = strcmp(scenario_name, "funnel") != 0 && strcmp(scenario_name, "hardcase") != 0;
+        if (crowd_scene) SDL_SetRenderDrawColor(renderer, 238, 234, 226, 255);
+        else SDL_SetRenderDrawColor(renderer, 50, 150, 255, 255);
         SDL_RenderClear(renderer);
         for (size_t i = 0; i < swarm->count; ++i) {
-            uint8_t cr = 255, cg = 255, cb = 255;
+            uint8_t cr = 43, cg = 58, cb = 103;
             MobId mob = world_agent_mob(world, i);
             if (mob_alive(world, mob)) mob_rgb(world, mob, &cr, &cg, &cb);
-            if (agent_selected(&selection, i) || mob == selected) {
-                render_circle_float_colored(renderer, world_camera, circleatlas, swarm->r[i] + 3.0f,
+            else if (!crowd_scene) { cr = 255; cg = 255; cb = 255; }
+            if (agent_selected(&selection, i)) {
+                render_circle_float_colored(renderer, world_camera, circleatlas, swarm->r[i] + 2.0f,
                                             swarm->x[i], swarm->y[i], 255, 255, 255);
             }
             render_circle_float_colored(renderer, world_camera, circleatlas, swarm->r[i],
                                         swarm->x[i], swarm->y[i], cr, cg, cb);
         }
-        SDL_SetRenderDrawColor(renderer, 12, 16, 28, 255);
+        if (crowd_scene) SDL_SetRenderDrawColor(renderer, 27, 36, 68, 255);
+        else SDL_SetRenderDrawColor(renderer, 12, 16, 28, 255);
         for (size_t i = 0; i < walls->count; ++i) {
             render_segment(renderer, world_camera, walls->x1[i], walls->y1[i], walls->x2[i], walls->y2[i]);
         }
@@ -457,10 +467,20 @@ int main(int argc, char **argv) {
         }
 
         float fps = frame_tick > 0 ? 1000.0f / (float)frame_tick : 0.0f;
-        char hud[160];
-        snprintf(hud, sizeof(hud), "%s  mob %d  agents %zu  %s  %.0f fps",
-                 scenario_name, (int)selected, swarm->count, paused ? "pause" : "run", fps);
-        render_text_colored(renderer, screen_camera, glyphatlas, hud, 8, 6, 255, 255, 255);
+        SceneHud view;
+        scenario_hud(scenario, &view);
+        if (crowd_scene && view.title[0]) {
+            render_text_colored(renderer, screen_camera, glyphatlas, view.title, 24, 18, 27, 36, 68);
+            char line[96];
+            snprintf(line, sizeof(line), "%s %.1f   %s %.1f", view.a_label, view.a, view.b_label, view.b);
+            render_text_colored(renderer, screen_camera, glyphatlas, line, WIN_WIDTH - 280, 18, 27, 36, 68);
+            render_text_colored(renderer, screen_camera, glyphatlas, view.caption, 48, WIN_HEIGHT - 36, 27, 36, 68);
+        } else {
+            char hud[160];
+            snprintf(hud, sizeof(hud), "%s  mob %d  agents %zu  %s  %.0f fps",
+                     scenario_name, (int)selected, swarm->count, paused ? "pause" : "run", fps);
+            render_text_colored(renderer, screen_camera, glyphatlas, hud, 8, 6, 255, 255, 255);
+        }
 
         if (perf_start_ms == 0) perf_start_ms = this_tick;
         uint32_t elapsed_ms = this_tick - perf_start_ms;

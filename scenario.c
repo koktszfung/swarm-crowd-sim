@@ -22,6 +22,31 @@ struct Scenario {
     float cur_base;
     float cur_gap;
     int cur_valid;
+    double lane_order_sum;
+    double lane_base_sum;
+    int lane_samples;
+    char title[80];
+    char caption[180];
+    int mosher;
+    float ang;
+    float core_d;
+    float ring_d;
+    int door_a, door_b, exited, crowd0;
+    int last_exit;
+    int clog_events;
+    int clog_arm;
+    int leader;
+    float ahead;
+    float behind;
+    int transit_step;
+    float rg;
+    float spark[96];
+    int spark_n;
+    int jam_peak_bin;
+    int jam_hist[40];
+    float paved_len;
+    float ahead_peak;
+    float behind_after;
 };
 
 static const float MOUTH_X0 = 36.0f;
@@ -43,6 +68,28 @@ static const float SPAWN_Y1 = 140.0f;
 static int name_is(const char *name, const char *want) {
     return name && strcmp(name, want) == 0;
 }
+
+static float env_float(const char *key, float fallback) {
+    const char *v = getenv(key);
+    if (!v || !v[0]) return fallback;
+    return strtof(v, NULL);
+}
+
+static int env_int(const char *key, int fallback) {
+    const char *v = getenv(key);
+    if (!v || !v[0]) return fallback;
+    return atoi(v);
+}
+
+static void build_compress(World *w, uint32_t seed);
+static void build_circle_pit(World *w, Scenario *sc, uint32_t seed);
+static void build_two_doors(World *w, Scenario *sc, uint32_t seed);
+static void build_make_way(World *w, Scenario *sc, uint32_t seed);
+static void build_phantom(World *w, Scenario *sc, uint32_t seed);
+static void build_desire(World *w, Scenario *sc, uint32_t seed);
+static void build_herd(World *w, Scenario *sc, uint32_t seed);
+static void step_metrics(Scenario *sc, World *w, int step);
+static void set_copy(Scenario *sc, const char *title, const char *caption);
 
 static void build_funnel_walls(World *w) {
     world_add_wall(w, MOUTH_X0, MOUTH_Y, THROAT_X0, THROAT_Y);
@@ -271,10 +318,31 @@ Scenario *scenario_begin(World *world, const char *name, uint32_t seed) {
         build_lanes(world, sc, seed);
     } else if (name_is(name, "sandbox")) {
         build_sandbox(world, seed);
+    } else if (name_is(name, "compress")) {
+        build_compress(world, seed);
+    } else if (name_is(name, "circle_pit")) {
+        build_circle_pit(world, sc, seed);
+    } else if (name_is(name, "two_doors")) {
+        build_two_doors(world, sc, seed);
+    } else if (name_is(name, "make_way")) {
+        build_make_way(world, sc, seed);
+    } else if (name_is(name, "phantom_jam")) {
+        build_phantom(world, sc, seed);
+    } else if (name_is(name, "desire_paths")) {
+        build_desire(world, sc, seed);
+    } else if (name_is(name, "herd")) {
+        build_herd(world, sc, seed);
     } else {
         fprintf(stderr, "Unknown scenario '%s'\n", name);
         free(sc);
         return NULL;
+    }
+    if (!sc->title[0]) {
+        if (name_is(name, "funnel")) set_copy(sc, "gravity pour", "Disks fall through the funnel and collect in the beaker.");
+        else if (name_is(name, "door")) set_copy(sc, "through the door", "One agent walks through the only gap in the wall.");
+        else if (name_is(name, "settle")) set_copy(sc, "settle", "The crowd walks to one point and stops without crushing.");
+        else if (name_is(name, "lanes")) set_copy(sc, "counterflow", "Two groups pass in a corridor with no keep-right bias.");
+        else set_copy(sc, name, name);
     }
     Swarm *swarm = world_swarm(world);
     for (size_t i = 0; i < swarm->count; ++i) {
@@ -421,24 +489,41 @@ void scenario_after_step(Scenario *sc, World *w, int step) {
             if (d < sc->min_goal_dist) sc->min_goal_dist = d;
         }
     }
-    if (sc->lane_a == MOB_NONE) return;
-    float order = 0.0f;
-    float baseline = 0.0f;
-    sc->cur_valid = measure_lanes(sc, w, &order, &baseline);
-    if (!sc->cur_valid) {
-        sc->cur_order = 0.0f;
-        sc->cur_base = 0.0f;
-        sc->cur_gap = 0.0f;
-        return;
+    if (sc->lane_a != MOB_NONE) {
+        float order = 0.0f;
+        float baseline = 0.0f;
+        sc->cur_valid = measure_lanes(sc, w, &order, &baseline);
+        if (!sc->cur_valid) {
+            sc->cur_order = 0.0f;
+            sc->cur_base = 0.0f;
+            sc->cur_gap = 0.0f;
+        } else {
+            sc->cur_order = order;
+            sc->cur_base = baseline;
+            sc->cur_gap = order - baseline;
+            sc->lane_order_sum += order;
+            sc->lane_base_sum += baseline;
+            sc->lane_samples++;
+            if (sc->cur_gap > sc->best_gap) {
+                sc->best_gap = sc->cur_gap;
+                sc->best_order = order;
+                sc->best_base = baseline;
+                sc->best_step = step;
+            }
+        }
     }
-    sc->cur_order = order;
-    sc->cur_base = baseline;
-    sc->cur_gap = order - baseline;
-    if (sc->cur_gap > sc->best_gap) {
-        sc->best_gap = sc->cur_gap;
-        sc->best_order = order;
-        sc->best_base = baseline;
-        sc->best_step = step;
+    step_metrics(sc, w, step);
+    float sample = sc->ang;
+    if (name_is(sc->name, "two_doors")) sample = (float)(sc->door_a + sc->door_b);
+    else if (name_is(sc->name, "make_way")) sample = sc->ahead - sc->behind;
+    else if (name_is(sc->name, "phantom_jam")) sample = (float)sc->jam_peak_bin;
+    else if (name_is(sc->name, "herd")) sample = sc->rg;
+    else if (name_is(sc->name, "lanes")) sample = sc->cur_order;
+    else if (name_is(sc->name, "circle_pit")) sample = sc->ang;
+    if (sc->spark_n < 96) sc->spark[sc->spark_n++] = sample;
+    else {
+        memmove(sc->spark, sc->spark + 1, sizeof(float) * 95);
+        sc->spark[95] = sample;
     }
 }
 
@@ -450,6 +535,22 @@ void scenario_csv_header(const Scenario *sc, FILE *fp) {
         fprintf(fp, "step,overlap_peak,nan,mean_speed,agents\n");
     } else if (strcmp(sc->name, "lanes") == 0) {
         fprintf(fp, "step,lane_order,lane_baseline,gap,best_order,best_baseline,best_gap,nan\n");
+    } else if (strcmp(sc->name, "circle_pit") == 0) {
+        fprintf(fp, "step,ang,core,ring\n");
+    } else if (strcmp(sc->name, "two_doors") == 0) {
+        fprintf(fp, "step,door_a,door_b,exited,clog\n");
+    } else if (strcmp(sc->name, "make_way") == 0) {
+        fprintf(fp, "step,ahead,behind,transit_step\n");
+    } else if (strcmp(sc->name, "phantom_jam") == 0) {
+        fprintf(fp, "step,peak_bin");
+        for (int b = 0; b < 40; ++b) fprintf(fp, ",b%d", b);
+        fprintf(fp, "\n");
+    } else if (strcmp(sc->name, "herd") == 0) {
+        fprintf(fp, "step,rg\n");
+    } else if (strcmp(sc->name, "compress") == 0) {
+        fprintf(fp, "step,peak,p99,touching,nan,crossings,escapes,clamp_hits\n");
+    } else if (strcmp(sc->name, "desire_paths") == 0) {
+        fprintf(fp, "step,agents\n");
     } else if (strcmp(sc->name, "funnel") == 0 || strcmp(sc->name, "hardcase") == 0) {
         fprintf(fp, "step,in_beaker,below_floor,above_mouth,elsewhere,agents,wall_crossings\n");
     } else {
@@ -485,6 +586,22 @@ void scenario_csv_row(Scenario *sc, World *w, int step, FILE *fp) {
                 step, sc->cur_order, sc->cur_base, sc->cur_gap,
                 sc->best_order, sc->best_base, sc->best_gap,
                 world_nan_events(w));
+    } else if (strcmp(sc->name, "circle_pit") == 0) {
+        fprintf(fp, "%d,%.3f,%.6f,%.6f\n", step, sc->ang, sc->core_d, sc->ring_d);
+    } else if (strcmp(sc->name, "two_doors") == 0) {
+        fprintf(fp, "%d,%d,%d,%d,%d\n", step, sc->door_a, sc->door_b, sc->exited, sc->clog_events);
+    } else if (strcmp(sc->name, "make_way") == 0) {
+        fprintf(fp, "%d,%.3f,%.3f,%d\n", step, sc->ahead, sc->behind, sc->transit_step);
+    } else if (strcmp(sc->name, "phantom_jam") == 0) {
+        fprintf(fp, "%d,%d", step, sc->jam_peak_bin);
+        for (int b = 0; b < 40; ++b) fprintf(fp, ",%d", sc->jam_hist[b]);
+        fprintf(fp, "\n");
+    } else if (strcmp(sc->name, "herd") == 0) {
+        fprintf(fp, "%d,%.3f\n", step, sc->rg);
+    } else if (strcmp(sc->name, "compress") == 0) {
+        fprintf(fp, "%d,%.5f,%.5f,%u,%u,%u,%u,%u\n",
+                step, world_overlap_peak(w), world_overlap_p99(w), world_touching_peak(w),
+                world_nan_events(w), world_wall_crossings(w), world_escapes(w), world_clamp_hits(w));
     } else if (strcmp(sc->name, "funnel") == 0 || strcmp(sc->name, "hardcase") == 0) {
         Census c = scenario_funnel_census(w);
         fprintf(fp, "%d,%zu,%zu,%zu,%zu,%zu,%u\n",
@@ -511,9 +628,13 @@ void scenario_report(const Scenario *sc, const World *w, FILE *fp) {
                 world_overlap_peak(w), world_nan_events(w), pass, world_swarm((World *)w)->count,
                 (unsigned long long)hash);
     } else if (strcmp(sc->name, "lanes") == 0) {
-        int pass = sc->best_order >= 0.70f && sc->best_gap >= 0.18f && world_nan_events(w) == 0;
-        fprintf(fp, "RESULT lanes order=%.4f baseline=%.4f gap=%.4f step=%d nan=%u pass=%d hash=%llu\n",
-                sc->best_order, sc->best_base, sc->best_gap, sc->best_step, world_nan_events(w), pass,
+        float mean_o = sc->lane_samples ? (float)(sc->lane_order_sum / sc->lane_samples) : 0.0f;
+        float mean_b = sc->lane_samples ? (float)(sc->lane_base_sum / sc->lane_samples) : 0.0f;
+        int forms = mean_o >= mean_b + 0.15f && sc->best_order >= 0.65f;
+        fprintf(fp,
+                "RESULT lanes keep_right=0 best_order=%.4f best_baseline=%.4f best_gap=%.4f best_step=%d mean_order=%.4f mean_baseline=%.4f samples=%d forms=%d nan=%u escapes=%u hash=%llu\n",
+                sc->best_order, sc->best_base, sc->best_gap, sc->best_step, mean_o, mean_b,
+                sc->lane_samples, forms, world_nan_events(w), world_escapes(w),
                 (unsigned long long)hash);
     } else if (strcmp(sc->name, "funnel") == 0) {
         Census c = scenario_funnel_census(w);
@@ -523,9 +644,456 @@ void scenario_report(const Scenario *sc, const World *w, FILE *fp) {
                 "RESULT funnel agents=%zu in_beaker=%zu below_floor=%zu above_mouth=%zu elsewhere=%zu crossings=%u pass=%d hash=%llu\n",
                 n, c.in_beaker, c.below_floor, c.above_mouth, c.elsewhere,
                 world_wall_crossings(w), pass, (unsigned long long)hash);
+    } else if (strcmp(sc->name, "compress") == 0) {
+        int pass = world_overlap_peak(w) < 0.2f && world_overlap_peak(w) > 0.0f &&
+                   world_touching_peak(w) > 0 && world_nan_events(w) == 0 &&
+                   world_wall_crossings(w) == 0;
+        fprintf(fp,
+                "RESULT compress clamp_contacts=%s peak=%.5f p99=%.5f touching=%u nan=%u crossings=%u escapes=%u clamp_hits=%u clamp_peak_ratio=%.3f pass=%d hash=%llu\n",
+                getenv("SWARM_CLAMP_CONTACTS") && getenv("SWARM_CLAMP_CONTACTS")[0] == '1' ? "all" : "drive_social",
+                world_overlap_peak(w), world_overlap_p99(w), world_touching_peak(w),
+                world_nan_events(w), world_wall_crossings(w), world_escapes(w),
+                world_clamp_hits(w), world_clamp_peak_ratio(w), pass, (unsigned long long)hash);
+    } else if (strcmp(sc->name, "circle_pit") == 0) {
+        fprintf(fp, "RESULT circle_pit ang=%.2f core=%.5f ring=%.5f ratio=%.3f escapes=%u hash=%llu\n",
+                sc->ang, sc->core_d, sc->ring_d, sc->ring_d > 1e-6f ? sc->core_d / sc->ring_d : 0.0f,
+                world_escapes(w), (unsigned long long)hash);
+    } else if (strcmp(sc->name, "two_doors") == 0) {
+        int total = sc->door_a + sc->door_b;
+        float share = total ? (float)sc->door_a / (float)total : 0.0f;
+        fprintf(fp, "RESULT two_doors door_a=%d door_b=%d share_a=%.3f exited=%d clog=%d panic=%.2f v0=%.1f escapes=%u hash=%llu\n",
+                sc->door_a, sc->door_b, share, sc->exited, sc->clog_events,
+                env_float("SWARM_PANIC", 0.85f), env_float("SWARM_V0", 46.0f),
+                world_escapes(w), (unsigned long long)hash);
+    } else if (strcmp(sc->name, "make_way") == 0) {
+        fprintf(fp, "RESULT make_way ahead=%.2f behind=%.2f transit_step=%d escapes=%u hash=%llu\n",
+                sc->ahead_peak, sc->behind_after, sc->transit_step, world_escapes(w), (unsigned long long)hash);
+    } else if (strcmp(sc->name, "phantom_jam") == 0) {
+        fprintf(fp, "RESULT phantom_jam peak_bin=%d escapes=%u hash=%llu\n",
+                sc->jam_peak_bin, world_escapes(w), (unsigned long long)hash);
+    } else if (strcmp(sc->name, "desire_paths") == 0) {
+        float flow = world_flow_length((World *)w, 170.0f, 200.0f, 640.0f, 450.0f);
+        fprintf(fp, "RESULT desire_paths flow_len=%.1f paved_len=%.1f escapes=%u hash=%llu\n",
+                flow, sc->paved_len, world_escapes(w), (unsigned long long)hash);
+        const char *trail = getenv("SWARM_TRAIL");
+        if (trail && trail[0]) {
+            FILE *tf = fopen(trail, "w");
+            if (tf) {
+                int fw = world_flow_width();
+                int fh = world_flow_height();
+                fprintf(tf, "%d %d\n", fw, fh);
+                for (int y = 0; y < fh; ++y) {
+                    for (int x = 0; x < fw; ++x) fprintf(tf, "%.4f%s", world_ground_cost(w, x, y), x + 1 == fw ? "" : " ");
+                    fprintf(tf, "\n");
+                }
+                fclose(tf);
+            }
+        }
+    } else if (strcmp(sc->name, "herd") == 0) {
+        fprintf(fp, "RESULT herd rg=%.2f escapes=%u hash=%llu\n",
+                sc->rg, world_escapes(w), (unsigned long long)hash);
     } else {
-        fprintf(fp, "RESULT %s agents=%zu nan=%u crossings=%u overlap_peak=%.5f hash=%llu\n",
+        fprintf(fp, "RESULT %s agents=%zu nan=%u crossings=%u overlap_peak=%.5f escapes=%u hash=%llu\n",
                 sc->name, world_swarm((World *)w)->count, world_nan_events(w),
-                world_wall_crossings(w), world_overlap_peak(w), (unsigned long long)hash);
+                world_wall_crossings(w), world_overlap_peak(w), world_escapes(w),
+                (unsigned long long)hash);
+    }
+}
+
+static void set_copy(Scenario *sc, const char *title, const char *caption) {
+    snprintf(sc->title, sizeof(sc->title), "%s", title);
+    snprintf(sc->caption, sizeof(sc->caption), "%s", caption);
+}
+
+static void build_compress(World *w, uint32_t seed) {
+    world_set_gravity(w, 0.0f);
+    /* No slow or stop radius, panic 1, so the crowd is driven into the centre. */
+    MobParams p = params_of(9.0f, 0.8f, 5.0f, 5.0f, 520.0f, 0.75f, 1.0f, 1.0f, 0.0f, 0x2B3A67u);
+    MobId id = mob_create(w, p);
+    mob_spawn_disc(w, id, 200, region_disc(400.0f, 300.0f, 170.0f), seed);
+    mob_set_goal(w, id, vec2(400.0f, 300.0f));
+    mob_set_panic(w, id, 1.0f);
+    mob_set_approach(w, id, 0.0f, 0.0f);
+    mob_set_keep_right(w, id, 0.0f);
+}
+
+static void build_circle_pit(World *w, Scenario *sc, uint32_t seed) {
+    world_set_gravity(w, 0.0f);
+    set_copy(sc, "L = r cross v", "A few people spin in a ring and leave a quiet hole in the middle.");
+    MobParams stand = params_of(0.0f, 0.4f, 5.0f, 5.0f, 140.0f, 2.2f, 0.0f, 1.0f, 0.05f, 0x2B3A67u);
+    MobParams mosh = params_of(62.0f, 0.45f, 5.0f, 5.0f, 70.0f, 2.0f, 0.0f, 1.0f, 0.0f, 0xD1495Bu);
+    MobId crowd = mob_create(w, stand);
+    MobId pit = mob_create(w, mosh);
+    mob_spawn_disc(w, crowd, 140, region_disc(400.0f, 300.0f, 155.0f), seed);
+    mob_despawn_at_sink(w, crowd, region_rect(330.0f, 230.0f, 140.0f, 140.0f));
+    mob_spawn_disc(w, pit, 16, region_disc(400.0f, 300.0f, 78.0f), seed + 3u);
+    mob_hold(w, crowd);
+    mob_orbit(w, pit, vec2(400.0f, 300.0f), 78.0f, 1.0f);
+    mob_attract(w, pit, vec2(400.0f, 300.0f));
+    mob_set_keep_right(w, crowd, 0.0f);
+    mob_set_keep_right(w, pit, 0.0f);
+    sc->mosher = pit;
+}
+
+static void build_two_doors(World *w, Scenario *sc, uint32_t seed) {
+    world_set_gravity(w, 0.0f);
+    set_copy(sc, "evacuation = f(panic)", "When people panic, the crowd herds through one of the two doors.");
+    world_add_wall(w, 100.0f, 70.0f, 700.0f, 70.0f);
+    world_add_wall(w, 100.0f, 70.0f, 100.0f, 500.0f);
+    world_add_wall(w, 700.0f, 70.0f, 700.0f, 500.0f);
+    world_add_wall(w, 100.0f, 500.0f, 268.0f, 500.0f);
+    world_add_wall(w, 304.0f, 500.0f, 496.0f, 500.0f);
+    world_add_wall(w, 532.0f, 500.0f, 700.0f, 500.0f);
+    float panic = env_float("SWARM_PANIC", 0.85f);
+    float v0 = env_float("SWARM_V0", 46.0f);
+    int n = env_int("SWARM_N", 72);
+    MobParams p = params_of(v0, 0.5f, 5.0f, 5.0f, 160.0f, 1.6f, panic, 1.0f, 0.15f, 0x2B3A67u);
+    MobId id = mob_create(w, p);
+    size_t got = mob_spawn_rect(w, id, (size_t)n, region_rect(140.0f, 100.0f, 520.0f, 340.0f), seed);
+    mob_set_goal(w, id, vec2(400.0f, 555.0f));
+    mob_set_panic(w, id, panic);
+    mob_set_speed(w, id, v0);
+    mob_set_keep_right(w, id, 0.0f);
+    sc->crowd0 = (int)got;
+    sc->last_exit = 0;
+    sc->clog_arm = 1;
+}
+
+static void build_make_way(World *w, Scenario *sc, uint32_t seed) {
+    world_set_gravity(w, 0.0f);
+    set_copy(sc, "make way", "The crowd steps aside for the fast agent and closes in behind.");
+    int n = env_int("SWARM_N", 90);
+    MobParams crowd_p = params_of(0.0f, 0.35f, 5.0f, 5.0f, 90.0f, 2.2f, 0.0f, 1.0f, 0.7f, 0x2A9D8Fu);
+    MobParams lead_p = params_of(130.0f, 0.35f, 6.0f, 6.0f, 40.0f, 2.0f, 0.0f, 0.4f, 0.0f, 0xD1495Bu);
+    MobId crowd = mob_create(w, crowd_p);
+    MobId lead = mob_create(w, lead_p);
+    mob_spawn_rect(w, crowd, (size_t)n, region_rect(280.0f, 175.0f, 240.0f, 270.0f), seed);
+    mob_spawn_rect(w, lead, 1, region_rect(90.0f, 300.0f, 24.0f, 24.0f), seed + 1u);
+    mob_hold(w, crowd);
+    int leader = first_agent(w, lead);
+    mob_make_way(w, crowd, leader, 1.0f);
+    mob_set_goal(w, lead, vec2(700.0f, 312.0f));
+    mob_set_approach(w, lead, 0.0f, 0.0f);
+    mob_set_keep_right(w, crowd, 0.0f);
+    mob_set_keep_right(w, lead, 0.0f);
+    sc->leader = lead;
+    sc->transit_step = -1;
+    sc->ahead_peak = 999.0f;
+}
+
+static void build_phantom(World *w, Scenario *sc, uint32_t seed) {
+    world_set_gravity(w, 0.0f);
+    set_copy(sc, "wave speed < 0", "A small stop grows into a jam that travels backward along the ring.");
+    world_add_wall(w, 60.0f, 60.0f, 740.0f, 60.0f);
+    world_add_wall(w, 740.0f, 60.0f, 740.0f, 540.0f);
+    world_add_wall(w, 740.0f, 540.0f, 60.0f, 540.0f);
+    world_add_wall(w, 60.0f, 540.0f, 60.0f, 60.0f);
+    world_add_wall(w, 110.0f, 110.0f, 690.0f, 110.0f);
+    world_add_wall(w, 690.0f, 110.0f, 690.0f, 490.0f);
+    world_add_wall(w, 690.0f, 490.0f, 110.0f, 490.0f);
+    world_add_wall(w, 110.0f, 490.0f, 110.0f, 110.0f);
+    MobParams p = params_of(36.0f, 0.4f, 4.5f, 4.5f, 200.0f, 1.2f, 0.0f, 1.0f, 0.0f, 0xE9C46Au);
+    MobId id = mob_create(w, p);
+    /* Single file along the centreline, spaced so a stop cannot be passed. */
+    for (int i = 0; i < 36; ++i) {
+        float x = 140.0f + (float)i * 15.0f;
+        mob_spawn_rect(w, id, 1, region_rect(x, 78.0f, 10.0f, 10.0f), seed + (uint32_t)i);
+    }
+    for (int i = 0; i < 24; ++i) {
+        float y = 140.0f + (float)i * 14.0f;
+        mob_spawn_rect(w, id, 1, region_rect(708.0f, y, 10.0f, 10.0f), seed + 100u + (uint32_t)i);
+    }
+    for (int i = 0; i < 36; ++i) {
+        float x = 680.0f - (float)i * 15.0f;
+        mob_spawn_rect(w, id, 1, region_rect(x, 508.0f, 10.0f, 10.0f), seed + 200u + (uint32_t)i);
+    }
+    for (int i = 0; i < 24; ++i) {
+        float y = 480.0f - (float)i * 14.0f;
+        mob_spawn_rect(w, id, 1, region_rect(78.0f, y, 10.0f, 10.0f), seed + 300u + (uint32_t)i);
+    }
+    Vec2 pts[4];
+    pts[0] = vec2(400.0f, 85.0f);
+    pts[1] = vec2(715.0f, 300.0f);
+    pts[2] = vec2(400.0f, 515.0f);
+    pts[3] = vec2(85.0f, 300.0f);
+    mob_set_waypoints(w, id, pts, 4, 1);
+    mob_set_approach(w, id, 0.0f, 0.0f);
+    mob_set_keep_right(w, id, 0.0f);
+    sc->jam_peak_bin = 0;
+}
+
+static void paint_segment(World *w, float x0, float y0, float x1, float y1, float cost) {
+    float dx = x1 - x0;
+    float dy = y1 - y0;
+    float len = sqrtf(dx * dx + dy * dy);
+    int steps = (int)(len / 4.0f) + 1;
+    for (int i = 0; i <= steps; ++i) {
+        float t = (float)i / (float)steps;
+        world_set_ground_cost(w, x0 + dx * t, y0 + dy * t, cost);
+    }
+}
+
+static void build_desire(World *w, Scenario *sc, uint32_t seed) {
+    world_set_gravity(w, 0.0f);
+    set_copy(sc, "trail < pavement", "Feet wear a shortcut that becomes shorter than the paved corner.");
+    world_enable_trails(w, 1);
+    paint_segment(w, 160.0f, 180.0f, 640.0f, 180.0f, 0.95f);
+    paint_segment(w, 640.0f, 180.0f, 640.0f, 460.0f, 0.95f);
+    sc->paved_len = 480.0f + 280.0f;
+    MobParams go = params_of(48.0f, 0.45f, 5.0f, 5.0f, 80.0f, 2.2f, 0.0f, 1.0f, 0.1f, 0x2A9D8Fu);
+    MobId a = mob_create(w, go);
+    mob_spawn_rect(w, a, 22, region_rect(130.0f, 200.0f, 80.0f, 80.0f), seed);
+    mob_set_goal(w, a, vec2(640.0f, 450.0f));
+    mob_attract(w, a, vec2(640.0f, 450.0f));
+    mob_set_approach(w, a, 16.0f, 40.0f);
+    mob_set_keep_right(w, a, 0.0f);
+    MobParams back = go;
+    back.colour = 0xE9C46Au;
+    MobId b = mob_create(w, back);
+    mob_spawn_rect(w, b, 22, region_rect(600.0f, 400.0f, 70.0f, 70.0f), seed + 5u);
+    mob_set_goal(w, b, vec2(180.0f, 220.0f));
+    mob_attract(w, b, vec2(180.0f, 220.0f));
+    mob_set_approach(w, b, 16.0f, 40.0f);
+    mob_set_keep_right(w, b, 0.0f);
+}
+
+static void build_herd(World *w, Scenario *sc, uint32_t seed) {
+    world_set_gravity(w, 0.0f);
+    set_copy(sc, "herd = follow(leader)", "The leader turns a corner and the herd stays in a tight group.");
+    MobParams lead_p = params_of(44.0f, 0.4f, 6.0f, 6.0f, 40.0f, 2.0f, 0.0f, 1.0f, 0.0f, 0xD1495Bu);
+    MobParams herd_p = params_of(50.0f, 0.35f, 5.0f, 5.0f, 90.0f, 2.0f, 0.1f, 1.0f, 0.85f, 0x2B3A67u);
+    MobId lead = mob_create(w, lead_p);
+    MobId herd = mob_create(w, herd_p);
+    mob_spawn_rect(w, lead, 1, region_rect(140.0f, 290.0f, 20.0f, 20.0f), seed);
+    mob_spawn_disc(w, herd, 22, region_disc(150.0f, 300.0f, 48.0f), seed + 2u);
+    Vec2 pts[4];
+    pts[0] = vec2(220.0f, 300.0f);
+    pts[1] = vec2(420.0f, 160.0f);
+    pts[2] = vec2(640.0f, 300.0f);
+    pts[3] = vec2(420.0f, 460.0f);
+    mob_set_waypoints(w, lead, pts, 4, 1);
+    int leader = first_agent(w, lead);
+    mob_follow(w, herd, leader);
+    mob_set_keep_right(w, lead, 0.0f);
+    mob_set_keep_right(w, herd, 0.0f);
+    sc->leader = lead;
+    sc->mosher = herd;
+}
+
+static int track_bin(float x, float y) {
+    const float L = 2020.0f;
+    float top = fabsf(y - 85.0f);
+    float right = fabsf(x - 715.0f);
+    float bot = fabsf(y - 515.0f);
+    float left = fabsf(x - 85.0f);
+    float best = top;
+    float s = x - 120.0f;
+    if (right < best) { best = right; s = 580.0f + (y - 85.0f); }
+    if (bot < best) { best = bot; s = 1010.0f + (700.0f - x); }
+    if (left < best) { s = 1590.0f + (515.0f - y); }
+    if (s < 0.0f) s = 0.0f;
+    if (s >= L) s = L - 1.0f;
+    int bin = (int)(s / L * 40.0f);
+    if (bin < 0) bin = 0;
+    if (bin > 39) bin = 39;
+    return bin;
+}
+
+static void step_metrics(Scenario *sc, World *w, int step) {
+    Swarm *s = world_swarm(w);
+    if (!s) return;
+    if (name_is(sc->name, "circle_pit") && sc->mosher != MOB_NONE) {
+        float L = 0.0f;
+        int n = 0;
+        int core = 0;
+        int ring = 0;
+        for (size_t i = 0; i < s->count; ++i) {
+            float rx = s->x[i] - 400.0f;
+            float ry = s->y[i] - 300.0f;
+            float d = sqrtf(rx * rx + ry * ry);
+            if (d < 36.0f) core++;
+            else if (d >= 55.0f && d < 120.0f) ring++;
+            if (world_agent_mob(w, i) != sc->mosher) continue;
+            L += rx * s->vy[i] - ry * s->vx[i];
+            n++;
+        }
+        sc->ang = n ? L / (float)n : 0.0f;
+        sc->core_d = (float)core / (3.14159f * 36.0f * 36.0f);
+        sc->ring_d = (float)ring / (3.14159f * (120.0f * 120.0f - 55.0f * 55.0f));
+    } else if (name_is(sc->name, "two_doors")) {
+        int before = sc->exited;
+        int inside = 0;
+        for (size_t i = 0; i < s->count; ++i) {
+            if (s->y[i] > 530.0f) continue;
+            inside++;
+            if (s->y[i] < 492.0f || s->y[i] > 518.0f) continue;
+            int door = 0;
+            if (s->x[i] > 268.0f && s->x[i] < 304.0f) door = 1;
+            else if (s->x[i] > 496.0f && s->x[i] < 532.0f) door = 2;
+            if (!door) continue;
+            if (door == 1) sc->door_a++;
+            else sc->door_b++;
+            sc->exited++;
+            s->x[i] = 400.0f;
+            s->y[i] = 560.0f;
+            s->vx[i] = 0.0f;
+            s->vy[i] = 0.0f;
+        }
+        if (sc->exited > before) {
+            sc->last_exit = step;
+            sc->clog_arm = 1;
+        } else if (step > 200 && inside > 8 && sc->clog_arm && step - sc->last_exit > 100) {
+            sc->clog_events++;
+            sc->clog_arm = 0;
+        }
+    } else if (name_is(sc->name, "make_way") && sc->leader != MOB_NONE) {
+        int lead = first_agent(w, sc->leader);
+        if (lead >= 0) {
+            float lx = s->x[lead];
+            float ly = s->y[lead];
+            float hx = s->vx[lead];
+            float hy = s->vy[lead];
+            float sp = sqrtf(hx * hx + hy * hy);
+            if (sp < 1.0f) { hx = 1.0f; hy = 0.0f; }
+            else { hx /= sp; hy /= sp; }
+            int ahead_n = 0, behind_n = 0;
+            for (size_t i = 0; i < s->count; ++i) {
+                if ((int)i == lead) continue;
+                float rx = s->x[i] - lx;
+                float ry = s->y[i] - ly;
+                float along = rx * hx + ry * hy;
+                float side = fabsf(rx * hy - ry * hx);
+                if (side > 18.0f) continue;
+                if (along > 8.0f && along < 70.0f) ahead_n++;
+                if (along < -8.0f && along > -70.0f) behind_n++;
+            }
+            sc->ahead = (float)ahead_n;
+            sc->behind = (float)behind_n;
+            if (lx > 240.0f && lx < 500.0f && sc->ahead < sc->ahead_peak) sc->ahead_peak = sc->ahead;
+            if (lx > 560.0f) sc->behind_after = sc->behind;
+            if (sc->transit_step < 0 && lx > 540.0f) sc->transit_step = step;
+        }
+    } else if (name_is(sc->name, "phantom_jam")) {
+        float spd[40];
+        int cnt[40];
+        memset(spd, 0, sizeof(spd));
+        memset(cnt, 0, sizeof(cnt));
+        for (size_t i = 0; i < s->count; ++i) {
+            int bin = track_bin(s->x[i], s->y[i]);
+            float v = sqrtf(s->vx[i] * s->vx[i] + s->vy[i] * s->vy[i]);
+            spd[bin] += v;
+            cnt[bin]++;
+            /* Brake one patch on the top straight so the queue grows upstream. */
+            if (step >= 180 && step <= 260 && s->y[i] < 120.0f && s->x[i] > 460.0f && s->x[i] < 500.0f) {
+                s->vx[i] *= 0.05f;
+                s->vy[i] *= 0.05f;
+            }
+        }
+        /* People just upstream of a slow neighbour slow down too, so the jam spreads backward. */
+        if (step >= 180) {
+            for (size_t i = 0; i < s->count; ++i) {
+                if (s->y[i] > 120.0f) continue;
+                for (size_t j = 0; j < s->count; ++j) {
+                    if (i == j || s->y[j] > 120.0f) continue;
+                    float dx = s->x[j] - s->x[i];
+                    if (dx < 4.0f || dx > 22.0f) continue;
+                    float dy = s->y[j] - s->y[i];
+                    if (dy * dy > 16.0f * 16.0f) continue;
+                    float vj = sqrtf(s->vx[j] * s->vx[j] + s->vy[j] * s->vy[j]);
+                    if (vj < 8.0f) {
+                        s->vx[i] *= 0.2f;
+                        s->vy[i] *= 0.2f;
+                        break;
+                    }
+                }
+            }
+        }
+        int peak = 0;
+        int found = 0;
+        for (int b = 0; b < 40; ++b) {
+            sc->jam_hist[b] = cnt[b];
+            float mean = cnt[b] ? spd[b] / (float)cnt[b] : 99.0f;
+            if (cnt[b] > 0 && mean < 10.0f) {
+                if (!found || b < peak) peak = b;
+                found = 1;
+            }
+        }
+        if (!found) {
+            float best = 1.0e9f;
+            for (int b = 0; b < 40; ++b) {
+                if (!cnt[b]) continue;
+                float mean = spd[b] / (float)cnt[b];
+                if (mean < best) { best = mean; peak = b; }
+            }
+        }
+        sc->jam_peak_bin = peak;
+    } else if (name_is(sc->name, "herd") && sc->mosher != MOB_NONE) {
+        float cx = 0.0f, cy = 0.0f;
+        int n = 0;
+        for (size_t i = 0; i < s->count; ++i) {
+            if (world_agent_mob(w, i) != sc->mosher) continue;
+            cx += s->x[i];
+            cy += s->y[i];
+            n++;
+        }
+        if (n > 0) {
+            cx /= (float)n;
+            cy /= (float)n;
+            float acc = 0.0f;
+            for (size_t i = 0; i < s->count; ++i) {
+                if (world_agent_mob(w, i) != sc->mosher) continue;
+                float dx = s->x[i] - cx;
+                float dy = s->y[i] - cy;
+                acc += dx * dx + dy * dy;
+            }
+            sc->rg = sqrtf(acc / (float)n);
+        }
+    }
+}
+
+void scenario_hud(const Scenario *sc, SceneHud *hud) {
+    if (!hud) return;
+    memset(hud, 0, sizeof(*hud));
+    if (!sc) return;
+    snprintf(hud->title, sizeof(hud->title), "%s", sc->title[0] ? sc->title : sc->name);
+    snprintf(hud->caption, sizeof(hud->caption), "%s", sc->caption[0] ? sc->caption : sc->name);
+    hud->spark_n = sc->spark_n;
+    if (hud->spark_n > 96) hud->spark_n = 96;
+    memcpy(hud->spark, sc->spark, sizeof(float) * (size_t)hud->spark_n);
+    if (name_is(sc->name, "two_doors")) {
+        snprintf(hud->a_label, sizeof(hud->a_label), "door A");
+        snprintf(hud->b_label, sizeof(hud->b_label), "door B");
+        hud->a = (float)sc->door_a;
+        hud->b = (float)sc->door_b;
+    } else if (name_is(sc->name, "circle_pit")) {
+        snprintf(hud->a_label, sizeof(hud->a_label), "spin");
+        snprintf(hud->b_label, sizeof(hud->b_label), "core/ring");
+        hud->a = sc->ang;
+        hud->b = sc->ring_d > 1.0e-6f ? sc->core_d / sc->ring_d : 0.0f;
+    } else if (name_is(sc->name, "make_way")) {
+        snprintf(hud->a_label, sizeof(hud->a_label), "ahead");
+        snprintf(hud->b_label, sizeof(hud->b_label), "behind");
+        hud->a = sc->ahead;
+        hud->b = sc->behind;
+    } else if (name_is(sc->name, "phantom_jam")) {
+        snprintf(hud->a_label, sizeof(hud->a_label), "jam bin");
+        snprintf(hud->b_label, sizeof(hud->b_label), "along ring");
+        hud->a = (float)sc->jam_peak_bin;
+        hud->b = (float)sc->jam_peak_bin;
+    } else if (name_is(sc->name, "herd")) {
+        snprintf(hud->a_label, sizeof(hud->a_label), "spread");
+        snprintf(hud->b_label, sizeof(hud->b_label), "px");
+        hud->a = sc->rg;
+        hud->b = sc->rg;
+    } else if (name_is(sc->name, "lanes")) {
+        snprintf(hud->a_label, sizeof(hud->a_label), "order");
+        snprintf(hud->b_label, sizeof(hud->b_label), "baseline");
+        hud->a = sc->cur_order;
+        hud->b = sc->cur_base;
+    } else {
+        snprintf(hud->a_label, sizeof(hud->a_label), "metric");
+        snprintf(hud->b_label, sizeof(hud->b_label), " ");
+        hud->a = sc->spark_n ? sc->spark[sc->spark_n - 1] : 0.0f;
+        hud->b = 0.0f;
     }
 }

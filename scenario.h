@@ -20,3 +20,15 @@ void      scenario_csv_header(const Scenario *scenario, FILE *fp);
 void      scenario_csv_row(Scenario *scenario, World *world, int step, FILE *fp);
 void      scenario_report(const Scenario *scenario, const World *world, FILE *fp);
 Census    scenario_funnel_census(const World *world);
+
+typedef struct {
+    char title[80];
+    char caption[180];
+    char a_label[24];
+    char b_label[24];
+    float a, b;
+    float spark[96];
+    int spark_n;
+} SceneHud;
+
+void scenario_hud(const Scenario *scenario, SceneHud *hud);
