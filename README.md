@@ -1,5 +1,9 @@
 # Swarm
 
+## Authorship
+
+Authorship: This project was created by Tsz-Fung Kok (@koktszfung) together with AI. The original prototype is koktszfung/Swarm; the bug fixes, gravity funnel demo, wall anti-tunneling, and later work in this repository were written by AI coding agents (Cursor) directed and reviewed by Tsz-Fung Kok.
+
 A 2D particle swarm in C and SDL2. Agents are a structure of arrays, overlaps use Helbing contact forces (body force, damping, and sliding friction), and a spatial hash is the broad phase. Segment walls use the same contact force.
 
 This repository is a copy of [Swarm](https://github.com/koktszfung/Swarm) by Don Kok, taken from commit `d518e51` ("walls prototype"). The original project is MIT licensed; see [LICENSE](LICENSE). Fixes after that snapshot are listed in [NOTES.md](NOTES.md).
@@ -10,6 +14,12 @@ Windows, [MSYS2](https://www.msys2.org/) `ucrt64`, with SDL2 and SDL2_ttf instal
 
 ```sh
 gcc *.c -o main.exe -g -O -Wall -Wextra -std=c17 -LC:/msys64/ucrt64/lib -IC:/msys64/ucrt64/include/SDL2 -lmingw32 -lSDL2main -lSDL2 -lSDL2_ttf
+```
+
+Linux, with the SDL2 and SDL2_ttf development packages:
+
+```sh
+gcc *.c -o main -g -O -Wall -Wextra -std=c17 -lSDL2 -lSDL2_ttf -lm
 ```
 
 `deps/uthash.h` is vendored (Troy D. Hanson, BSD-1-Clause; see [deps/uthash.LICENSE](deps/uthash.LICENSE)). A clean checkout includes that header. The Windows font tried first is `C:\Windows\Fonts\ARIAL.TTF`. If that file is missing, a few common system fonts are tried next.
