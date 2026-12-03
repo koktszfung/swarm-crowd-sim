@@ -4,7 +4,7 @@
 
 Authorship: This project was created by Tsz-Fung Kok (@koktszfung) together with AI. The original prototype is koktszfung/Swarm; the bug fixes, gravity funnel demo, wall anti-tunneling, and later work in this repository were written by AI coding agents (Cursor) directed and reviewed by Tsz-Fung Kok.
 
-A 2D particle swarm in C and SDL2. Agents are a structure of arrays, overlaps use Helbing contact forces (body force, damping, and sliding friction), and a spatial hash is the broad phase. Segment walls use the same contact force.
+A 2D particle swarm in C and SDL2, extended with mobs for crowd control. Agents are a structure of arrays. Overlaps use Helbing contact forces (body force, damping, and sliding friction), and a spatial hash is the broad phase. Segment walls use the same contact force, and a swept test stops a centre from crossing a wall in one tick. Crowd mobs add a driving force and a short-range anisotropic repulsion on top of those contacts. Gravity is per scenario: the funnel uses it, top-down crowd scenes do not.
 
 This repository is a copy of [Swarm](https://github.com/koktszfung/Swarm) by Don Kok, taken from commit `d518e51` ("walls prototype"). The original project is MIT licensed; see [LICENSE](LICENSE). Fixes after that snapshot are listed in [NOTES.md](NOTES.md).
 
@@ -24,9 +24,36 @@ gcc *.c -o main -g -O -Wall -Wextra -std=c17 -lSDL2 -lSDL2_ttf -lm
 
 `deps/uthash.h` is vendored (Troy D. Hanson, BSD-1-Clause; see [deps/uthash.LICENSE](deps/uthash.LICENSE)). A clean checkout includes that header. The Windows font tried first is `C:\Windows\Fonts\ARIAL.TTF`. If that file is missing, a few common system fonts are tried next.
 
-The default scene is a pour of mixed-size agents (about 1–15 px) under constant gravity (`GRAVITY` in `common.h`, positive y downward). The funnel and beaker are single segments. A swept contact stops a center from crossing a segment in one tick; agents already resting on a wall still use the soft Helbing force. WASD pans the camera, `-` and `=` zoom, Tab toggles the debug overlay, and R resets the camera.
+The default scene is the gravity funnel: mixed-size agents (about 1–15 px) pour through single-segment walls into a beaker (`GRAVITY` in `common.h`, positive y downward). Number keys switch scenes: 1 funnel, 2 door, 3 settle, 4 counterflow lanes, 5 sandbox. WASD pans the camera, `-` and `=` zoom, and R resets it. Tab cycles the selected mob, right-click sets that mob's goal, and a left-drag selects agents (G turns the selection into a mob). Space pauses and `.` steps one physics tick. F1 toggles the debug overlay.
 
-`SWARM_SECONDS` quits after a wall-clock duration, `SWARM_LOG` writes a per-frame csv, and `SWARM_SUMMARY` writes the run summary. `SWARM_NOVSYNC=1` skips vsync. `SWARM_COUNT` overrides the default agent count. `SWARM_HARDCASE=1` shoots mixed-size agents at one thin segment.
+`SWARM_SECONDS` quits after a wall-clock duration, `SWARM_LOG` writes a per-frame csv, and `SWARM_SUMMARY` writes the run summary. `SWARM_NOVSYNC=1` skips vsync. `SWARM_COUNT` overrides the funnel agent count. `SWARM_HARDCASE=1` shoots mixed-size agents at one thin segment.
+
+## Headless
+
+Physics steps use a fixed `dt` of 0.01 s. The RNG is seeded, so the same seed repeats the same state.
+
+```sh
+./main --headless --scenario door --seed 7 --steps 1200 --csv door.csv
+```
+
+Scenarios: `funnel`, `door`, `settle`, `lanes`, `sandbox`, `hardcase`. `--steps` counts physics steps. `--frames dir --stride 5` writes PPM frames of the same run.
+
+## Mobs
+
+A mob is a group of agents that share parameters and a weighted mix of behaviours. Goals are a cached grid flow field (Dijkstra from the goal, wall cells blocked), rebuilt when the walls change. Each behaviour contributes a desired velocity. The driving term is `(v0 * e - v) / tau`, plus `A * exp((r_ij - d_ij) / B)` weighted toward neighbours in front. Soft contacts and wall forces are unchanged.
+
+```c
+MobParams crowd = {
+    .v0 = 60.0f, .tau = 0.5f, .r_min = 4.0f, .r_max = 6.0f,
+    .A = 200.0f, .B = 1.5f, .panic = 0.0f, .aggression = 1.0f,
+    .cohesion = 0.1f, .colour = 0xFF5A5A
+};
+MobId mob = mob_create(world, crowd);
+mob_spawn_rect(world, mob, 80, region_rect(40, 40, 220, 400), 1);
+mob_set_goal(world, mob, vec2(700, 300));
+```
+
+Also: `mob_spawn_disc`, `mob_set_waypoints`, `mob_follow`, `mob_orbit`, `mob_attract`, `mob_flee`, `mob_disperse`, `mob_make_way`, `mob_hold`, `mob_stop`, `mob_set_speed`, `mob_set_panic`, `mob_set_aggression`, `select_rect`, `select_radius`, `mob_from_selection`, `mob_merge`, `mob_split`, `mob_despawn_at_sink`, `mob_destroy`.
 
 The Python files are standalone sketches from the original project (circle raster, packing, neighbor stencil). They are not part of the build.
 

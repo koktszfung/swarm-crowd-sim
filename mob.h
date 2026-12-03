@@ -1,0 +1,121 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include "swarm.h"
+#include "walls.h"
+#include "hashgrid.h"
+
+typedef struct World World;
+
+typedef int MobId;
+#define MOB_NONE (-1)
+
+typedef struct {
+    float x, y;
+} Vec2;
+
+/* Rect: x,y is the minimum corner and w,h is the size.
+   Disc: x,y is the centre and w is the radius (h is unused). */
+typedef struct {
+    float x, y, w, h;
+} Region;
+
+typedef struct {
+    float v0;
+    float tau;
+    float r_min;
+    float r_max;
+    float A;
+    float B;
+    float panic;
+    float aggression;
+    float cohesion;
+    uint32_t colour;
+} MobParams;
+
+typedef struct {
+    size_t *agents;
+    size_t count;
+} AgentSet;
+
+static inline Region region_rect(float x, float y, float w, float h) {
+    Region r;
+    r.x = x;
+    r.y = y;
+    r.w = w;
+    r.h = h;
+    return r;
+}
+
+static inline Region region_disc(float x, float y, float radius) {
+    Region r;
+    r.x = x;
+    r.y = y;
+    r.w = radius;
+    r.h = 0.0f;
+    return r;
+}
+
+static inline Vec2 vec2(float x, float y) {
+    Vec2 v;
+    v.x = x;
+    v.y = y;
+    return v;
+}
+
+World *world_create(size_t agent_capacity, size_t wall_capacity);
+void   world_destroy(World *world);
+void   world_seed(World *world, uint32_t seed);
+float  world_randf(World *world);
+float  world_randf_range(World *world, float a, float b);
+void   world_set_gravity(World *world, float gravity);
+void   world_add_wall(World *world, float x1, float y1, float x2, float y2);
+void   world_add_agent(World *world, float r, float x, float y, float vx, float vy);
+void   world_step(World *world);
+uint64_t world_state_hash(const World *world);
+
+Swarm *world_swarm(World *world);
+Walls *world_walls(World *world);
+HashGrid *world_hashgrid(World *world);
+
+uint32_t world_wall_crossings(const World *world);
+uint32_t world_nan_events(const World *world);
+float    world_overlap_peak(const World *world);
+
+MobId  world_agent_mob(const World *world, size_t agent);
+int    world_mob_slots(void);
+bool   mob_alive(const World *world, MobId id);
+MobParams mob_params(const World *world, MobId id);
+bool   mob_goal_point(const World *world, MobId id, Vec2 *out);
+void   mob_rgb(const World *world, MobId id, uint8_t *r, uint8_t *g, uint8_t *b);
+
+void   agentset_free(AgentSet *set);
+
+MobId  mob_create(World *world, MobParams params);
+size_t mob_spawn_rect(World *world, MobId id, size_t n, Region region, uint32_t seed);
+size_t mob_spawn_disc(World *world, MobId id, size_t n, Region region, uint32_t seed);
+size_t mob_despawn_at_sink(World *world, MobId id, Region region);
+void   mob_destroy(World *world, MobId id);
+
+AgentSet select_rect(World *world, Region region);
+AgentSet select_radius(World *world, float x, float y, float radius);
+MobId  mob_from_selection(World *world, const AgentSet *set, MobParams params);
+MobId  mob_merge(World *world, MobId dst, MobId src);
+MobId  mob_split(World *world, MobId id, const AgentSet *set);
+
+void   mob_set_goal(World *world, MobId id, Vec2 pt);
+void   mob_set_waypoints(World *world, MobId id, const Vec2 *pts, size_t n, int loop);
+void   mob_hold(World *world, MobId id);
+void   mob_stop(World *world, MobId id);
+void   mob_set_speed(World *world, MobId id, float v0);
+
+void   mob_follow(World *world, MobId id, int leader);
+void   mob_orbit(World *world, MobId id, Vec2 centre, float radius, float dir);
+void   mob_attract(World *world, MobId id, Vec2 pt);
+void   mob_flee(World *world, MobId id, Vec2 pt, float radius);
+void   mob_disperse(World *world, MobId id, Vec2 centre, float strength, float duration);
+void   mob_make_way(World *world, MobId id, int mover, float cone);
+void   mob_set_panic(World *world, MobId id, float panic);
+void   mob_set_aggression(World *world, MobId id, float aggression);
