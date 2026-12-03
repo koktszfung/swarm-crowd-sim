@@ -64,12 +64,12 @@ door   min_dist=5.187 reached=1 crossings=0 nan=0 inside_wall=0 escapes=0
 funnel agents=32 in_beaker=32 below_floor=0 crossings=0 nan=0 inside_wall=0 escapes=0 pass=1
 two_doors door_a=37 door_b=35 exited=72 t90_s=164.36 escapes=0 inside_wall=0 nan=0 hash=8100990458941995981
 
-bench (headless physics, 40 steps after warmup; render_ms is one software frame)
-n=1000  fps=1756.23 render_ms=4.91
-n=5000  fps=433.04  render_ms=6.41
-n=10000 fps=117.32  render_ms=11.04
-n=20000 fps=32.04   render_ms=20.08
-5k is above 60 fps. 20k is above 30 fps.
+bench, one physics step plus one SDL_RenderGeometry frame, no vsync (data/bench.csv)
+n=1000  physics_fps=1742.64 render_ms=1.63 e2e_ms=1.57 e2e_fps=638.94
+n=5000  physics_fps=838.30  render_ms=4.14 e2e_ms=5.24 e2e_fps=190.90
+n=10000 physics_fps=283.53  render_ms=6.37 e2e_ms=10.73 e2e_fps=93.16
+n=20000 physics_fps=92.63   render_ms=12.96 e2e_ms=25.06 e2e_fps=39.91
+End to end is above 60 fps at 5k and above 30 fps at 20k.
 
 Builds: Linux gcc -Wall -Wextra -Werror exit 0. mingw cross-compile -Wall -Wextra -Werror exit 0.
 See builds.log.

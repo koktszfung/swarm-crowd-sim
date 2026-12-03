@@ -305,6 +305,128 @@ void render_circle_float_colored(SDL_Renderer* renderer, Camera* camera, CircleA
     SDL_SetTextureColorMod(circleatlas->texture, 255, 255, 255);
 }
 
+SDL_Texture *disc_texture_create(SDL_Renderer *renderer) {
+    const int n = 32;
+    SDL_Surface *surf = SDL_CreateRGBSurfaceWithFormat(0, n, n, 32, SDL_PIXELFORMAT_RGBA32);
+    if (!surf) return NULL;
+    SDL_FillRect(surf, NULL, SDL_MapRGBA(surf->format, 0, 0, 0, 0));
+    SDL_LockSurface(surf);
+    uint8_t *px = surf->pixels;
+    float c = (n - 1) * 0.5f;
+    float rad = c - 0.25f;
+    for (int y = 0; y < n; ++y) {
+        for (int x = 0; x < n; ++x) {
+            float dx = (float)x - c;
+            float dy = (float)y - c;
+            float d = sqrtf(dx * dx + dy * dy);
+            float a = rad + 0.8f - d;
+            if (a < 0.0f) a = 0.0f;
+            if (a > 1.0f) a = 1.0f;
+            uint8_t *p = px + ((size_t)y * (size_t)surf->pitch) + (size_t)x * 4u;
+            p[0] = 255;
+            p[1] = 255;
+            p[2] = 255;
+            p[3] = (uint8_t)(a * 255.0f);
+        }
+    }
+    SDL_UnlockSurface(surf);
+    SDL_Texture *tex = SDL_CreateTextureFromSurface(renderer, surf);
+    SDL_FreeSurface(surf);
+    if (tex) SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+    return tex;
+}
+
+void render_discs_batch(SDL_Renderer *renderer, const Camera *camera, SDL_Texture *disc,
+                        const Swarm *swarm, const uint8_t *rgb, int headings) {
+    if (!renderer || !camera || !disc || !swarm || swarm->count == 0) return;
+    size_t n = swarm->count;
+    static SDL_Vertex *verts;
+    static int *idxs;
+    static size_t cap;
+    if (cap < n) {
+        SDL_Vertex *nv = realloc(verts, sizeof(SDL_Vertex) * n * 8u);
+        int *ni = realloc(idxs, sizeof(int) * n * 12u);
+        if (!nv || !ni) {
+            free(nv);
+            free(ni);
+            return;
+        }
+        verts = nv;
+        idxs = ni;
+        cap = n;
+    }
+    float ox = camera->x + (float)WIN_WIDTH * 0.5f;
+    float oy = camera->y + (float)WIN_HEIGHT * 0.5f;
+    float sc = camera->scale;
+    float hx = (float)WIN_WIDTH * 0.5f;
+    float hy = (float)WIN_HEIGHT * 0.5f;
+    size_t vcount = 0;
+    size_t icount = 0;
+    for (size_t i = 0; i < n; ++i) {
+        float r = swarm->r[i] * sc;
+        float sx = (swarm->x[i] - ox) * sc + hx;
+        float sy = (swarm->y[i] - oy) * sc + hy;
+        uint8_t cr = 43, cg = 58, cb = 103, ca = 255;
+        if (rgb) {
+            cr = rgb[i * 3u];
+            cg = rgb[i * 3u + 1u];
+            cb = rgb[i * 3u + 2u];
+        }
+        SDL_Color col = {cr, cg, cb, ca};
+        int base = (int)vcount;
+        verts[vcount++] = (SDL_Vertex){{sx - r, sy - r}, col, {0.0f, 0.0f}};
+        verts[vcount++] = (SDL_Vertex){{sx + r, sy - r}, col, {1.0f, 0.0f}};
+        verts[vcount++] = (SDL_Vertex){{sx + r, sy + r}, col, {1.0f, 1.0f}};
+        verts[vcount++] = (SDL_Vertex){{sx - r, sy + r}, col, {0.0f, 1.0f}};
+        idxs[icount++] = base;
+        idxs[icount++] = base + 1;
+        idxs[icount++] = base + 2;
+        idxs[icount++] = base;
+        idxs[icount++] = base + 2;
+        idxs[icount++] = base + 3;
+    }
+    SDL_RenderGeometry(renderer, disc, verts, (int)vcount, idxs, (int)icount);
+    if (!headings) return;
+    vcount = 0;
+    icount = 0;
+    for (size_t i = 0; i < n; ++i) {
+        float vx = swarm->vx[i];
+        float vy = swarm->vy[i];
+        float sp = sqrtf(vx * vx + vy * vy);
+        if (sp < 2.0f) continue;
+        float nx = vx / sp;
+        float ny = vy / sp;
+        float sx = (swarm->x[i] - ox) * sc + hx;
+        float sy = (swarm->y[i] - oy) * sc + hy;
+        float len = (swarm->r[i] + 4.0f) * sc;
+        float px = -ny * 1.1f * sc;
+        float py = nx * 1.1f * sc;
+        float x0 = sx + nx * swarm->r[i] * 0.3f * sc;
+        float y0 = sy + ny * swarm->r[i] * 0.3f * sc;
+        float x1 = sx + nx * len;
+        float y1 = sy + ny * len;
+        uint8_t cr = 43, cg = 58, cb = 103;
+        if (rgb) {
+            cr = rgb[i * 3u];
+            cg = rgb[i * 3u + 1u];
+            cb = rgb[i * 3u + 2u];
+        }
+        SDL_Color col = {cr, cg, cb, 255};
+        int base = (int)vcount;
+        verts[vcount++] = (SDL_Vertex){{x0 - px, y0 - py}, col, {0, 0}};
+        verts[vcount++] = (SDL_Vertex){{x0 + px, y0 + py}, col, {0, 0}};
+        verts[vcount++] = (SDL_Vertex){{x1 + px, y1 + py}, col, {0, 0}};
+        verts[vcount++] = (SDL_Vertex){{x1 - px, y1 - py}, col, {0, 0}};
+        idxs[icount++] = base;
+        idxs[icount++] = base + 1;
+        idxs[icount++] = base + 2;
+        idxs[icount++] = base;
+        idxs[icount++] = base + 2;
+        idxs[icount++] = base + 3;
+    }
+    if (vcount > 0) SDL_RenderGeometry(renderer, NULL, verts, (int)vcount, idxs, (int)icount);
+}
+
 void render_hashcell(SDL_Renderer* renderer, Camera* camera, float cell_dim, int32_t cx, int32_t cy) {
     SDL_Rect r = {
         (cx * cell_dim - camera->x - WIN_WIDTH/2)  * camera->scale + WIN_WIDTH/2  - cell_dim/2 * camera->scale,

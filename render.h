@@ -4,6 +4,7 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
 #include "common.h"
+#include "swarm.h"
 
 typedef struct {
     float x, y;
@@ -42,6 +43,12 @@ void render_circle(SDL_Renderer* renderer, Camera* camera, CircleAtlas* circleat
 void render_circle_colored(SDL_Renderer* renderer, Camera* camera, CircleAtlas* circleatlas, float radius, int x, int y, uint8_t r, uint8_t g, uint8_t b);
 void render_circle_float(SDL_Renderer* renderer, Camera* camera, CircleAtlas* circleatlas, float radius, float x, float y);
 void render_circle_float_colored(SDL_Renderer* renderer, Camera* camera, CircleAtlas* circleatlas, float radius, float x, float y, uint8_t r, uint8_t g, uint8_t b);
+
+SDL_Texture *disc_texture_create(SDL_Renderer *renderer);
+/* One draw for every agent: a pre-rendered disc, tinted per agent, plus a heading tick.
+   rgb is count*3 bytes, or NULL for a single navy colour. */
+void render_discs_batch(SDL_Renderer *renderer, const Camera *camera, SDL_Texture *disc,
+                        const Swarm *swarm, const uint8_t *rgb, int headings);
 
 void render_hashcell(SDL_Renderer* renderer, Camera* camera, float cell_dim, int32_t cx, int32_t cy);
 void render_segment(SDL_Renderer* renderer, Camera* camera, float x1, float y1, float x2, float y2);

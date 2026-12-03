@@ -44,13 +44,6 @@ static float screen_to_world_y(const Camera *cam, float sy) {
     return (sy - (float)WIN_HEIGHT / 2.0f) / cam->scale + cam->y + (float)WIN_HEIGHT / 2.0f;
 }
 
-static int agent_selected(const AgentSet *set, size_t agent) {
-    for (size_t i = 0; i < set->count; ++i) {
-        if (set->agents[i] == agent) return 1;
-    }
-    return 0;
-}
-
 static void usage(void) {
     fprintf(stderr,
             "usage:\n"
@@ -172,6 +165,16 @@ static int run_headless(const Cli *cli) {
     return 0;
 }
 
+static double bench_now_ms(void) {
+#ifdef _WIN32
+    return 1000.0 * (double)clock() / (double)CLOCKS_PER_SEC;
+#else
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1.0e6;
+#endif
+}
+
 static int run_bench(void) {
 #ifdef _WIN32
     _mkdir("data");
@@ -180,7 +183,19 @@ static int run_bench(void) {
 #endif
     FILE *fp = fopen("data/bench.csv", "w");
     if (!fp) return 1;
-        fprintf(fp, "n,steps,physics_ms,us_per_step,fps,render_ms\n");
+    fprintf(fp, "n,steps,physics_ms,us_per_step,physics_fps,render_ms,e2e_ms,e2e_fps\n");
+    SDL_SetHint(SDL_HINT_RENDER_VSYNC, "0");
+    SDL_Init(SDL_INIT_VIDEO);
+    SDL_Window *win = SDL_CreateWindow("bench", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+                                       WIN_WIDTH, WIN_HEIGHT, SDL_WINDOW_HIDDEN);
+    SDL_Renderer *ren = win ? SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED) : NULL;
+    if (win && !ren) ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
+    SDL_Texture *disc = ren ? disc_texture_create(ren) : NULL;
+    Camera cam;
+    cam.x = 0.0f;
+    cam.y = 0.0f;
+    cam.speed = 0.0f;
+    cam.scale = 1.0f;
     const int ns[4] = {1000, 5000, 10000, 20000};
     for (int k = 0; k < 4; ++k) {
         int n = ns[k];
@@ -213,22 +228,48 @@ static int run_bench(void) {
         mob_set_goal(world, id, vec2(400.0f, 300.0f));
         for (int s = 0; s < 8; ++s) world_step(world);
         int steps = 40;
-        clock_t t0 = clock();
+        double t0 = bench_now_ms();
         for (int s = 0; s < steps; ++s) world_step(world);
-        clock_t t1 = clock();
-        double ms = 1000.0 * (double)(t1 - t0) / (double)CLOCKS_PER_SEC;
+        double t1 = bench_now_ms();
+        double ms = t1 - t0;
         double us = ms * 1000.0 / (double)steps;
         double fps = ms > 0.0 ? (1000.0 * (double)steps / ms) : 0.0;
-        clock_t r0 = clock();
-        frame_write_ppm("/tmp/swarm-bench-frame.ppm", world, NULL, 0);
-        clock_t r1 = clock();
-        double render_ms = 1000.0 * (double)(r1 - r0) / (double)CLOCKS_PER_SEC;
-        fprintf(fp, "%d,%d,%.2f,%.1f,%.2f,%.2f\n", n, steps, ms, us, fps, render_ms);
-        fprintf(stdout, "RESULT bench n=%d steps=%d physics_ms=%.2f us_per_step=%.1f fps=%.2f render_ms=%.2f\n",
-                n, steps, ms, us, fps, render_ms);
+        double render_ms = -1.0;
+        double e2e_ms = -1.0;
+        double e2e_fps = 0.0;
+        if (ren && disc) {
+            const int frames = 20;
+            t0 = bench_now_ms();
+            for (int f = 0; f < frames; ++f) {
+                SDL_SetRenderDrawColor(ren, 238, 234, 226, 255);
+                SDL_RenderClear(ren);
+                render_discs_batch(ren, &cam, disc, world_swarm(world), NULL, 1);
+                SDL_RenderPresent(ren);
+            }
+            t1 = bench_now_ms();
+            render_ms = (t1 - t0) / (double)frames;
+            t0 = bench_now_ms();
+            for (int f = 0; f < frames; ++f) {
+                world_step(world);
+                SDL_SetRenderDrawColor(ren, 238, 234, 226, 255);
+                SDL_RenderClear(ren);
+                render_discs_batch(ren, &cam, disc, world_swarm(world), NULL, 1);
+                SDL_RenderPresent(ren);
+            }
+            t1 = bench_now_ms();
+            e2e_ms = (t1 - t0) / (double)frames;
+            e2e_fps = e2e_ms > 0.0 ? 1000.0 / e2e_ms : 0.0;
+        }
+        fprintf(fp, "%d,%d,%.2f,%.1f,%.2f,%.2f,%.2f,%.2f\n", n, steps, ms, us, fps, render_ms, e2e_ms, e2e_fps);
+        fprintf(stdout, "RESULT bench n=%d physics_fps=%.2f render_ms=%.2f e2e_ms=%.2f e2e_fps=%.2f\n",
+                n, fps, render_ms, e2e_ms, e2e_fps);
         fflush(stdout);
         world_destroy(world);
     }
+    if (disc) SDL_DestroyTexture(disc);
+    if (ren) SDL_DestroyRenderer(ren);
+    if (win) SDL_DestroyWindow(win);
+    SDL_Quit();
     fclose(fp);
     return 0;
 }
@@ -326,6 +367,7 @@ int main(int argc, char **argv) {
     Camera *screen_camera = NULL;
     GlyphAtlas *glyphatlas = NULL;
     CircleAtlas *circleatlas = NULL;
+    SDL_Texture *disc_tex = NULL;
     World *world = NULL;
     Scenario *scenario = NULL;
     FILE *perf_csv = NULL;
@@ -394,6 +436,7 @@ int main(int argc, char **argv) {
     screen_camera = camera_create(0.0f, 0.0f, 0.0f, 1.0f);
     glyphatlas = glyphatlas_create(renderer, font, (uint16_t)33, (uint16_t)126);
     circleatlas = circleatlas_create(renderer, 254);
+    disc_tex = disc_texture_create(renderer);
     if (!world_camera || !screen_camera || !glyphatlas || !circleatlas) {
         fprintf(stderr, "Failed to create view\n");
         goto cleanup;
@@ -622,42 +665,47 @@ int main(int argc, char **argv) {
         if (crowd_scene) SDL_SetRenderDrawColor(renderer, 238, 234, 226, 255);
         else SDL_SetRenderDrawColor(renderer, 50, 150, 255, 255);
         SDL_RenderClear(renderer);
-        for (size_t i = 0; i < swarm->count; ++i) {
-            uint8_t cr = 43, cg = 58, cb = 103;
-            MobId mob = world_agent_mob(world, i);
-            if (mob_alive(world, mob)) mob_rgb(world, mob, &cr, &cg, &cb);
-            else if (!crowd_scene) { cr = 255; cg = 255; cb = 255; }
-            if (colour_mode == 1) {
-                float t = world_agent_speed(world, i) / 80.0f;
-                if (t < 0.0f) t = 0.0f;
-                if (t > 1.0f) t = 1.0f;
-                cr = (uint8_t)(43 + t * 180.0f);
-                cg = (uint8_t)(90 - t * 40.0f);
-                cb = (uint8_t)(103 - t * 70.0f);
-            } else if (colour_mode == 2) {
-                float t = world_agent_pressure(world, i) / 300.0f;
-                if (t < 0.0f) t = 0.0f;
-                if (t > 1.0f) t = 1.0f;
-                cr = (uint8_t)(43 + t * 190.0f);
-                cg = (uint8_t)(58 + t * 80.0f);
-                cb = (uint8_t)(103 - t * 40.0f);
+        static uint8_t *agent_rgb;
+        static size_t agent_rgb_cap;
+        if (agent_rgb_cap < swarm->count) {
+            uint8_t *grown = realloc(agent_rgb, swarm->count * 3u);
+            if (grown) {
+                agent_rgb = grown;
+                agent_rgb_cap = swarm->count;
             }
-            if (agent_selected(&selection, i)) {
-                render_circle_float_colored(renderer, world_camera, circleatlas, swarm->r[i] + 2.0f,
-                                            swarm->x[i], swarm->y[i], 255, 255, 255);
+        }
+        if (agent_rgb) {
+            for (size_t i = 0; i < swarm->count; ++i) {
+                uint8_t cr = 43, cg = 58, cb = 103;
+                MobId mob = world_agent_mob(world, i);
+                if (mob_alive(world, mob)) mob_rgb(world, mob, &cr, &cg, &cb);
+                else if (!crowd_scene) { cr = 255; cg = 255; cb = 255; }
+                if (colour_mode == 1) {
+                    float t = world_agent_speed(world, i) / 80.0f;
+                    if (t < 0.0f) t = 0.0f;
+                    if (t > 1.0f) t = 1.0f;
+                    cr = (uint8_t)(43 + t * 180.0f);
+                    cg = (uint8_t)(90 - t * 40.0f);
+                    cb = (uint8_t)(103 - t * 70.0f);
+                } else if (colour_mode == 2) {
+                    float t = world_agent_pressure(world, i) / 300.0f;
+                    if (t < 0.0f) t = 0.0f;
+                    if (t > 1.0f) t = 1.0f;
+                    cr = (uint8_t)(43 + t * 190.0f);
+                    cg = (uint8_t)(58 + t * 80.0f);
+                    cb = (uint8_t)(103 - t * 40.0f);
+                }
+                agent_rgb[i * 3u] = cr;
+                agent_rgb[i * 3u + 1u] = cg;
+                agent_rgb[i * 3u + 2u] = cb;
             }
-            render_circle_float_colored(renderer, world_camera, circleatlas, swarm->r[i],
-                                        swarm->x[i], swarm->y[i], cr, cg, cb);
-            float hvx = swarm->vx[i];
-            float hvy = swarm->vy[i];
-            float hsp = sqrtf(hvx * hvx + hvy * hvy);
-            if (hsp > 2.0f) {
-                SDL_SetRenderDrawColor(renderer, cr, cg, cb, 255);
-                render_segment(renderer, world_camera,
-                               swarm->x[i], swarm->y[i],
-                               swarm->x[i] + hvx / hsp * (swarm->r[i] + 5.0f),
-                               swarm->y[i] + hvy / hsp * (swarm->r[i] + 5.0f));
-            }
+            render_discs_batch(renderer, world_camera, disc_tex, swarm, agent_rgb, 1);
+        }
+        for (size_t i = 0; i < selection.count; ++i) {
+            size_t a = selection.agents[i];
+            if (a >= swarm->count) continue;
+            render_circle_float_colored(renderer, world_camera, circleatlas, swarm->r[a] + 2.0f,
+                                        swarm->x[a], swarm->y[a], 255, 255, 255);
         }
         if (crowd_scene) SDL_SetRenderDrawColor(renderer, 27, 36, 68, 255);
         else SDL_SetRenderDrawColor(renderer, 12, 16, 28, 255);
@@ -897,6 +945,7 @@ cleanup:
     scenario_free(scenario);
     world_destroy(world);
     circleatlas_destroy(circleatlas);
+    if (disc_tex) SDL_DestroyTexture(disc_tex);
     glyphatlas_destroy(glyphatlas);
     camera_destroy(screen_camera);
     camera_destroy(world_camera);

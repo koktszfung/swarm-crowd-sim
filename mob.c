@@ -1257,16 +1257,39 @@ static void panic_blend(World *w, size_t a) {
     }
 }
 
-#define NEAR_CELL 15.0f
-#define NEAR_W 56
-#define NEAR_H 42
+#define NEAR_CELL 8.0f
+#define NEAR_W 104
+#define NEAR_H 80
 #define NEAR_N (NEAR_W * NEAR_H)
+
+static float exp_lut[97];
+static int exp_ready;
+
+static void exp_init(void) {
+    if (exp_ready) return;
+    for (int i = 0; i < 97; ++i) {
+        float x = -6.0f + 9.0f * (float)i / 96.0f;
+        exp_lut[i] = expf(x);
+    }
+    exp_ready = 1;
+}
+
+/* arg is clamped to [-6, 3]. Linear lookup; the small-n path still calls expf. */
+static inline float exp_fast(float x) {
+    if (x <= -6.0f) return exp_lut[0];
+    if (x >= 3.0f) return exp_lut[96];
+    float t = (x + 6.0f) * (96.0f / 9.0f);
+    int i = (int)t;
+    float f = t - (float)i;
+    return exp_lut[i] * (1.0f - f) + exp_lut[i + 1] * f;
+}
 
 static size_t *near_idx;
 static int *near_cell;
 static int near_off[NEAR_N + 1];
 static size_t near_cap;
 static int near_on;
+static float near_rmax;
 
 static int near_cell_at(float x, float y) {
     int ix = (int)floorf(x / NEAR_CELL);
@@ -1299,7 +1322,9 @@ static void build_near(World *w) {
     }
     int counts[NEAR_N];
     memset(counts, 0, sizeof(counts));
+    near_rmax = 1.0f;
     for (size_t a = 0; a < n; ++a) {
+        if (s->r[a] > near_rmax) near_rmax = s->r[a];
         near_cell[a] = near_cell_at(s->x[a], s->y[a]);
         counts[near_cell[a]]++;
     }
@@ -1596,36 +1621,115 @@ void world_step(World *w) {
         int32_t cx = cell_coord(w->hashgrid->cell_dim, s->x[a]);
         int32_t cy = cell_coord(w->hashgrid->cell_dim, s->y[a]);
         if (near_on) {
+            exp_init();
             int base = near_cell[a];
             int ix = base % NEAR_W;
             int iy = base / NEAR_W;
-            for (int oy = -2; oy <= 2; ++oy) {
+            const Mob *ma = m;
+            float Aa = 0.0f, Ba = 2.0f, ha_x = 0.0f, ha_y = 0.0f, ha_len = 0.0f;
+            if (ma) {
+                Aa = ma->params.A * ma->params.aggression;
+                Ba = ma->params.B;
+                ha_x = w->desx[a];
+                ha_y = w->desy[a];
+                ha_len = sqrtf(ha_x * ha_x + ha_y * ha_y);
+                if (ha_len > 1.0e-3f) { ha_x /= ha_len; ha_y /= ha_len; }
+            }
+            float ra = s->r[a];
+            float lim = ra + near_rmax + 6.0f * (Ba > 0.05f ? Ba : 0.05f);
+            if (lim > CELL_DIM) lim = CELL_DIM;
+            if (lim < ra + near_rmax) lim = ra + near_rmax;
+            int rings = (int)(lim / NEAR_CELL) + 1;
+            if (rings < 1) rings = 1;
+            if (rings > 5) rings = 5;
+            for (int oy = -rings; oy <= rings; ++oy) {
                 int yy = iy + oy;
                 if (yy < 0 || yy >= NEAR_H) continue;
-                for (int ox = -2; ox <= 2; ++ox) {
+                for (int ox = -rings; ox <= rings; ++ox) {
                     int xx = ix + ox;
                     if (xx < 0 || xx >= NEAR_W) continue;
                     int c = yy * NEAR_W + xx;
                     for (int k = near_off[c]; k < near_off[c + 1]; ++k) {
                         size_t b = near_idx[k];
-                        if (b == a) continue;
+                        if (b <= a) continue;
                         float dx = s->x[b] - s->x[a];
                         float dy = s->y[b] - s->y[a];
-                        if (dx * dx + dy * dy > CELL_DIM * CELL_DIM) continue;
-                        social_on(w, a, b);
-                        float agg = 0.5f * (agent_aggression(w, a) + agent_aggression(w, b));
-                        repel(s, a, b, w->contact_k * agg, w->contact_c, w->contact_mu, cutoff);
-                        if (w->contact_kappa > 0.0f && a > b) {
-                            float d2 = dx * dx + dy * dy;
-                            float rad = s->r[a] + s->r[b];
-                            if (d2 > 1.0e-8f && d2 < rad * rad) {
-                                float d = sqrtf(d2);
-                                float overlap = rad - d;
-                                float tx = -dy / d;
-                                float ty = dx / d;
-                                float dvx = s->vx[b] - s->vx[a];
-                                float dvy = s->vy[b] - s->vy[a];
-                                float vt = dvx * tx + dvy * ty;
+                        float d2 = dx * dx + dy * dy;
+                        float rb = s->r[b];
+                        float rad = ra + rb;
+                        if (d2 < 1.0e-8f || d2 > lim * lim) continue;
+                        float d = sqrtf(d2);
+                        float nx = dx / d;
+                        float ny = dy / d;
+                        if (Aa > 0.0f && Ba >= 0.05f) {
+                            float reach = rad + 6.0f * Ba;
+                            if (reach > CELL_DIM) reach = CELL_DIM;
+                            if (d <= reach) {
+                                float aniso = 1.0f;
+                                if (ha_len > 1.0e-3f) {
+                                    float cosphi = nx * ha_x + ny * ha_y;
+                                    if (cosphi > 1.0f) cosphi = 1.0f;
+                                    if (cosphi < -1.0f) cosphi = -1.0f;
+                                    aniso = aniso_lambda() + (1.0f - aniso_lambda()) * (0.5f * (1.0f + cosphi));
+                                }
+                                float arg = (rad - d) / Ba;
+                                if (arg > 3.0f) arg = 3.0f;
+                                float push = Aa * exp_fast(arg) * aniso;
+                                s->ax[a] -= push * nx;
+                                s->ay[a] -= push * ny;
+                            }
+                        }
+                        const Mob *mb = (b < w->map_cap) ? mob_ptr(w, w->agent_mob[b]) : NULL;
+                        if (mb && mb->params.A > 0.0f && mb->params.B >= 0.05f) {
+                            float Bb = mb->params.B;
+                            float Ab = mb->params.A * mb->params.aggression;
+                            float reach = rad + 6.0f * Bb;
+                            if (reach > CELL_DIM) reach = CELL_DIM;
+                            if (d <= reach) {
+                                float hx = w->desx[b];
+                                float hy = w->desy[b];
+                                float hlen = sqrtf(hx * hx + hy * hy);
+                                float aniso = 1.0f;
+                                if (hlen > 1.0e-3f) {
+                                    hx /= hlen;
+                                    hy /= hlen;
+                                    float cosphi = -nx * hx - ny * hy;
+                                    if (cosphi > 1.0f) cosphi = 1.0f;
+                                    if (cosphi < -1.0f) cosphi = -1.0f;
+                                    aniso = aniso_lambda() + (1.0f - aniso_lambda()) * (0.5f * (1.0f + cosphi));
+                                }
+                                float arg = (rad - d) / Bb;
+                                if (arg > 3.0f) arg = 3.0f;
+                                float push = Ab * exp_fast(arg) * aniso;
+                                s->ax[b] += push * nx;
+                                s->ay[b] += push * ny;
+                            }
+                        }
+                        if (d < rad) {
+                            float overlap = rad - d;
+                            float agg = 0.5f * (agent_aggression(w, a) + agent_aggression(w, b));
+                            float dvx = s->vx[a] - s->vx[b];
+                            float dvy = s->vy[a] - s->vy[b];
+                            float v_n = dvx * nx + dvy * ny;
+                            float f_normal = w->contact_k * agg * overlap + w->contact_c * v_n;
+                            float v_tx = dvx - v_n * nx;
+                            float v_ty = dvy - v_n * ny;
+                            float v_t_mag = sqrtf(v_tx * v_tx + v_ty * v_ty);
+                            float fx = f_normal * nx;
+                            float fy = f_normal * ny;
+                            if (v_t_mag > 1.0e-6f) {
+                                float mag = -w->contact_mu * fabsf(f_normal) / v_t_mag;
+                                fx += mag * v_tx;
+                                fy += mag * v_ty;
+                            }
+                            s->ax[a] -= fx;
+                            s->ay[a] -= fy;
+                            s->ax[b] += fx;
+                            s->ay[b] += fy;
+                            if (w->contact_kappa > 0.0f) {
+                                float tx = -ny;
+                                float ty = nx;
+                                float vt = (s->vx[b] - s->vx[a]) * tx + (s->vy[b] - s->vy[a]) * ty;
                                 float ft = w->contact_kappa * overlap * vt;
                                 s->ax[a] += ft * tx;
                                 s->ay[a] += ft * ty;

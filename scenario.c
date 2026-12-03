@@ -837,7 +837,7 @@ static void build_circle_pit(World *w, Scenario *sc, uint32_t seed) {
 
 static void build_two_doors(World *w, Scenario *sc, uint32_t seed) {
     world_set_gravity(w, 0.0f);
-    set_copy(sc, "evacuation = f(panic)", "When people panic, the crowd herds through one of the two doors.");
+    set_copy(sc, "evacuation = f(panic)", "Of the people who get out, most leave through one door.");
     world_add_wall(w, 100.0f, 70.0f, 700.0f, 70.0f);
     world_add_wall(w, 100.0f, 70.0f, 100.0f, 500.0f);
     world_add_wall(w, 700.0f, 70.0f, 700.0f, 500.0f);

@@ -1,5 +1,7 @@
 # Swarm
 
+[![build](https://github.com/koktszfung/swarm-crowd-sim/actions/workflows/ci.yml/badge.svg)](https://github.com/koktszfung/swarm-crowd-sim/actions/workflows/ci.yml)
+
 ## Authorship
 
 Authorship: This project was created by Tsz-Fung Kok (@koktszfung) together with AI. The original prototype is koktszfung/Swarm; the bug fixes, gravity funnel demo, wall anti-tunneling, and later work in this repository were written by AI coding agents (Cursor) directed and reviewed by Tsz-Fung Kok.
@@ -50,7 +52,7 @@ Two doors, panic 0.35, 60 agents, five desired speeds and three seeds: time to 9
 
 Phantom jam: the smoothed density is `docs/phantom_jam.png`. The unwrapped centroid of the density excess moves at -40.2 px/s while the mean along-track speed is +16.8 px/s.
 
-Headless physics on this machine (`./main --bench`, `data/bench.csv`): 433 steps/s at 5k agents and 32 steps/s at 20k. Both clear 60 fps at 5k and 30 fps at 20k. One software frame of those same crowds is a few to about 20 ms. The interactive HUD prints the last physics step in milliseconds next to the frame rate.
+`./main --bench` writes `data/bench.csv`. Each row is physics alone, one batched disc render (a pre-rendered disc drawn with `SDL_RenderGeometry`, plus heading ticks), and end-to-end: one physics step and one render per frame, no vsync. On this machine that end-to-end rate is 190.9 fps at 5k, 93.2 fps at 10k, and 39.9 fps at 20k. The interactive HUD prints the last physics step in milliseconds next to the frame rate.
 
 ## Mobs
 
@@ -100,6 +102,22 @@ Crowd scenes use a pale ground, navy walls, and one colour per mob. Discs are an
 | C | colour by mob, speed, or pressure |
 | F1 | debug overlay |
 | WASD, `-` `=`, R | pan, zoom, reset the camera |
+
+## Scenes
+
+![funnel](docs/funnel.png)
+![door](docs/door.png)
+![settle](docs/settle.png)
+![lanes](docs/lanes.png)
+![compress](docs/compress.png)
+![circle pit](docs/circle_pit.png)
+![two doors](docs/two_doors.png)
+![make way](docs/make_way.png)
+![phantom jam](docs/phantom_jam.png)
+![desire paths](docs/desire_paths.png)
+![herd](docs/herd.png)
+
+The phantom-jam density diagram is [docs/phantom_jam_density.png](docs/phantom_jam_density.png). The bench curve is [docs/bench.png](docs/bench.png).
 
 ## Build check
 
