@@ -108,6 +108,7 @@ static void build_evac_react(World *w, Scenario *sc, uint32_t seed);
 static void build_evac_smoke(World *w, Scenario *sc, uint32_t seed);
 static void build_evac_terrain(World *w, Scenario *sc, uint32_t seed);
 static void build_war_ridge(World *w, Scenario *sc, uint32_t seed);
+static void build_war_king(World *w, Scenario *sc, uint32_t seed);
 static void step_metrics(Scenario *sc, World *w, int step);
 static void set_copy(Scenario *sc, const char *title, const char *caption);
 
@@ -368,6 +369,8 @@ Scenario *scenario_begin(World *world, const char *name, uint32_t seed) {
         build_evac_terrain(world, sc, seed);
     } else if (name_is(name, "war_ridge")) {
         build_war_ridge(world, sc, seed);
+    } else if (name_is(name, "war_king")) {
+        build_war_king(world, sc, seed);
     } else {
         fprintf(stderr, "Unknown scenario '%s'\n", name);
         free(sc);
@@ -877,6 +880,17 @@ void scenario_report(const Scenario *sc, const World *w, FILE *fp) {
                 "RESULT war_ridge flank=%d blue_active=%d blue_routing=%d blue_dead=%d red_active=%d red_routing=%d red_dead=%d crossings=%u nan=%u hash=%llu\n",
                 env_int("SWARM_FLANK", 1), b_act, b_rt, b_dead, r_act, r_rt, r_dead,
                 world_wall_crossings(w), world_nan_events(w), (unsigned long long)hash);
+    } else if (strcmp(sc->name, "war_king") == 0) {
+        int b_act = 0, b_rt = 0, b_dead = 0;
+        int r_act = 0, r_rt = 0, r_dead = 0;
+        world_faction_stats(w, 1, &b_act, &b_rt, &b_dead);
+        world_faction_stats(w, 2, &r_act, &r_rt, &r_dead);
+        fprintf(fp,
+                "RESULT war_king wedge=%d king_captured=%d king_cap=%.2f blue_ldr=%d red_ldr=%d blue_active=%d blue_routing=%d blue_dead=%d red_active=%d red_routing=%d red_dead=%d crossings=%u nan=%u hash=%llu\n",
+                env_int("SWARM_WEDGE", 1), world_king_captured(w, 1), world_king_capture(w, 1),
+                world_leaders_alive(w, 1), world_leaders_alive(w, 2),
+                b_act, b_rt, b_dead, r_act, r_rt, r_dead,
+                world_wall_crossings(w), world_nan_events(w), (unsigned long long)hash);
     } else {
         fprintf(fp, "RESULT %s agents=%zu nan=%u crossings=%u overlap_peak=%.5f escapes=%u hash=%llu\n",
                 sc->name, world_swarm((World *)w)->count, world_nan_events(w),
@@ -1363,6 +1377,149 @@ static void build_war_ridge(World *w, Scenario *sc, uint32_t seed) {
     }
 
     /* Initialize soldier elevations & initial facing */
+    Swarm *sw = world_swarm(w);
+    for (size_t i = 0; i < sw->count; ++i) {
+        float zg = 0.0f;
+        world_sample_terrain(w, sw->x[i], sw->y[i], &zg, NULL, NULL);
+        sw->z[i] = zg;
+        sw->theta[i] = (sw->faction[i] == 1) ? 3.14159265f : 0.0f;
+    }
+    sc->crowd0 = (int)sw->count;
+}
+
+static void build_war_king(World *w, Scenario *sc, uint32_t seed) {
+    world_set_gravity(w, 0.0f);
+    float S = 25.0f;
+    int wedge = env_int("SWARM_WEDGE", 1);
+
+    if (wedge) {
+        set_copy(sc, "War W1: General Spearhead & King Capture",
+                 "Red's General leads a wedge around the ridge to encircle Blue's King and force surrender.");
+    } else {
+        set_copy(sc, "War W1: Frontal Assault (King Safe)",
+                 "Without a flanking spearhead, Blue's General holds the ridge and protects the King.");
+    }
+
+    world_set_evac_physics(w, 1, 5, S);
+    world_set_contact(w, 1.1e5f, 2400.0f, 0.55f, 2.0e5f);
+    world_set_wall_social(w, 300.0f, 0.07f);
+    world_set_ttc(w, 1, 1.8f, 2.5f, 2.5f);
+    world_set_fov(w, 100.0f, 1);
+    world_set_panic_contagion(w, 1);
+    world_enable_combat(w, 1);
+    world_enable_terrain(w, 1, 0.72f, 0.90f);
+
+    /* Central 2.0 m ridge at cx = 50 (x = 400) + gentle rear command knoll at (76, 34) for Blue's King */
+    int fw = world_flow_width();
+    int fh = world_flow_height();
+    for (int cy = 0; cy < fh; ++cy) {
+        for (int cx = 0; cx < fw; ++cx) {
+            float dx = (float)(cx - 50);
+            float ridge = 2.0f * expf(-(dx * dx) / 360.0f);
+            if (cy < 10) ridge += 0.8f * (float)(10 - cy) / 10.0f;
+            if (cy > 45) ridge *= fmaxf(0.0f, 1.0f - (float)(cy - 45) / 14.0f);
+            float kdx = (float)(cx - 76);
+            float kdy = (float)(cy - 34);
+            float knoll = 1.2f * expf(-(kdx * kdx + kdy * kdy) / 90.0f);
+            world_set_height(w, cx, cy, ridge + knoll);
+        }
+    }
+
+    /* Blue Front General (ROLE_LEADER) holding the ridge crest behind the shield wall */
+    MobParams blue_ldr_p = params_of(1.85f * S, 0.45f, 0.28f * S, 0.28f * S,
+                                     2.0f * S, 0.06f * S, 0.0f, 1.0f, 0.0f, 0x1D4ED8u);
+    MobId blue_ldr_mob = mob_create(w, blue_ldr_p);
+    world_place_in_mob(w, blue_ldr_mob, 0.28f * S, 452.0f, 268.0f);
+    int blue_ldr = first_agent(w, blue_ldr_mob);
+    mob_set_faction(w, blue_ldr_mob, 1);
+    if (blue_ldr >= 0) world_set_agent_role(w, (size_t)blue_ldr, ROLE_LEADER, 320.0f, 115.0f, 0.28f * S);
+    mob_set_goal(w, blue_ldr_mob, vec2(452.0f, 268.0f));
+    mob_set_approach(w, blue_ldr_mob, 6.0f, 22.0f);
+    mob_set_retreat(w, blue_ldr_mob, vec2(760.0f, 268.0f));
+
+    /* Blue Shield Wall (95 heavy infantry, FORM_LINE anchored 1.95 m ahead of Blue Front General) */
+    MobParams blue_p = params_of(1.9f * S, 0.45f, 0.23f * S, 0.26f * S,
+                                 2.5f * S, 0.06f * S, 0.0f, 1.0f, 0.0f, 0x2B59C3u);
+    MobId blue = mob_create(w, blue_p);
+    mob_spawn_rect(w, blue, 95, region_rect(400.0f, 155.0f, 95.0f, 225.0f), seed);
+    mob_assign_masses(w, blue, 82.0f, 96.0f);
+    mob_set_faction(w, blue, 1);
+    mob_set_formation(w, blue, vec2(403.0f, 268.0f), 3.14159265f, 15, 0.68f);
+    mob_set_formation_shape(w, blue, FORM_LINE, blue_ldr, 1.95f);
+    mob_set_retreat(w, blue, vec2(760.0f, 268.0f));
+
+    /* Blue King (ROLE_KING) on rear command knoll + 16-man Royal Guard FORM_RING */
+    MobParams king_p = params_of(1.65f * S, 0.45f, 0.30f * S, 0.30f * S,
+                                 2.0f * S, 0.06f * S, 0.0f, 1.0f, 0.0f, 0x1E3A8Au);
+    MobId king_mob = mob_create(w, king_p);
+    world_place_in_mob(w, king_mob, 0.30f * S, 608.0f, 272.0f);
+    int blue_king = first_agent(w, king_mob);
+    mob_set_faction(w, king_mob, 1);
+    if (blue_king >= 0) world_set_agent_role(w, (size_t)blue_king, ROLE_KING, 220.0f, 92.0f, 0.30f * S);
+    mob_set_goal(w, king_mob, vec2(608.0f, 272.0f));
+    mob_set_approach(w, king_mob, 8.0f, 28.0f);
+    mob_set_retreat(w, king_mob, vec2(735.0f, 165.0f));
+
+    MobParams guard_p = params_of(2.05f * S, 0.42f, 0.24f * S, 0.26f * S,
+                                  2.4f * S, 0.06f * S, 0.0f, 1.0f, 0.0f, 0x3B82F6u);
+    MobId guard = mob_create(w, guard_p);
+    mob_spawn_disc(w, guard, 16, region_disc(608.0f, 272.0f, 52.0f), seed + 9u);
+    mob_assign_masses(w, guard, 88.0f, 102.0f);
+    mob_set_faction(w, guard, 1);
+    mob_set_formation(w, guard, vec2(608.0f, 272.0f), 3.14159265f, 10, 0.72f);
+    mob_set_formation_shape(w, guard, FORM_RING, blue_king, 0.0f);
+    mob_set_retreat(w, guard, vec2(760.0f, 200.0f));
+
+    /* Red Army (Attacker) */
+    MobParams red_p = params_of(2.35f * S, 0.42f, 0.22f * S, 0.25f * S,
+                                2.5f * S, 0.06f * S, 0.0f, 1.0f, 0.0f, 0xD1495Bu);
+    if (!wedge) {
+        MobId red = mob_create(w, red_p);
+        mob_spawn_rect(w, red, 105, region_rect(145.0f, 160.0f, 125.0f, 220.0f), seed + 17u);
+        mob_assign_masses(w, red, 72.0f, 88.0f);
+        mob_set_faction(w, red, 2);
+        mob_set_goal(w, red, vec2(455.0f, 268.0f));
+        mob_set_approach(w, red, 26.0f, 55.0f);
+        mob_set_retreat(w, red, vec2(35.0f, 268.0f));
+    } else {
+        /* Pinning force on the ridge front */
+        MobId red_main = mob_create(w, red_p);
+        mob_spawn_rect(w, red_main, 60, region_rect(175.0f, 165.0f, 105.0f, 200.0f), seed + 17u);
+        mob_assign_masses(w, red_main, 74.0f, 88.0f);
+        mob_set_faction(w, red_main, 2);
+        mob_set_goal(w, red_main, vec2(445.0f, 265.0f));
+        mob_set_approach(w, red_main, 26.0f, 55.0f);
+        mob_set_retreat(w, red_main, vec2(35.0f, 265.0f));
+
+        /* Red Spearhead General (ROLE_LEADER) paced at 2.45 m/s so his 3.25 m/s wedge stays tightly around him */
+        MobParams gen_p = red_p;
+        gen_p.v0 = 2.45f * S;
+        gen_p.colour = 0xEA580Cu;
+        MobId red_gen_mob = mob_create(w, gen_p);
+        world_place_in_mob(w, red_gen_mob, 0.30f * S, 265.0f, 455.0f);
+        int red_gen = first_agent(w, red_gen_mob);
+        mob_set_faction(w, red_gen_mob, 2);
+        if (red_gen >= 0) world_set_agent_role(w, (size_t)red_gen, ROLE_LEADER, 450.0f, 125.0f, 0.30f * S);
+        Vec2 gen_wps[3] = { vec2(420.0f, 525.0f), vec2(615.0f, 480.0f), vec2(608.0f, 272.0f) };
+        mob_set_waypoints(w, red_gen_mob, gen_wps, 3, 0);
+        mob_set_target_king(w, red_gen_mob, 1);
+        mob_set_approach(w, red_gen_mob, 10.0f, 24.0f);
+        mob_set_retreat(w, red_gen_mob, vec2(35.0f, 470.0f));
+
+        MobParams wedge_p = red_p;
+        wedge_p.v0 = 3.25f * S;
+        wedge_p.colour = 0xE76F51u;
+        MobId red_wedge = mob_create(w, wedge_p);
+        mob_spawn_rect(w, red_wedge, 58, region_rect(155.0f, 405.0f, 115.0f, 110.0f), seed + 31u);
+        mob_assign_masses(w, red_wedge, 78.0f, 94.0f);
+        mob_set_faction(w, red_wedge, 2);
+        mob_set_formation(w, red_wedge, vec2(265.0f, 455.0f), 0.0f, 10, 0.68f);
+        mob_set_formation_shape(w, red_wedge, FORM_WEDGE, red_gen, 1.3f);
+        mob_set_target_king(w, red_wedge, 1);
+        mob_set_approach(w, red_wedge, 12.0f, 28.0f);
+        mob_set_retreat(w, red_wedge, vec2(35.0f, 470.0f));
+    }
+
     Swarm *sw = world_swarm(w);
     for (size_t i = 0; i < sw->count; ++i) {
         float zg = 0.0f;
@@ -1939,7 +2096,7 @@ static void step_metrics(Scenario *sc, World *w, int step) {
             float pct = sc->crowd0 > 0 ? 100.0f * (float)sc->exited / (float)sc->crowd0 : 0.0f;
             sc->spark[sc->spark_n++] = pct;
         }
-    } else if (name_is(sc->name, "war_ridge")) {
+    } else if (name_is(sc->name, "war_ridge") || name_is(sc->name, "war_king")) {
         int b_act = 0, b_rt = 0, b_dead = 0;
         int r_act = 0, r_rt = 0, r_dead = 0;
         world_faction_stats(w, 1, &b_act, &b_rt, &b_dead);
@@ -1977,7 +2134,7 @@ void scenario_hud(const Scenario *sc, SceneHud *hud) {
         snprintf(hud->b_label, sizeof(hud->b_label), "cliff falls");
         hud->a = (float)sc->exited;
         hud->b = sc->ahead;
-    } else if (name_is(sc->name, "war_ridge")) {
+    } else if (name_is(sc->name, "war_ridge") || name_is(sc->name, "war_king")) {
         snprintf(hud->a_label, sizeof(hud->a_label), "Blue");
         snprintf(hud->b_label, sizeof(hud->b_label), "Red");
         hud->a = sc->ahead;

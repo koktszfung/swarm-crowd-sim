@@ -85,6 +85,24 @@ static void thick_line(uint8_t *rgb, int w, int h, float x0, float y0, float x1,
     }
 }
 
+static void ring_arc(uint8_t *rgb, int w, int h, float cx, float cy, float radius, float frac,
+                     float thick, uint8_t r, uint8_t g, uint8_t b) {
+    if (frac <= 0.0f) return;
+    if (frac > 1.0f) frac = 1.0f;
+    int segs = (int)(36.0f * frac);
+    if (segs < 4) segs = 4;
+    float a0 = -1.5707963f; /* 12 o'clock */
+    float span = 6.2831853f * frac;
+    for (int s = 0; s < segs; ++s) {
+        float t0 = a0 + span * ((float)s / (float)segs);
+        float t1 = a0 + span * ((float)(s + 1) / (float)segs);
+        thick_line(rgb, w, h,
+                   cx + cosf(t0) * radius, cy + sinf(t0) * radius,
+                   cx + cosf(t1) * radius, cy + sinf(t1) * radius,
+                   thick, r, g, b);
+    }
+}
+
 static void rounded_fill(uint8_t *rgb, int w, int h, int x, int y, int bw, int bh, int rad,
                          uint8_t r, uint8_t g, uint8_t b) {
     for (int iy = 0; iy < bh; ++iy) {
@@ -365,9 +383,36 @@ int frame_write_ppm(const char *path, World *world, const Scenario *scenario, in
             uint8_t hb = (uint8_t)(b * 0.72f);
             if (is_combat && swarm->state[i] == AGENT_ROUTING) {
                 hr = 250; hg = 212; hb = 62; /* bright yellow fleeing marker */
+            } else if (is_combat && swarm->role[i] == ROLE_KING) {
+                hr = 250; hg = 204; hb = 21; /* gold crown head */
+            } else if (is_combat && swarm->role[i] == ROLE_LEADER) {
+                hr = 255; hg = 248; hb = 220; /* bright commander helm */
             }
             disk(rgb, w, h, swarm->x[i] + ct * swarm->r[i] * 0.12f,
                  swarm->y[i] + st * swarm->r[i] * 0.12f, swarm->r[i] * 0.52f, hr, hg, hb);
+            if (is_combat && swarm->role[i] == ROLE_LEADER && swarm->state[i] == AGENT_ACTIVE) {
+                /* Commander halo + vertical banner pole & faction pennant */
+                ring_arc(rgb, w, h, swarm->x[i], swarm->y[i], swarm->r[i] + 3.5f, 1.0f, 1.6f, 250, 215, 90);
+                float px = swarm->x[i];
+                float py = swarm->y[i] - swarm->r[i] * 0.4f;
+                thick_line(rgb, w, h, px, py, px, py - 18.0f, 1.8f, 60, 45, 30);
+                thick_line(rgb, w, h, px + 1.0f, py - 17.0f, px + 11.0f, py - 14.0f, 3.2f, r, g, b);
+                thick_line(rgb, w, h, px + 1.0f, py - 17.0f, px + 11.0f, py - 14.0f, 1.2f, 250, 215, 90);
+            } else if (is_combat && swarm->role[i] == ROLE_KING) {
+                /* King double gold halo + radial capture progress arc */
+                ring_arc(rgb, w, h, swarm->x[i], swarm->y[i], swarm->r[i] + 4.5f, 1.0f, 2.2f, 245, 190, 25);
+                if (swarm->capture[i] > 0.01f) {
+                    ring_arc(rgb, w, h, swarm->x[i], swarm->y[i], swarm->r[i] + 9.0f,
+                             swarm->capture[i], 3.2f, 220, 38, 38);
+                }
+                if (swarm->state[i] == AGENT_CAPTURED) {
+                    float d = swarm->r[i] * 1.1f;
+                    thick_line(rgb, w, h, swarm->x[i] - d, swarm->y[i] - d,
+                               swarm->x[i] + d, swarm->y[i] + d, 2.5f, 220, 38, 38);
+                    thick_line(rgb, w, h, swarm->x[i] - d, swarm->y[i] + d,
+                               swarm->x[i] + d, swarm->y[i] - d, 2.5f, 220, 38, 38);
+                }
+            }
             if (swarm->state[i] == AGENT_FALLEN) {
                 float d = swarm->r[i] * 0.75f;
                 thick_line(rgb, w, h, swarm->x[i] - d, swarm->y[i] - d,
@@ -399,14 +444,29 @@ int frame_write_ppm(const char *path, World *world, const Scenario *scenario, in
         blit_text(rgb, w, h, serif_font, hud.title, 28, 22, ink);
     }
     if (evac && sans_font) {
-        char tbuf[80];
+        char tbuf[112];
         SDL_Color ink = {27, 36, 68, 255};
         if (is_combat) {
             int ba = 0, br = 0, bd = 0, ra = 0, rr = 0, rd = 0;
             world_faction_stats(world, 1, &ba, &br, &bd);
             world_faction_stats(world, 2, &ra, &rr, &rd);
-            snprintf(tbuf, sizeof(tbuf), "t = %.1f s   rout: B %d / R %d   dead: B %d / R %d",
-                     step * PHYSICS_DT, br, rr, bd, rd);
+            if (world_king_agent(world, 1) >= 0) {
+                int cap_done = world_king_captured(world, 1);
+                int cap_pct = (int)(world_king_capture(world, 1) * 100.0f + 0.5f);
+                if (cap_done) {
+                    snprintf(tbuf, sizeof(tbuf), "t = %.1f s   KING SURRENDERED   rout: B %d / R %d   dead: B %d / R %d",
+                             step * PHYSICS_DT, br, rr, bd, rd);
+                } else if (cap_pct > 0) {
+                    snprintf(tbuf, sizeof(tbuf), "t = %.1f s   King capture: %d%%   rout: B %d / R %d   dead: B %d / R %d",
+                             step * PHYSICS_DT, cap_pct, br, rr, bd, rd);
+                } else {
+                    snprintf(tbuf, sizeof(tbuf), "t = %.1f s   King: SAFE   rout: B %d / R %d   dead: B %d / R %d",
+                             step * PHYSICS_DT, br, rr, bd, rd);
+                }
+            } else {
+                snprintf(tbuf, sizeof(tbuf), "t = %.1f s   rout: B %d / R %d   dead: B %d / R %d",
+                         step * PHYSICS_DT, br, rr, bd, rd);
+            }
         } else if (is_lanes) {
             snprintf(tbuf, sizeof(tbuf), "t = %.1f s", step * PHYSICS_DT);
         } else if (is_smoke) {

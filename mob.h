@@ -199,10 +199,21 @@ int      world_terrain_los_clear(const World *world, float x0, float y0, float e
                                  float x1, float y1, float eye1_m);
 uint32_t world_cliff_falls(const World *world);
 
-/* War-sim prototype: factions, rank-and-file formations, melee/flank/high-ground combat & routs */
+/* War-sim prototype: factions, formations, leaders, king capture, melee & routs */
+#define FORM_LINE  0
+#define FORM_WEDGE 1
+#define FORM_RING  2
+
 void     world_enable_combat(World *world, int enabled);
 int      world_combat_enabled(const World *world);
 void     mob_set_faction(World *world, MobId id, uint8_t faction);
 void     mob_set_retreat(World *world, MobId id, Vec2 pt);
 void     mob_set_formation(World *world, MobId id, Vec2 anchor, float facing_rad, int cols, float spacing_m);
+void     mob_set_formation_shape(World *world, MobId id, int shape, int anchor_agent, float offset_m);
+void     mob_set_target_king(World *world, MobId id, uint8_t enemy_faction);
+int      world_set_agent_role(World *world, size_t agent, uint8_t role, float hp, float mass, float radius);
+int      world_king_agent(const World *world, uint8_t faction);
+float    world_king_capture(const World *world, uint8_t faction);
+int      world_king_captured(const World *world, uint8_t faction);
+int      world_leaders_alive(const World *world, uint8_t faction);
 void     world_faction_stats(const World *world, uint8_t faction, int *active, int *routing, int *dead);

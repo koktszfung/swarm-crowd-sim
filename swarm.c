@@ -66,11 +66,14 @@ Swarm* swarm_create(size_t initial_capacity) {
     swarm->hp          = malloc(sizeof(*swarm->hp) * initial_capacity);
     swarm->stamina     = malloc(sizeof(*swarm->stamina) * initial_capacity);
     swarm->attack_cd   = malloc(sizeof(*swarm->attack_cd) * initial_capacity);
+    swarm->role        = malloc(sizeof(*swarm->role) * initial_capacity);
+    swarm->capture     = malloc(sizeof(*swarm->capture) * initial_capacity);
     if (!swarm->r || !swarm->mass || !swarm->x || !swarm->y || !swarm->vx || !swarm->vy ||
         !swarm->ax || !swarm->ay || !swarm->theta || !swarm->omega || !swarm->torque ||
         !swarm->state || !swarm->crush_time || !swarm->v0 || !swarm->pre_evac || !swarm->mobility ||
         !swarm->panic || !swarm->group_id || !swarm->exit_choice || !swarm->familiarity ||
-        !swarm->z || !swarm->vz || !swarm->faction || !swarm->hp || !swarm->stamina || !swarm->attack_cd) {
+        !swarm->z || !swarm->vz || !swarm->faction || !swarm->hp || !swarm->stamina ||
+        !swarm->attack_cd || !swarm->role || !swarm->capture) {
         fprintf(stderr, "Failed to allocate memory for Swarm property\n");
         swarm_destroy(swarm);
         return NULL;
@@ -112,7 +115,9 @@ bool swarm_reserve(Swarm *swarm, size_t extra_capacity) {
         !grow_u8_array(&swarm->faction, new_capacity) ||
         !grow_float_array(&swarm->hp, new_capacity) ||
         !grow_float_array(&swarm->stamina, new_capacity) ||
-        !grow_float_array(&swarm->attack_cd, new_capacity)) {
+        !grow_float_array(&swarm->attack_cd, new_capacity) ||
+        !grow_u8_array(&swarm->role, new_capacity) ||
+        !grow_float_array(&swarm->capture, new_capacity)) {
         fprintf(stderr, "Failed to grow Swarm\n");
         return false;
     }
@@ -153,6 +158,8 @@ void swarm_add(Swarm *swarm, float r, float x, float y, float vx, float vy, floa
     swarm->hp[i]          = 100.0f;
     swarm->stamina[i]     = 1.0f;
     swarm->attack_cd[i]   = 0.0f;
+    swarm->role[i]        = ROLE_SOLDIER;
+    swarm->capture[i]     = 0.0f;
 
     swarm->count++;
 }
@@ -188,6 +195,8 @@ void swarm_remove(Swarm *swarm, size_t i) {
         swarm->hp[i]          = swarm->hp[last];
         swarm->stamina[i]     = swarm->stamina[last];
         swarm->attack_cd[i]   = swarm->attack_cd[last];
+        swarm->role[i]        = swarm->role[last];
+        swarm->capture[i]     = swarm->capture[last];
     }
 }
 
@@ -220,6 +229,8 @@ void swarm_destroy(Swarm *swarm) {
     free(swarm->hp);
     free(swarm->stamina);
     free(swarm->attack_cd);
+    free(swarm->role);
+    free(swarm->capture);
 
     free(swarm);
 }

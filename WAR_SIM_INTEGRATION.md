@@ -151,3 +151,65 @@ Because `flow_for_goal` runs Dijkstra backward from the goal (`node` → `ni`), 
 Pair `walls_los_clear` with a heightfield raymarch (`world_terrain_los_clear`) comparing straight 3D ray height $z_{\text{ray}}(t) = (z_0 + h_{\text{eye}})(1 - t) + (z_1 + h_{\text{eye}})t$ against $z_{\text{ground}}(x(t), y(t))$:
 - Unlocks **reverse-slope defense** (troops behind a ridge crest are hidden from enemy fire/spotting) and **high-ground overwatch** (hilltop archers see over lower ranks).
 
+---
+
+## 7. Tactical Leaders, Kings & Surround-to-Surrender Mechanics
+
+Inspired by *Kingdom* (generals, spearhead wedges, HQ decapitation), *Historie* (phalanx geometry & command), and *Ad Astra* (Hannibal's Cannae/Trasimene encirclements), splitting **unit-level Leaders** from a **faction-level King (HQ objective)** creates multi-layered, emergent battles without scripting individual duels.
+
+### 7.1 Roles & Data Model Additions
+Add a compact `uint8_t role` field in `Swarm` (1 byte/agent, SoA) and a `float capture` meter (`0.0` to `1.0`) for Kings:
+
+| Role | Scope | Core Mechanics |
+|---|---|---|
+| `ROLE_SOLDIER` | Default infantry | Follows unit `leader` formation, fights in melee, subject to morale contagion |
+| `ROLE_LEADER` | 1 per mob/unit | Live anchor for `MODE_FORMATION` (unit moves & wheels with the leader), projects morale/rally aura, triggers decapitation shock on death |
+| `ROLE_KING` | 1 per faction (HVT) | Protected by a Royal Guard ring; retreats behind friendly lines; **captured via physical encirclement** (`AGENT_CAPTURED`), triggering army-wide surrender |
+
+Add `AGENT_CAPTURED` to `AgentState` alongside `AGENT_ACTIVE`, `AGENT_ROUTING`, `AGENT_DEAD`.
+
+### 7.2 Tactical Leaders (Follow, Dynamic Wheeling & Decapitation)
+- **Live Formation Anchor:** Extend `refresh_formations` so when a `MODE_FORMATION` mob has a living `m->leader >= 0`, its anchor `(form_x, form_y)` and facing `form_theta` smoothly track the Leader's live position and heading (with a configurable offset so the Leader can ride *at the spearhead tip* like a *Kingdom* general, or *behind the front rank* like a Roman centurion).
+  - Supports **formation shapes**: `FORM_LINE` (shield wall / phalanx), `FORM_WEDGE` (spearhead breakthrough), and `FORM_RING` (Royal Guard encirclement defense around a King).
+- **Morale Aura & Rally:** Inside `tick_panic_contagion`, active friendlies within `7.0 m` (with `world_terrain_los_clear`) of a living `ROLE_LEADER` receive steady calm decay (`dp -= 0.14/s`), and routing friendlies passing near a living Leader can rally back to `AGENT_ACTIVE` (`panic < 0.50`).
+- **Decapitation Shock & Succession:** When a `ROLE_LEADER` dies (`AGENT_DEAD`), every friendly in the same mob within `10 m` takes an instant `+0.30` morale shock and the mob loses its dynamic anchor for a 3 s command-disruption window (either dissolving into disorganized melee/rout or promoting a surviving nearby soldier to `ROLE_LEADER` after the delay).
+
+### 7.3 The King & Physics-Driven Surrender
+Instead of reducing the King's HP to 0 like a regular soldier, **capture emerges from Helbing crowd encirclement**:
+- **Royal Guard Escort:** A dedicated elite mob uses `FORM_RING` anchored on the King's live position, physically shielding the King with high mass and frontal block.
+- **King Self-Preservation AI:** Every 0.25 s, the King evaluates nearby threat density. If active enemies close within `8 m`, the King steers away from the enemy centroid toward higher ground or the friendly retreat zone (reusing the 2.5D flow field).
+- **Surround-to-Surrender Condition (`tick_king_capture`, 10 Hz):**
+  - Count active enemies within `2.2 m` (`n_enemy`) and active friendly guards within `2.8 m` (`n_guard`) around the King.
+  - **Capture fills** (`capture += rate * dt`, ~3.0 s to fill) when `n_enemy >= 3` **and** `n_enemy >= n_guard + 2` (or `n_guard == 0`), accelerated if the King is physically pinned (`speed < 0.25 m/s` or high Helbing contact pressure).
+  - **Capture decays** (`capture -= 0.25 * dt`) if Royal Guards push the captors back, creating dramatic last-second rescues.
+  - **Surrender Trigger (`capture >= 1.0`):** King enters `AGENT_CAPTURED`, velocity zeroes, and the King's entire faction suffers an immediate army-wide morale collapse (`panic -> 1.0`, `AGENT_ROUTING`), ending the battle cleanly.
+- **2.5D Terrain LOS Scouting:** If the King shelters behind a reverse-slope ridge (`world_terrain_los_clear == 0`), attacking Leaders must crest the ridge or flank around it before spotting the King and redirecting their spearhead toward the King's position.
+
+---
+
+## 8. Implementation & Scaling Plan (200 → 10,000+ Soldiers)
+
+A staged roadmap to go from our current 220-soldier `war_ridge` prototype to *Kingdom* / *Historie* / *Ad Astra* pitched battles, with a short comparison video at each milestone.
+
+### Milestone W1 — Leaders, Formation Shapes & King Surrender (`250–400` soldiers)
+- **Code changes:**
+  - `swarm.h/c`: Add `role` (`ROLE_SOLDIER`, `ROLE_LEADER`, `ROLE_KING`), `capture` (`0..1`), and `AGENT_CAPTURED`.
+  - `mob.h/c`: Add `FORM_LINE`, `FORM_WEDGE`, `FORM_RING`; live `m->leader` tracking in `refresh_formations`; Leader morale/rally aura + decapitation shock in `tick_panic_contagion`; `tick_king_capture` + King self-preservation steering; attacker Leader target-tracking toward spotted enemy King.
+  - `frames.c`: Render Leader banners/command rings, King gold crown halo + radial capture progress arc, and live `King capture %` / `Leaders alive` HUD.
+- **Verification Scenario (`war_king`):**
+  - Blue holds a ridge with 2 front-line shield-wall Leaders + a King behind the crest guarded by a 16-man `FORM_RING` Royal Guard.
+  - Red attacks with a pinning line + a General-led `FORM_WEDGE` spearhead aiming to punch through / flank around the ridge and force the Blue King to surrender.
+  - **A/B Video:** `SWARM_WEDGE=0` (uncoordinated assault, Blue King survives & Red breaks) vs. `SWARM_WEDGE=1` (General-led wedge breaks through, encircles the King, fills the capture ring, and triggers Blue army-wide surrender).
+
+### Milestone W2 — CPU Scale-Up Pass (`2,000–5,000` soldiers, real-time / fast render)
+- **Bottlenecks to eliminate:**
+  1. **Flat Counting-Sort Spatial Grid:** Replace `hashgrid` bucket allocations with a contiguous `cell_start[]` + `sorted_agents[]` CSR array (cache-friendly, zero pointer chasing, 3–5× faster neighbor loops).
+  2. **OpenMP Multithreading (`-fopenmp`):** Parallelize the per-agent force loop, terrain sampling, and integration across CPU cores (preserving deterministic reduction order for `world_state_hash`).
+  3. **Smart Substepping & Clash-Zone LOD:** Run 3–4 Helbing contact substeps only on agents in dense contact / melee clash cells; run 1-step steering for rear marching formations; skip TTC for soldiers locked inside a `MODE_FORMATION`.
+  4. **Larger Battlefield World:** Parameterize world bounds (e.g., `1600×1200` or `2400×1600` px with camera zoom/pan) so 3,000–5,000 soldiers have room to maneuver in multi-wing formations.
+- **Verification Benchmark:** Measure steps/sec at `N = 500, 2000, 5000` with `0` NaNs and `0` wall crossings, and render a **2,000-soldier Battle of Cannae (`war_cannae`)** video showing convex center compression + double envelopment + encirclement crush!
+
+### Milestone W3 — Combined Arms & *Kingdom* Wing Battles (`5,000–15,000` soldiers)
+- **Cavalry (`ROLE_CAVALRY` / high-mass mount):** High speed (`7–9 m/s`), `450–600 kg` mass, devastating `charge_bonus` knockback that opens physical lanes through infantry lines, but high turning radius and vulnerable if bogged down in dense phalanx friction.
+- **Archers & 2.5D Ballistic Arcs:** Volley fire with `world_terrain_los_clear` (high-ground range bonus, reverse-slope shelter, shield-wall frontal arrow block vs. flank arrow lethality).
+- **Multi-Wing Battle (`war_shukai`):** Left wing, center, and right wing on undulating 2.5D hills — each wing led by a General, with a central HQ/King behind the lines and emergent chain-routs rippling across thousands of soldiers.
