@@ -169,16 +169,214 @@ int frame_write_ppm(const char *path, World *world, const Scenario *scenario, in
             blend(rgb, w, h, w - 1 - i, y, 27, 36, 68, 1.0f);
         }
     }
+    /* 2.5D Terrain: hypsometric tint + NW hillshade + 1 m contour lines + dark cliff rim */
+    if (world_terrain_enabled(world)) {
+        for (int y = 14; y < h - 14; ++y) {
+            for (int x = 14; x < w - 14; ++x) {
+                float z = 0.0f, gx = 0.0f, gy = 0.0f;
+                world_sample_terrain(world, (float)x, (float)y, &z, &gx, &gy);
+                float t = z / 4.5f;
+                if (t < 0.0f) t = 0.0f;
+                if (t > 1.0f) t = 1.0f;
+                /* Valley sage-cream -> mid warm ochre -> plateau pale stone */
+                float br = 212.0f + t * 28.0f;
+                float bg = 224.0f - t * 14.0f;
+                float bb = 204.0f - t * 34.0f;
+                /* NW hillshading */
+                float shade = 1.0f + (-gx * 0.55f - gy * 0.55f) * 0.35f;
+                if (shade < 0.65f) shade = 0.65f;
+                if (shade > 1.18f) shade = 1.18f;
+                br *= shade; bg *= shade; bb *= shade;
+                /* Dark cliff escarpment rim where slope exceeds cliff threshold */
+                float gmag = sqrtf(gx * gx + gy * gy);
+                if (gmag > 0.72f) {
+                    br = 88.0f; bg = 78.0f; bb = 72.0f;
+                } else {
+                    /* Crisp contour line every 1.0 m */
+                    float fz = z - floorf(z);
+                    if (z > 0.2f && (fz < 0.06f || fz > 0.94f)) {
+                        br *= 0.86f; bg *= 0.86f; bb *= 0.86f;
+                    }
+                }
+                if (br > 255.0f) br = 255.0f;
+                if (bg > 255.0f) bg = 255.0f;
+                if (bb > 255.0f) bb = 255.0f;
+                size_t idx = ((size_t)y * (size_t)w + (size_t)x) * 3u;
+                rgb[idx]     = (uint8_t)br;
+                rgb[idx + 1] = (uint8_t)bg;
+                rgb[idx + 2] = (uint8_t)bb;
+            }
+        }
+    }
+    /* Phase 3: Smoke plume overlay (drawn under walls & agents) */
+    if (world_smoke_enabled(world)) {
+        int fw = world_flow_width();
+        int fh = world_flow_height();
+        for (int y = 14; y < h - 14; ++y) {
+            float fy = (float)y / 8.0f - 0.5f;
+            int cy0 = (int)floorf(fy);
+            float ty = fy - (float)cy0;
+            if (cy0 < 0) { cy0 = 0; ty = 0.0f; }
+            int cy1 = cy0 + 1 < fh ? cy0 + 1 : fh - 1;
+            for (int x = 14; x < w - 14; ++x) {
+                float fx = (float)x / 8.0f - 0.5f;
+                int cx0 = (int)floorf(fx);
+                float tx = fx - (float)cx0;
+                if (cx0 < 0) { cx0 = 0; tx = 0.0f; }
+                int cx1 = cx0 + 1 < fw ? cx0 + 1 : fw - 1;
+                float s00 = world_smoke_at(world, cx0, cy0);
+                float s10 = world_smoke_at(world, cx1, cy0);
+                float s01 = world_smoke_at(world, cx0, cy1);
+                float s11 = world_smoke_at(world, cx1, cy1);
+                float sm = (s00 * (1.0f - tx) + s10 * tx) * (1.0f - ty) +
+                           (s01 * (1.0f - tx) + s11 * tx) * ty;
+                if (sm > 0.015f) {
+                    float a = fminf(0.72f, sm * 0.78f);
+                    /* Warm dark smoke transitioning to ember-grey at core */
+                    uint8_t sr = (uint8_t)(65.0f + sm * 45.0f);
+                    uint8_t sg = (uint8_t)(62.0f + sm * 20.0f);
+                    uint8_t sb = (uint8_t)(68.0f - sm * 18.0f);
+                    blend(rgb, w, h, x, y, sr, sg, sb, a);
+                }
+            }
+        }
+        /* Active fire source cores */
+        int fc = world_fire_count(world);
+        for (int f = 0; f < fc; ++f) {
+            float fx, fy, fr;
+            int active = 0;
+            if (world_fire_info(world, f, &fx, &fy, &fr, &active) && active) {
+                disk(rgb, w, h, fx, fy, 13.0f, 232, 92, 32);
+                disk(rgb, w, h, fx, fy, 7.0f, 255, 204, 64);
+            }
+        }
+    }
+
+    /* Exit beacons */
+    int ec = world_exit_count(world);
+    for (int e = 0; e < ec; ++e) {
+        float ex, ey;
+        int open = 1, q = 0;
+        if (world_exit_info(world, e, &ex, &ey, &open, &q)) {
+            if (open) disk(rgb, w, h, ex, ey, 8.0f, 46, 168, 98);
+            else disk(rgb, w, h, ex, ey, 8.0f, 212, 48, 48);
+        }
+    }
+
     Walls *walls = world_walls(world);
     for (size_t i = 0; i < walls->count; ++i) {
         thick_line(rgb, w, h, walls->x1[i], walls->y1[i], walls->x2[i], walls->y2[i],
                    7.0f, 27, 36, 68);
     }
     Swarm *swarm = world_swarm(world);
+    int evac = world_evac_physics(world);
+    int is_lanes = scenario && strcmp(scenario_name(scenario), "evac_lanes") == 0;
+    int is_smoke = scenario && strcmp(scenario_name(scenario), "evac_smoke") == 0;
+    int is_combat = world_combat_enabled(world);
+
+    /* Phase 3: Social group tethers connecting family/group members */
+    if (evac && swarm->count <= 512) {
+        float max_d2 = 110.0f * 110.0f;
+        for (size_t i = 0; i < swarm->count; ++i) {
+            int g = swarm->group_id[i];
+            if (g < 0 || swarm->state[i] != AGENT_ACTIVE) continue;
+            for (size_t j = i + 1; j < swarm->count; ++j) {
+                if (swarm->group_id[j] != g || swarm->state[j] != AGENT_ACTIVE) continue;
+                float dx = swarm->x[j] - swarm->x[i];
+                float dy = swarm->y[j] - swarm->y[i];
+                if (dx * dx + dy * dy <= max_d2) {
+                    thick_line(rgb, w, h, swarm->x[i], swarm->y[i],
+                               swarm->x[j], swarm->y[j], 1.5f, 70, 92, 132);
+                }
+            }
+        }
+    }
+
+    /* Draw dead soldiers underneath live fighters */
+    if (is_combat) {
+        for (size_t i = 0; i < swarm->count; ++i) {
+            if (swarm->state[i] != AGENT_DEAD) continue;
+            uint8_t dr = (swarm->faction[i] == 1) ? 115 : 145;
+            uint8_t dg = 108;
+            uint8_t db = (swarm->faction[i] == 1) ? 140 : 108;
+            disk(rgb, w, h, swarm->x[i], swarm->y[i], swarm->r[i] * 0.72f, dr, dg, db);
+        }
+    }
+
     for (size_t i = 0; i < swarm->count; ++i) {
+        if (is_combat && swarm->state[i] == AGENT_DEAD) continue;
         uint8_t r = 43, g = 58, b = 103;
         MobId mob = world_agent_mob(world, i);
         if (mob_alive(world, mob)) mob_rgb(world, mob, &r, &g, &b);
+        if (evac) {
+            if (swarm->state[i] == AGENT_FALLING) {
+                r = 240; g = 105; b = 32;
+                float zg = 0.0f;
+                world_sample_terrain(world, swarm->x[i], swarm->y[i], &zg, NULL, NULL);
+                float alt = fmaxf(0.0f, swarm->z[i] - zg);
+                disk(rgb, w, h, swarm->x[i] + alt * 3.5f, swarm->y[i] + alt * 3.5f,
+                     swarm->r[i] * 0.7f, 60, 60, 68);
+            } else if (swarm->state[i] == AGENT_FALLEN) {
+                r = 45; g = 45; b = 52;
+            } else if (swarm->state[i] == AGENT_PRE_EVAC) {
+                r = 158; g = 166; b = 184;
+            } else if (is_combat) {
+                if (swarm->state[i] == AGENT_ROUTING) {
+                    /* Pale washed-out tint when broken/routing */
+                    r = (uint8_t)(r * 0.45f + 135.0f);
+                    g = (uint8_t)(g * 0.45f + 135.0f);
+                    b = (uint8_t)(b * 0.45f + 135.0f);
+                }
+            } else if (!is_lanes) {
+                float t = is_smoke ? swarm->panic[i] : (world_agent_pressure(world, i) / 1600.0f);
+                if (t < 0.0f) t = 0.0f;
+                if (t > 1.0f) t = 1.0f;
+                if (t < 0.5f) {
+                    float u = t * 2.0f;
+                    r = (uint8_t)(42.0f + u * (235.0f - 42.0f));
+                    g = (uint8_t)(128.0f + u * (175.0f - 128.0f));
+                    b = (uint8_t)(152.0f + u * (45.0f - 152.0f));
+                } else {
+                    float u = (t - 0.5f) * 2.0f;
+                    r = (uint8_t)(235.0f + u * (212.0f - 235.0f));
+                    g = (uint8_t)(175.0f + u * (38.0f - 175.0f));
+                    b = (uint8_t)(45.0f + u * (42.0f - 45.0f));
+                }
+            }
+            float th = swarm->theta[i];
+            float ct = cosf(th);
+            float st = sinf(th);
+            /* Shoulders perpendicular to heading (-st, ct) */
+            float sh = swarm->r[i] * 0.55f;
+            float rad_sh = swarm->r[i] * 0.62f;
+            disk(rgb, w, h, swarm->x[i] - st * sh, swarm->y[i] + ct * sh, rad_sh, r, g, b);
+            disk(rgb, w, h, swarm->x[i] + st * sh, swarm->y[i] - ct * sh, rad_sh, r, g, b);
+            /* Front shield bar for active combat soldiers */
+            if (is_combat && swarm->state[i] == AGENT_ACTIVE) {
+                float fx = swarm->x[i] + ct * swarm->r[i] * 0.90f;
+                float fy = swarm->y[i] + st * swarm->r[i] * 0.90f;
+                float sw_len = swarm->r[i] * 0.85f;
+                thick_line(rgb, w, h, fx - st * sw_len, fy + ct * sw_len,
+                           fx + st * sw_len, fy - ct * sw_len, 2.2f, 245, 240, 220);
+            }
+            /* Head centered slightly forward */
+            uint8_t hr = (uint8_t)(r * 0.72f);
+            uint8_t hg = (uint8_t)(g * 0.72f);
+            uint8_t hb = (uint8_t)(b * 0.72f);
+            if (is_combat && swarm->state[i] == AGENT_ROUTING) {
+                hr = 250; hg = 212; hb = 62; /* bright yellow fleeing marker */
+            }
+            disk(rgb, w, h, swarm->x[i] + ct * swarm->r[i] * 0.12f,
+                 swarm->y[i] + st * swarm->r[i] * 0.12f, swarm->r[i] * 0.52f, hr, hg, hb);
+            if (swarm->state[i] == AGENT_FALLEN) {
+                float d = swarm->r[i] * 0.75f;
+                thick_line(rgb, w, h, swarm->x[i] - d, swarm->y[i] - d,
+                           swarm->x[i] + d, swarm->y[i] + d, 2.0f, 220, 40, 40);
+                thick_line(rgb, w, h, swarm->x[i] - d, swarm->y[i] + d,
+                           swarm->x[i] + d, swarm->y[i] - d, 2.0f, 220, 40, 40);
+            }
+            continue;
+        }
         disk(rgb, w, h, swarm->x[i], swarm->y[i], swarm->r[i], r, g, b);
         float vx = swarm->vx[i];
         float vy = swarm->vy[i];
@@ -199,6 +397,26 @@ int frame_write_ppm(const char *path, World *world, const Scenario *scenario, in
     if (serif_font) {
         SDL_Color ink = {27, 36, 68, 255};
         blit_text(rgb, w, h, serif_font, hud.title, 28, 22, ink);
+    }
+    if (evac && sans_font) {
+        char tbuf[80];
+        SDL_Color ink = {27, 36, 68, 255};
+        if (is_combat) {
+            int ba = 0, br = 0, bd = 0, ra = 0, rr = 0, rd = 0;
+            world_faction_stats(world, 1, &ba, &br, &bd);
+            world_faction_stats(world, 2, &ra, &rr, &rd);
+            snprintf(tbuf, sizeof(tbuf), "t = %.1f s   rout: B %d / R %d   dead: B %d / R %d",
+                     step * PHYSICS_DT, br, rr, bd, rd);
+        } else if (is_lanes) {
+            snprintf(tbuf, sizeof(tbuf), "t = %.1f s", step * PHYSICS_DT);
+        } else if (is_smoke) {
+            snprintf(tbuf, sizeof(tbuf), "t = %.1f s   panic = %.2f", step * PHYSICS_DT, world_mean_panic(world));
+        } else if (scenario && strcmp(scenario_name(scenario), "evac_react") == 0) {
+            snprintf(tbuf, sizeof(tbuf), "t = %.1f s   waiting = %u", step * PHYSICS_DT, world_pre_evac_count(world));
+        } else {
+            snprintf(tbuf, sizeof(tbuf), "t = %.1f s   fallen = %u", step * PHYSICS_DT, world_fallen_count(world));
+        }
+        blit_text(rgb, w, h, sans_font, tbuf, 28, 50, ink);
     }
     int cap_w = (int)strlen(hud.caption) * 8 + 36;
     if (cap_w < 180) cap_w = 180;

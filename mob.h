@@ -123,6 +123,7 @@ MobId  mob_merge(World *world, MobId dst, MobId src);
 MobId  mob_split(World *world, MobId id, const AgentSet *set);
 
 void   mob_set_goal(World *world, MobId id, Vec2 pt);
+void   mob_set_heading(World *world, MobId id, Vec2 dir);
 void   mob_set_waypoints(World *world, MobId id, const Vec2 *pts, size_t n, int loop);
 void   mob_hold(World *world, MobId id);
 void   mob_stop(World *world, MobId id);
@@ -147,3 +148,61 @@ int    world_flow_width(void);
 int    world_flow_height(void);
 float  world_ground_cost(const World *world, int cx, int cy);
 float  world_flow_length(World *world, float x0, float y0, float x1, float y1);
+
+/* Phase 1: Metric evacuation physics, stiff substepped contacts, wall social repulsion, mass & crush */
+void     world_set_evac_physics(World *world, int enabled, int substeps, float px_per_meter);
+int      world_evac_physics(const World *world);
+float    world_px_per_meter(const World *world);
+void     world_set_wall_social(World *world, float A_w, float B_w);
+void     world_set_crush_limits(World *world, float force_threshold_n, float duration_s);
+void     world_set_agent_mass(World *world, size_t agent, float mass);
+void     mob_assign_masses(World *world, MobId id, float mass_min, float mass_max);
+uint32_t world_fallen_count(const World *world);
+float    world_pressure_peak(const World *world);
+
+/* Phase 2: Time-to-Collision predictive avoidance, FOV occlusion, per-agent heterogeneity & pre-evac */
+void     world_set_ttc(World *world, int enabled, float k_ttc, float tau0, float horizon_s);
+void     world_set_fov(World *world, float half_angle_deg, int wall_occlusion);
+void     world_set_social_proof(World *world, int enabled, float radius_m, float threshold_frac, float accel_mult);
+void     mob_assign_heterogeneous(World *world, MobId id, float v0_min_px, float v0_max_px,
+                                  float pre_evac_min_s, float pre_evac_max_s, uint32_t seed);
+uint32_t world_pre_evac_count(const World *world);
+
+/* Phase 3: Dynamic panic contagion, social groups, multi-exit routing, smoke/fire hazards */
+void     world_set_panic_contagion(World *world, int enabled);
+float    world_mean_panic(const World *world);
+void     mob_assign_groups(World *world, MobId id, float group_fraction, int min_size, int max_size, uint32_t seed);
+float    world_group_mean_spread_m(const World *world);
+
+void     world_clear_exits(World *world);
+int      world_add_exit(World *world, float x, float y, float width_m);
+void     world_set_exit_open(World *world, int exit_idx, int open);
+void     world_set_dynamic_routing(World *world, int enabled);
+int      world_exit_count(const World *world);
+int      world_exit_info(const World *world, int idx, float *x, float *y, int *open, int *queue);
+
+void     world_enable_smoke(World *world, int enabled);
+int      world_smoke_enabled(const World *world);
+void     world_add_fire(World *world, float x, float y, float rate, float radius_m, float start_s);
+int      world_fire_count(const World *world);
+int      world_fire_info(const World *world, int idx, float *x, float *y, float *radius_px, int *active);
+float    world_smoke_at(const World *world, int cx, int cy);
+float    world_smoke_at_pos(const World *world, float x, float y);
+
+/* 2.5D Terrain: heightfield, slopes (Tobler + gravity/traction), cliffs & 2.5D LOS */
+void     world_enable_terrain(World *world, int enabled, float cliff_slope_max, float cliff_dz_max);
+int      world_terrain_enabled(const World *world);
+void     world_set_height(World *world, int cx, int cy, float z_meters);
+float    world_height_at_cell(const World *world, int cx, int cy);
+void     world_sample_terrain(const World *world, float x, float y, float *z_m, float *gx, float *gy);
+int      world_terrain_los_clear(const World *world, float x0, float y0, float eye0_m,
+                                 float x1, float y1, float eye1_m);
+uint32_t world_cliff_falls(const World *world);
+
+/* War-sim prototype: factions, rank-and-file formations, melee/flank/high-ground combat & routs */
+void     world_enable_combat(World *world, int enabled);
+int      world_combat_enabled(const World *world);
+void     mob_set_faction(World *world, MobId id, uint8_t faction);
+void     mob_set_retreat(World *world, MobId id, Vec2 pt);
+void     mob_set_formation(World *world, MobId id, Vec2 anchor, float facing_rad, int cols, float spacing_m);
+void     world_faction_stats(const World *world, uint8_t faction, int *active, int *routing, int *dead);

@@ -102,6 +102,12 @@ static void build_make_way(World *w, Scenario *sc, uint32_t seed);
 static void build_phantom(World *w, Scenario *sc, uint32_t seed);
 static void build_desire(World *w, Scenario *sc, uint32_t seed);
 static void build_herd(World *w, Scenario *sc, uint32_t seed);
+static void build_evac_fis(World *w, Scenario *sc, uint32_t seed);
+static void build_evac_lanes(World *w, Scenario *sc, uint32_t seed);
+static void build_evac_react(World *w, Scenario *sc, uint32_t seed);
+static void build_evac_smoke(World *w, Scenario *sc, uint32_t seed);
+static void build_evac_terrain(World *w, Scenario *sc, uint32_t seed);
+static void build_war_ridge(World *w, Scenario *sc, uint32_t seed);
 static void step_metrics(Scenario *sc, World *w, int step);
 static void set_copy(Scenario *sc, const char *title, const char *caption);
 
@@ -350,6 +356,18 @@ Scenario *scenario_begin(World *world, const char *name, uint32_t seed) {
         build_desire(world, sc, seed);
     } else if (name_is(name, "herd")) {
         build_herd(world, sc, seed);
+    } else if (name_is(name, "evac_fis")) {
+        build_evac_fis(world, sc, seed);
+    } else if (name_is(name, "evac_lanes")) {
+        build_evac_lanes(world, sc, seed);
+    } else if (name_is(name, "evac_react")) {
+        build_evac_react(world, sc, seed);
+    } else if (name_is(name, "evac_smoke")) {
+        build_evac_smoke(world, sc, seed);
+    } else if (name_is(name, "evac_terrain")) {
+        build_evac_terrain(world, sc, seed);
+    } else if (name_is(name, "war_ridge")) {
+        build_war_ridge(world, sc, seed);
     } else {
         fprintf(stderr, "Unknown scenario '%s'\n", name);
         free(sc);
@@ -756,6 +774,109 @@ void scenario_report(const Scenario *sc, const World *w, FILE *fp) {
     } else if (strcmp(sc->name, "herd") == 0) {
         fprintf(fp, "RESULT herd rg=%.2f escapes=%u hash=%llu\n",
                 sc->rg, world_escapes(w), (unsigned long long)hash);
+    } else if (strcmp(sc->name, "evac_fis") == 0) {
+        int t50 = -1, t90 = -1;
+        int need50 = (int)(0.5f * (float)(sc->crowd0 > 0 ? sc->crowd0 : 1));
+        int need90 = (int)(0.9f * (float)(sc->crowd0 > 0 ? sc->crowd0 : 1));
+        if (sc->exit_step && sc->exit_cap > 0) {
+            int *tmp = malloc(sizeof(int) * (size_t)sc->exit_cap);
+            int n = 0;
+            if (tmp) {
+                for (int i = 0; i < sc->exit_cap; ++i) if (sc->exit_step[i] >= 0) tmp[n++] = sc->exit_step[i];
+                for (int i = 1; i < n; ++i) {
+                    int v = tmp[i];
+                    int j = i;
+                    while (j > 0 && tmp[j - 1] > v) { tmp[j] = tmp[j - 1]; j--; }
+                    tmp[j] = v;
+                }
+                if (n >= need50 && need50 > 0) t50 = tmp[need50 - 1];
+                if (n >= need90 && need90 > 0) t90 = tmp[need90 - 1];
+                free(tmp);
+            }
+        }
+        fprintf(fp,
+                "RESULT evac_fis v0_ms=%.2f n=%d exited=%d t50_s=%.2f t90_s=%.2f clog=%d peak_N=%.1f fallen=%u crossings=%u nan=%u hash=%llu\n",
+                env_float("SWARM_V0_MS", 1.5f), sc->crowd0, sc->exited,
+                t50 < 0 ? -1.0 : t50 * 0.01, t90 < 0 ? -1.0 : t90 * 0.01,
+                sc->clog_events, world_pressure_peak(w), world_fallen_count(w),
+                world_wall_crossings(w), world_nan_events(w), (unsigned long long)hash);
+    } else if (strcmp(sc->name, "evac_lanes") == 0) {
+        float mean_o = sc->lane_samples ? (float)(sc->lane_order_sum / sc->lane_samples) : 0.0f;
+        float mean_b = sc->lane_samples ? (float)(sc->lane_base_sum / sc->lane_samples) : 0.0f;
+        float mean_v = sc->speed_n ? (float)(sc->speed_sum / sc->speed_n) : 0.0f;
+        int forms = mean_o >= mean_b + 0.12f && sc->best_order >= 0.65f;
+        fprintf(fp,
+                "RESULT evac_lanes ttc=%d keep_right=0 best_order=%.4f mean_order=%.4f mean_base=%.4f gap=%.4f flow_ms=%.3f forms=%d crossings=%u nan=%u hash=%llu\n",
+                env_int("SWARM_TTC", 1), sc->best_order, mean_o, mean_b, mean_o - mean_b,
+                mean_v, forms, world_wall_crossings(w), world_nan_events(w), (unsigned long long)hash);
+    } else if (strcmp(sc->name, "evac_react") == 0) {
+        int t50 = -1, t90 = -1;
+        int need50 = (int)(0.5f * (float)(sc->crowd0 > 0 ? sc->crowd0 : 1));
+        int need90 = (int)(0.9f * (float)(sc->crowd0 > 0 ? sc->crowd0 : 1));
+        if (sc->exit_step && sc->exit_cap > 0) {
+            int *tmp = malloc(sizeof(int) * (size_t)sc->exit_cap);
+            int n = 0;
+            if (tmp) {
+                for (int i = 0; i < sc->exit_cap; ++i) if (sc->exit_step[i] >= 0) tmp[n++] = sc->exit_step[i];
+                for (int i = 1; i < n; ++i) {
+                    int v = tmp[i];
+                    int j = i;
+                    while (j > 0 && tmp[j - 1] > v) { tmp[j] = tmp[j - 1]; j--; }
+                    tmp[j] = v;
+                }
+                if (n >= need50 && need50 > 0) t50 = tmp[need50 - 1];
+                if (n >= need90 && need90 > 0) t90 = tmp[need90 - 1];
+                free(tmp);
+            }
+        }
+        fprintf(fp,
+                "RESULT evac_react social_proof=%d n=%d exited=%d pre_evac_left=%u t50_s=%.2f t90_s=%.2f peak_N=%.1f crossings=%u nan=%u hash=%llu\n",
+                env_int("SWARM_SOCIAL_PROOF", 1), sc->crowd0, sc->exited, world_pre_evac_count(w),
+                t50 < 0 ? -1.0 : t50 * 0.01, t90 < 0 ? -1.0 : t90 * 0.01,
+                world_pressure_peak(w), world_wall_crossings(w), world_nan_events(w),
+                (unsigned long long)hash);
+    } else if (strcmp(sc->name, "evac_smoke") == 0) {
+        int t50 = -1, t90 = -1;
+        int need50 = (int)(0.5f * (float)(sc->crowd0 > 0 ? sc->crowd0 : 1));
+        int need90 = (int)(0.9f * (float)(sc->crowd0 > 0 ? sc->crowd0 : 1));
+        if (sc->exit_step && sc->exit_cap > 0) {
+            int *tmp = malloc(sizeof(int) * (size_t)sc->exit_cap);
+            int n = 0;
+            if (tmp) {
+                for (int i = 0; i < sc->exit_cap; ++i) if (sc->exit_step[i] >= 0) tmp[n++] = sc->exit_step[i];
+                for (int i = 1; i < n; ++i) {
+                    int v = tmp[i];
+                    int j = i;
+                    while (j > 0 && tmp[j - 1] > v) { tmp[j] = tmp[j - 1]; j--; }
+                    tmp[j] = v;
+                }
+                if (n >= need50 && need50 > 0) t50 = tmp[need50 - 1];
+                if (n >= need90 && need90 > 0) t90 = tmp[need90 - 1];
+                free(tmp);
+            }
+        }
+        fprintf(fp,
+                "RESULT evac_smoke reroute=%d n=%d exited=%d east=%d south=%d t50_s=%.2f t90_s=%.2f mean_panic=%.2f group_spread_m=%.2f crossings=%u nan=%u hash=%llu\n",
+                env_int("SWARM_REROUTE", 1), sc->crowd0, sc->exited, sc->door_a, sc->door_b,
+                t50 < 0 ? -1.0 : t50 * 0.01, t90 < 0 ? -1.0 : t90 * 0.01,
+                world_mean_panic(w), world_group_mean_spread_m(w),
+                world_wall_crossings(w), world_nan_events(w), (unsigned long long)hash);
+    } else if (strcmp(sc->name, "evac_terrain") == 0) {
+        int los_blocked = !world_terrain_los_clear(w, 460.0f, 296.0f, 1.65f, 628.0f, 296.0f, 1.65f);
+        fprintf(fp,
+                "RESULT evac_terrain v0_ms=%.2f n=%d reached=%d cliff_falls=%u fallen=%u ridge_los_blocked=%d crossings=%u nan=%u hash=%llu\n",
+                env_float("SWARM_V0_MS", 1.5f), sc->crowd0, sc->exited,
+                world_cliff_falls(w), world_fallen_count(w), los_blocked,
+                world_wall_crossings(w), world_nan_events(w), (unsigned long long)hash);
+    } else if (strcmp(sc->name, "war_ridge") == 0) {
+        int b_act = 0, b_rt = 0, b_dead = 0;
+        int r_act = 0, r_rt = 0, r_dead = 0;
+        world_faction_stats(w, 1, &b_act, &b_rt, &b_dead);
+        world_faction_stats(w, 2, &r_act, &r_rt, &r_dead);
+        fprintf(fp,
+                "RESULT war_ridge flank=%d blue_active=%d blue_routing=%d blue_dead=%d red_active=%d red_routing=%d red_dead=%d crossings=%u nan=%u hash=%llu\n",
+                env_int("SWARM_FLANK", 1), b_act, b_rt, b_dead, r_act, r_rt, r_dead,
+                world_wall_crossings(w), world_nan_events(w), (unsigned long long)hash);
     } else {
         fprintf(fp, "RESULT %s agents=%zu nan=%u crossings=%u overlap_peak=%.5f escapes=%u hash=%llu\n",
                 sc->name, world_swarm((World *)w)->count, world_nan_events(w),
@@ -865,6 +986,391 @@ static void build_two_doors(World *w, Scenario *sc, uint32_t seed) {
     sc->crowd0 = (int)got;
     sc->last_exit = 0;
     sc->clog_arm = 1;
+}
+
+static void build_evac_fis(World *w, Scenario *sc, uint32_t seed) {
+    world_set_gravity(w, 0.0f);
+    float S = 25.0f; /* 25 px = 1 meter */
+    float v0_ms = env_float("SWARM_V0_MS", 1.5f);
+    int n = env_int("SWARM_N", 100);
+    float crush_n = env_float("SWARM_CRUSH_N", 2400.0f);
+    float door_m = env_float("SWARM_DOOR_M", 1.12f);
+    float half_door = 0.5f * door_m * S;
+
+    char title[80];
+    snprintf(title, sizeof(title), "Phase 1 FIS  (v0 = %.1f m/s)", v0_ms);
+    set_copy(sc, title,
+             "Metric Helbing contacts + friction: pushing harder arches and clogs the 1.1 m exit.");
+
+    /* 20 m x 17.6 m room with a single metric doorway on the right wall (x = 590) */
+    world_add_wall(w, 90.0f, 80.0f, 590.0f, 80.0f);
+    world_add_wall(w, 90.0f, 80.0f, 90.0f, 520.0f);
+    world_add_wall(w, 90.0f, 520.0f, 590.0f, 520.0f);
+    world_add_wall(w, 590.0f, 80.0f, 590.0f, 300.0f - half_door);
+    world_add_wall(w, 590.0f, 300.0f + half_door, 590.0f, 520.0f);
+
+    /* Metric evacuation physics: 6 substeps (dt = 0.00167 s), Helbing SI stiffness + friction */
+    world_set_evac_physics(w, 1, 6, S);
+    world_set_contact(w, 1.2e5f, 2400.0f, 0.65f, 2.4e5f);
+    world_set_wall_social(w, 350.0f, 0.06f);
+    world_set_crush_limits(w, crush_n, 1.5f);
+
+    /* A/m = 10 m/s^2, B = 0.08 m, r in [0.22, 0.28] m, mass in [52, 92] kg */
+    MobParams p = params_of(v0_ms * S, 0.5f, 0.22f * S, 0.28f * S,
+                            10.0f * S, 0.08f * S, 0.0f, 1.0f, 0.0f, 0x2B3A67u);
+    MobId id = mob_create(w, p);
+    size_t got = mob_spawn_rect(w, id, (size_t)n, region_rect(120.0f, 110.0f, 430.0f, 380.0f), seed);
+    mob_assign_masses(w, id, 52.0f, 92.0f);
+    mob_set_goal(w, id, vec2(740.0f, 300.0f));
+    mob_set_approach(w, id, 0.0f, 0.0f);
+    mob_set_keep_right(w, id, 0.0f);
+    sc->crowd0 = (int)got;
+    sc->last_exit = 0;
+    sc->clog_arm = 1;
+}
+
+static void build_evac_lanes(World *w, Scenario *sc, uint32_t seed) {
+    world_set_gravity(w, 0.0f);
+    float S = 25.0f; /* 25 px = 1 m */
+    int use_ttc = env_int("SWARM_TTC", 1);
+    int each = env_int("SWARM_LANE_N", 55);
+    if (each < 10) each = 10;
+
+    if (use_ttc) {
+        set_copy(sc, "Phase 2 TTC Counterflow  (keep_right = 0)",
+                 "Anticipatory time-to-collision avoidance self-organizes opposing lanes.");
+    } else {
+        set_copy(sc, "Baseline Reactive Counterflow  (TTC = OFF)",
+                 "Distance-only repulsion stalls head-on without predictive sidestepping.");
+    }
+
+    /* 28 m x 5.2 m corridor */
+    world_add_wall(w, 40.0f, 235.0f, 760.0f, 235.0f);
+    world_add_wall(w, 40.0f, 365.0f, 760.0f, 365.0f);
+
+    world_set_evac_physics(w, 1, 4, S);
+    world_set_contact(w, 1.0e5f, 2200.0f, 0.35f, 1.2e5f);
+    world_set_wall_social(w, 350.0f, 0.08f);
+    world_set_fov(w, 100.0f, 1);
+    if (use_ttc) {
+        world_set_ttc(w, 1, 4.5f, 3.0f, 3.5f);
+    }
+
+    /* Calm personal space: light short-range social force + TTC predictive avoidance */
+    MobParams east = params_of(1.35f * S, 0.5f, 0.21f * S, 0.25f * S,
+                               use_ttc ? 3.0f * S : 10.0f * S, 0.08f * S,
+                               0.0f, 1.0f, 0.0f, 0xD1495Bu);
+    MobParams west = params_of(1.35f * S, 0.5f, 0.21f * S, 0.25f * S,
+                               use_ttc ? 3.0f * S : 10.0f * S, 0.08f * S,
+                               0.0f, 1.0f, 0.0f, 0x2B59C3u);
+    MobId a = mob_create(w, east);
+    MobId b = mob_create(w, west);
+    Region box = region_rect(75.0f, 248.0f, 650.0f, 104.0f);
+    mob_spawn_rect(w, a, (size_t)each, box, seed);
+    mob_spawn_rect(w, b, (size_t)each, box, seed + 29u);
+    mob_assign_heterogeneous(w, a, 1.15f * S, 1.50f * S, 0.0f, 0.0f, seed + 101u);
+    mob_assign_heterogeneous(w, b, 1.15f * S, 1.50f * S, 0.0f, 0.0f, seed + 202u);
+
+    mob_set_heading(w, a, vec2(1.0f, 0.0f));
+    mob_set_heading(w, b, vec2(-1.0f, 0.0f));
+    mob_set_keep_right(w, a, 0.0f);
+    mob_set_keep_right(w, b, 0.0f);
+    sc->lane_a = a;
+    sc->lane_b = b;
+}
+
+static void build_evac_react(World *w, Scenario *sc, uint32_t seed) {
+    world_set_gravity(w, 0.0f);
+    float S = 25.0f;
+    int sp = env_int("SWARM_SOCIAL_PROOF", 1);
+    int n = env_int("SWARM_N", 100);
+
+    if (sp) {
+        set_copy(sc, "Phase 2 Social-Proof Pre-Evacuation Wave",
+                 "Grey = waiting; seeing nearby movers accelerates reaction and starts a wave.");
+    } else {
+        set_copy(sc, "Independent Pre-Evacuation Delays  (No Social Proof)",
+                 "Each person waits for their own timer regardless of nearby evacuees.");
+    }
+
+    /* 20 m x 17.6 m hall with an interior partition wall (tests FOV wall occlusion) */
+    world_add_wall(w, 90.0f, 80.0f, 590.0f, 80.0f);
+    world_add_wall(w, 90.0f, 80.0f, 90.0f, 520.0f);
+    world_add_wall(w, 90.0f, 520.0f, 590.0f, 520.0f);
+    world_add_wall(w, 590.0f, 80.0f, 590.0f, 282.0f);
+    world_add_wall(w, 590.0f, 318.0f, 590.0f, 520.0f);
+    /* Interior partial divider */
+    world_add_wall(w, 330.0f, 80.0f, 330.0f, 260.0f);
+    world_add_wall(w, 330.0f, 340.0f, 330.0f, 520.0f);
+
+    world_set_evac_physics(w, 1, 5, S);
+    world_set_contact(w, 1.1e5f, 2400.0f, 0.50f, 2.0e5f);
+    world_set_wall_social(w, 350.0f, 0.07f);
+    world_set_ttc(w, 1, 1.4f, 3.0f, 3.0f);
+    world_set_fov(w, 100.0f, 1);
+    world_set_social_proof(w, sp, 4.5f, 0.20f, 3.5f);
+
+    MobParams p = params_of(1.5f * S, 0.5f, 0.21f * S, 0.26f * S,
+                            5.0f * S, 0.08f * S, 0.0f, 1.0f, 0.0f, 0x2A9D8Fu);
+    MobId id = mob_create(w, p);
+    /* Front zone (near exit) has some early reactors; back zone has longer initial delays */
+    size_t n_front = (size_t)(n / 2);
+    size_t n_back = (size_t)n - n_front;
+    size_t g1 = mob_spawn_rect(w, id, n_front, region_rect(355.0f, 110.0f, 210.0f, 380.0f), seed);
+    size_t g2 = mob_spawn_rect(w, id, n_back, region_rect(115.0f, 110.0f, 190.0f, 380.0f), seed + 19u);
+    mob_assign_heterogeneous(w, id, 1.35f * S, 1.85f * S, 1.5f, 11.0f, seed + 55u);
+
+    /* Make 8 early reactors near the right side react immediately (0.2-1.0 s) to seed the wave */
+    Swarm *sw = world_swarm(w);
+    for (size_t i = 0; i < sw->count && i < 10; ++i) {
+        if (sw->x[i] > 440.0f) {
+            sw->pre_evac[i] = 0.2f + 0.08f * (float)i;
+        }
+    }
+
+    mob_set_goal(w, id, vec2(740.0f, 300.0f));
+    mob_set_approach(w, id, 0.0f, 0.0f);
+    mob_set_keep_right(w, id, 0.0f);
+    sc->crowd0 = (int)(g1 + g2);
+    sc->last_exit = 0;
+    sc->clog_arm = 1;
+}
+
+static void build_evac_smoke(World *w, Scenario *sc, uint32_t seed) {
+    world_set_gravity(w, 0.0f);
+    float S = 25.0f;
+    int reroute = env_int("SWARM_REROUTE", 1);
+    int n = env_int("SWARM_N", 100);
+
+    if (reroute) {
+        set_copy(sc, "Phase 3 Smoke Rerouting + Family Groups",
+                 "Fire blocks East exit: panic spreads, families stay linked and reroute South.");
+    } else {
+        set_copy(sc, "Static Single-Exit Baseline  (No Rerouting)",
+                 "Crowd keeps pushing into dense East smoke; Jin visibility slowdown stalls flow.");
+    }
+
+    /* 24 m x 17.6 m two-room building: x in [70, 670], y in [70, 510] */
+    world_add_wall(w, 70.0f, 70.0f, 670.0f, 70.0f);   /* North */
+    world_add_wall(w, 70.0f, 70.0f, 70.0f, 510.0f);   /* West */
+    /* South wall with 1.76 m Secondary Exit (x in [248, 292]) */
+    world_add_wall(w, 70.0f, 510.0f, 248.0f, 510.0f);
+    world_add_wall(w, 292.0f, 510.0f, 670.0f, 510.0f);
+    /* East wall with 1.76 m Main Exit (y in [268, 312]) */
+    world_add_wall(w, 670.0f, 70.0f, 670.0f, 268.0f);
+    world_add_wall(w, 670.0f, 312.0f, 670.0f, 510.0f);
+    /* Interior divider wall at x = 370 with two wide doorways */
+    world_add_wall(w, 370.0f, 70.0f, 370.0f, 145.0f);
+    world_add_wall(w, 370.0f, 205.0f, 370.0f, 355.0f);
+    world_add_wall(w, 370.0f, 415.0f, 370.0f, 510.0f);
+
+    world_set_evac_physics(w, 1, 5, S);
+    world_set_contact(w, 1.1e5f, 2400.0f, 0.45f, 1.8e5f);
+    world_set_wall_social(w, 320.0f, 0.07f);
+    world_set_ttc(w, 1, 2.2f, 3.0f, 3.0f);
+    world_set_fov(w, 100.0f, 1);
+    world_set_panic_contagion(w, 1);
+    world_set_dynamic_routing(w, reroute);
+
+    /* Register East (0) and South (1) exits */
+    world_clear_exits(w);
+    world_add_exit(w, 710.0f, 290.0f, 1.76f);
+    world_add_exit(w, 270.0f, 550.0f, 1.76f);
+
+    /* Enable smoke hazard: fire ignites near the East main exit at t = 2.0 s */
+    world_enable_smoke(w, 1);
+    world_add_fire(w, 628.0f, 276.0f, 2.2f, 2.8f, 2.0f);
+
+    MobParams p = params_of(1.5f * S, 0.5f, 0.21f * S, 0.26f * S,
+                            4.5f * S, 0.08f * S, 0.0f, 1.0f, 0.0f, 0x2A9D8Fu);
+    MobId id = mob_create(w, p);
+    size_t n_west = (size_t)(n / 2);
+    size_t n_east = (size_t)n - n_west;
+    size_t g1 = mob_spawn_rect(w, id, n_west, region_rect(100.0f, 100.0f, 240.0f, 375.0f), seed);
+    size_t g2 = mob_spawn_rect(w, id, n_east, region_rect(400.0f, 100.0f, 210.0f, 375.0f), seed + 23u);
+    mob_assign_heterogeneous(w, id, 1.30f * S, 1.75f * S, 0.0f, 0.0f, seed + 61u);
+    mob_assign_groups(w, id, 0.60f, 2, 3, seed + 77u);
+
+    /* Everyone initially heads toward the familiar East main exit */
+    Swarm *sw = world_swarm(w);
+    for (size_t i = 0; i < sw->count; ++i) {
+        sw->exit_choice[i] = 0;
+        sw->familiarity[i] = 0.65f;
+    }
+
+    mob_set_goal(w, id, vec2(710.0f, 290.0f));
+    mob_set_approach(w, id, 0.0f, 0.0f);
+    mob_set_keep_right(w, id, 0.0f);
+    sc->crowd0 = (int)(g1 + g2);
+    sc->last_exit = 0;
+    sc->clog_arm = 1;
+}
+
+static void build_evac_terrain(World *w, Scenario *sc, uint32_t seed) {
+    world_set_gravity(w, 0.0f);
+    float S = 25.0f;
+    float v0_ms = env_float("SWARM_V0_MS", 1.5f);
+    int n = env_int("SWARM_N", 120);
+
+    char title[80];
+    snprintf(title, sizeof(title), "2.5D Terrain: Slopes & Cliffs  (v0 = %.1f m/s)", v0_ms);
+    set_copy(sc, title,
+             "4 m plateau cliff with N/S ramps & East ridge: anisotropic routing + cliff-push falls.");
+
+    world_set_evac_physics(w, 1, 5, S);
+    world_set_contact(w, 1.1e5f, 2400.0f, 0.45f, 1.8e5f);
+    world_set_wall_social(w, 300.0f, 0.07f);
+    world_set_ttc(w, 1, 2.0f, 3.0f, 3.0f);
+    world_set_fov(w, 100.0f, 1);
+    world_enable_terrain(w, 1, 0.65f, 0.85f);
+
+    int fw = world_flow_width();
+    int fh = world_flow_height();
+    for (int cy = 0; cy < fh; ++cy) {
+        for (int cx = 0; cx < fw; ++cx) {
+            float z = (cx < 44) ? 4.0f : 0.0f;
+
+            /* North gentle ramp (cy in [15, 22], 4.0 m -> 0.0 m over 32 cells ~ 10.2 m) */
+            if (cy >= 15 && cy <= 22) {
+                if (cx >= 32 && cx <= 64) {
+                    float t = (float)(cx - 32) / 32.0f;
+                    z = 4.0f * (1.0f - t);
+                } else if (cx < 32) {
+                    z = 4.0f;
+                } else {
+                    z = 0.0f;
+                }
+            }
+            /* South steeper pass (cy in [52, 58], 4.0 m -> 0.0 m over 26 cells ~ 8.3 m) */
+            if (cy >= 52 && cy <= 58) {
+                if (cx >= 36 && cx <= 62) {
+                    float t = (float)(cx - 36) / 26.0f;
+                    z = 4.0f * (1.0f - t);
+                } else if (cx < 36) {
+                    z = 4.0f;
+                } else {
+                    z = 0.0f;
+                }
+            }
+            /* East valley hill / reverse-slope ridge centered at (68, 37) */
+            float dx = (float)(cx - 68);
+            float dy = (float)(cy - 37);
+            float r2 = dx * dx + dy * dy;
+            float hill = 3.2f * expf(-r2 / 95.0f);
+            if (cx >= 46 && z + hill > z) z += hill;
+
+            world_set_height(w, cx, cy, z);
+        }
+    }
+
+    MobParams p = params_of(v0_ms * S, 0.5f, 0.21f * S, 0.26f * S,
+                            4.5f * S, 0.08f * S, 0.0f, 1.0f, 0.0f, 0x2A9D8Fu);
+    MobId id = mob_create(w, p);
+    size_t got = mob_spawn_rect(w, id, (size_t)n, region_rect(140.0f, 110.0f, 200.0f, 380.0f), seed);
+    mob_assign_heterogeneous(w, id, v0_ms * 0.88f * S, v0_ms * 1.12f * S, 0.0f, 0.0f, seed + 41u);
+    /* Initialize agent z to ground height */
+    Swarm *sw = world_swarm(w);
+    for (size_t i = 0; i < sw->count; ++i) {
+        float zg = 0.0f;
+        world_sample_terrain(w, sw->x[i], sw->y[i], &zg, NULL, NULL);
+        sw->z[i] = zg;
+    }
+
+    mob_set_goal(w, id, vec2(720.0f, 300.0f));
+    mob_set_approach(w, id, 0.0f, 0.0f);
+    mob_set_keep_right(w, id, 0.0f);
+    sc->crowd0 = (int)got;
+    sc->last_exit = 0;
+}
+
+static void build_war_ridge(World *w, Scenario *sc, uint32_t seed) {
+    world_set_gravity(w, 0.0f);
+    float S = 25.0f;
+    int flank = env_int("SWARM_FLANK", 1);
+
+    if (flank) {
+        set_copy(sc, "War Sim Prototype: Hammer & Anvil Flank",
+                 "Red pins Blue's ridge shield wall while flankers swing South into Blue's rear.");
+    } else {
+        set_copy(sc, "War Sim Prototype: Frontal Uphill Assault",
+                 "Red charges straight uphill into Blue's ridge shield wall and suffers high-ground rout.");
+    }
+
+    world_set_evac_physics(w, 1, 5, S);
+    world_set_contact(w, 1.1e5f, 2400.0f, 0.55f, 2.0e5f);
+    world_set_wall_social(w, 300.0f, 0.07f);
+    world_set_ttc(w, 1, 1.8f, 2.5f, 2.5f);
+    world_set_fov(w, 100.0f, 1);
+    world_set_panic_contagion(w, 1);
+    world_enable_combat(w, 1);
+    world_enable_terrain(w, 1, 0.72f, 0.90f);
+
+    /* Central North-South ridge at cx = 56 (x = 448), height 2.1 m, max slope ~0.29 (~16 deg) */
+    int fw = world_flow_width();
+    int fh = world_flow_height();
+    for (int cy = 0; cy < fh; ++cy) {
+        for (int cx = 0; cx < fw; ++cx) {
+            float dx = (float)(cx - 56);
+            float ridge = 2.1f * expf(-(dx * dx) / 380.0f);
+            /* North flank rises into a steeper spur; South side tapers into flat open ground */
+            if (cy < 10) ridge += 0.9f * (float)(10 - cy) / 10.0f;
+            if (cy > 46) ridge *= fmaxf(0.0f, 1.0f - (float)(cy - 46) / 14.0f);
+            world_set_height(w, cx, cy, ridge);
+        }
+    }
+
+    /* Blue Army (Defender, faction 1): 110 heavy shield-wall infantry holding the ridge crest */
+    MobParams blue_p = params_of(1.9f * S, 0.45f, 0.23f * S, 0.26f * S,
+                                 2.5f * S, 0.06f * S, 0.0f, 1.0f, 0.0f, 0x2B59C3u);
+    MobId blue = mob_create(w, blue_p);
+    mob_spawn_rect(w, blue, 110, region_rect(444.0f, 165.0f, 105.0f, 230.0f), seed);
+    mob_assign_masses(w, blue, 82.0f, 98.0f);
+    mob_set_faction(w, blue, 1);
+    mob_set_formation(w, blue, vec2(444.0f, 280.0f), 3.14159265f, 16, 0.68f);
+    mob_set_retreat(w, blue, vec2(760.0f, 280.0f));
+
+    /* Red Army (Attacker, faction 2): 110 infantry */
+    MobParams red_p = params_of(2.35f * S, 0.42f, 0.22f * S, 0.25f * S,
+                                2.5f * S, 0.06f * S, 0.0f, 1.0f, 0.0f, 0xD1495Bu);
+    if (!flank) {
+        MobId red = mob_create(w, red_p);
+        mob_spawn_rect(w, red, 110, region_rect(210.0f, 170.0f, 120.0f, 220.0f), seed + 17u);
+        mob_assign_masses(w, red, 72.0f, 88.0f);
+        mob_set_faction(w, red, 2);
+        mob_set_goal(w, red, vec2(455.0f, 280.0f));
+        mob_set_approach(w, red, 0.0f, 0.0f);
+        mob_set_retreat(w, red, vec2(35.0f, 280.0f));
+    } else {
+        MobId red_main = mob_create(w, red_p);
+        mob_spawn_rect(w, red_main, 60, region_rect(225.0f, 175.0f, 100.0f, 195.0f), seed + 17u);
+        mob_assign_masses(w, red_main, 74.0f, 88.0f);
+        mob_set_faction(w, red_main, 2);
+        mob_set_goal(w, red_main, vec2(442.0f, 270.0f));
+        mob_set_approach(w, red_main, 0.0f, 0.0f);
+        mob_set_retreat(w, red_main, vec2(35.0f, 270.0f));
+
+        MobParams flank_p = red_p;
+        flank_p.v0 = 2.95f * S;
+        flank_p.colour = 0xE76F51u;
+        MobId red_flank = mob_create(w, flank_p);
+        mob_spawn_rect(w, red_flank, 50, region_rect(215.0f, 415.0f, 115.0f, 105.0f), seed + 31u);
+        mob_assign_masses(w, red_flank, 72.0f, 86.0f);
+        mob_set_faction(w, red_flank, 2);
+        Vec2 wps[3] = { vec2(420.0f, 510.0f), vec2(575.0f, 455.0f), vec2(505.0f, 280.0f) };
+        mob_set_waypoints(w, red_flank, wps, 3, 0);
+        mob_set_approach(w, red_flank, 0.0f, 0.0f);
+        mob_set_retreat(w, red_flank, vec2(35.0f, 465.0f));
+    }
+
+    /* Initialize soldier elevations & initial facing */
+    Swarm *sw = world_swarm(w);
+    for (size_t i = 0; i < sw->count; ++i) {
+        float zg = 0.0f;
+        world_sample_terrain(w, sw->x[i], sw->y[i], &zg, NULL, NULL);
+        sw->z[i] = zg;
+        sw->theta[i] = (sw->faction[i] == 1) ? 3.14159265f : 0.0f;
+    }
+    sc->crowd0 = (int)sw->count;
 }
 
 static void build_make_way(World *w, Scenario *sc, uint32_t seed) {
@@ -1305,6 +1811,145 @@ static void step_metrics(Scenario *sc, World *w, int step) {
             }
             sc->rg = sqrtf(acc / (float)n);
         }
+    } else if (name_is(sc->name, "evac_fis") || name_is(sc->name, "evac_react")) {
+        if (!sc->exit_step && s->count > 0) {
+            sc->exit_cap = (int)s->count;
+            sc->exit_step = malloc(sizeof(int) * (size_t)sc->exit_cap);
+            if (sc->exit_step) {
+                for (int k = 0; k < sc->exit_cap; ++k) sc->exit_step[k] = -1;
+            }
+        }
+        int before = sc->exited;
+        int inside = 0;
+        for (size_t i = 0; i < s->count; ++i) {
+            int already = sc->exit_step && (int)i < sc->exit_cap && sc->exit_step[i] >= 0;
+            if (!already) {
+                if (s->x[i] > 602.0f) {
+                    if (sc->exit_step && (int)i < sc->exit_cap) sc->exit_step[i] = step;
+                    sc->exited++;
+                    sc->last_exit = step;
+                } else if (s->state[i] == AGENT_ACTIVE) {
+                    inside++;
+                }
+            } else if (s->x[i] > 665.0f && s->x[i] < 760.0f) {
+                /* Park exited agents neatly out of the doorway apron so they don't back up */
+                int idx = (int)i;
+                s->x[i] = 768.0f + (float)(idx % 3) * 10.0f;
+                s->y[i] = 40.0f + (float)((idx * 17) % 520);
+                s->vx[i] = 0.0f;
+                s->vy[i] = 0.0f;
+            }
+        }
+        if (sc->exited > before) sc->clog_arm = 1;
+        if (inside > 4 && sc->clog_arm && step - sc->last_exit > 80) {
+            sc->clog_events++;
+            sc->clog_arm = 0;
+        }
+        sc->ahead = world_pressure_peak(w);
+        sc->behind = name_is(sc->name, "evac_react") ? (float)world_pre_evac_count(w)
+                                                     : (float)world_fallen_count(w);
+        if ((step % 20) == 0 && sc->spark_n < 96) {
+            float pct = sc->crowd0 > 0 ? 100.0f * (float)sc->exited / (float)sc->crowd0 : 0.0f;
+            sc->spark[sc->spark_n++] = pct;
+        }
+    } else if (name_is(sc->name, "evac_lanes")) {
+        float S = world_px_per_meter(w);
+        if (S < 0.1f) S = 1.0f;
+        for (size_t i = 0; i < s->count; ++i) {
+            MobId m = world_agent_mob(w, i);
+            if (m == sc->lane_a) {
+                sc->speed_sum += (double)(s->vx[i] / S);
+                sc->speed_n++;
+                if (s->x[i] > 735.0f) s->x[i] = 65.0f;
+            } else if (m == sc->lane_b) {
+                sc->speed_sum += (double)(-s->vx[i] / S);
+                sc->speed_n++;
+                if (s->x[i] < 65.0f) s->x[i] = 735.0f;
+            }
+        }
+        if ((step % 20) == 0 && sc->spark_n < 96) {
+            sc->spark[sc->spark_n++] = sc->cur_order;
+        }
+    } else if (name_is(sc->name, "evac_smoke")) {
+        if (!sc->exit_step && s->count > 0) {
+            sc->exit_cap = (int)s->count;
+            sc->exit_step = malloc(sizeof(int) * (size_t)sc->exit_cap);
+            if (sc->exit_step) {
+                for (int k = 0; k < sc->exit_cap; ++k) sc->exit_step[k] = -1;
+            }
+        }
+        for (size_t i = 0; i < s->count; ++i) {
+            int already = sc->exit_step && (int)i < sc->exit_cap && sc->exit_step[i] >= 0;
+            if (!already) {
+                int via = 0;
+                if (s->x[i] > 678.0f) via = 1;       /* East exit */
+                else if (s->y[i] > 518.0f) via = 2;  /* South exit */
+                if (via) {
+                    if (sc->exit_step && (int)i < sc->exit_cap) sc->exit_step[i] = step;
+                    sc->exited++;
+                    sc->last_exit = step;
+                    if (via == 1) sc->door_a++;
+                    else sc->door_b++;
+                }
+            } else {
+                /* Keep exited agents parked neatly along outer border so neither exit backs up */
+                int idx = (int)i;
+                if (s->x[i] > 690.0f || s->y[i] > 530.0f) {
+                    s->x[i] = 772.0f + (float)(idx % 2) * 10.0f;
+                    s->y[i] = 35.0f + (float)((idx * 13) % 520);
+                    s->vx[i] = 0.0f;
+                    s->vy[i] = 0.0f;
+                    s->group_id[i] = -1;
+                }
+            }
+        }
+        if ((step % 20) == 0 && sc->spark_n < 96) {
+            float pct = sc->crowd0 > 0 ? 100.0f * (float)sc->exited / (float)sc->crowd0 : 0.0f;
+            sc->spark[sc->spark_n++] = pct;
+        }
+    } else if (name_is(sc->name, "evac_terrain")) {
+        if (!sc->exit_step && s->count > 0) {
+            sc->exit_cap = (int)s->count;
+            sc->exit_step = malloc(sizeof(int) * (size_t)sc->exit_cap);
+            if (sc->exit_step) {
+                for (int k = 0; k < sc->exit_cap; ++k) sc->exit_step[k] = -1;
+            }
+        }
+        for (size_t i = 0; i < s->count; ++i) {
+            int already = sc->exit_step && (int)i < sc->exit_cap && sc->exit_step[i] >= 0;
+            if (!already) {
+                float dx = s->x[i] - 720.0f;
+                float dy = s->y[i] - 300.0f;
+                if (dx * dx + dy * dy < 45.0f * 45.0f) {
+                    if (sc->exit_step && (int)i < sc->exit_cap) sc->exit_step[i] = step;
+                    sc->exited++;
+                    sc->last_exit = step;
+                }
+            } else {
+                int idx = (int)i;
+                s->x[i] = 768.0f + (float)(idx % 3) * 8.0f;
+                s->y[i] = 40.0f + (float)((idx * 17) % 520);
+                s->vx[i] = 0.0f;
+                s->vy[i] = 0.0f;
+            }
+        }
+        sc->ahead = (float)world_cliff_falls(w);
+        sc->behind = (float)world_fallen_count(w);
+        if ((step % 20) == 0 && sc->spark_n < 96) {
+            float pct = sc->crowd0 > 0 ? 100.0f * (float)sc->exited / (float)sc->crowd0 : 0.0f;
+            sc->spark[sc->spark_n++] = pct;
+        }
+    } else if (name_is(sc->name, "war_ridge")) {
+        int b_act = 0, b_rt = 0, b_dead = 0;
+        int r_act = 0, r_rt = 0, r_dead = 0;
+        world_faction_stats(w, 1, &b_act, &b_rt, &b_dead);
+        world_faction_stats(w, 2, &r_act, &r_rt, &r_dead);
+        sc->ahead = (float)b_act;
+        sc->behind = (float)r_act;
+        if ((step % 20) == 0 && sc->spark_n < 96) {
+            int tot = b_act + r_act;
+            sc->spark[sc->spark_n++] = tot > 0 ? 100.0f * (float)b_act / (float)tot : 50.0f;
+        }
     }
 }
 
@@ -1322,6 +1967,36 @@ void scenario_hud(const Scenario *sc, SceneHud *hud) {
         snprintf(hud->b_label, sizeof(hud->b_label), "door B");
         hud->a = (float)sc->door_a;
         hud->b = (float)sc->door_b;
+    } else if (name_is(sc->name, "evac_smoke")) {
+        snprintf(hud->a_label, sizeof(hud->a_label), "East");
+        snprintf(hud->b_label, sizeof(hud->b_label), "South");
+        hud->a = (float)sc->door_a;
+        hud->b = (float)sc->door_b;
+    } else if (name_is(sc->name, "evac_terrain")) {
+        snprintf(hud->a_label, sizeof(hud->a_label), "reached");
+        snprintf(hud->b_label, sizeof(hud->b_label), "cliff falls");
+        hud->a = (float)sc->exited;
+        hud->b = sc->ahead;
+    } else if (name_is(sc->name, "war_ridge")) {
+        snprintf(hud->a_label, sizeof(hud->a_label), "Blue");
+        snprintf(hud->b_label, sizeof(hud->b_label), "Red");
+        hud->a = sc->ahead;
+        hud->b = sc->behind;
+    } else if (name_is(sc->name, "evac_fis")) {
+        snprintf(hud->a_label, sizeof(hud->a_label), "exited");
+        snprintf(hud->b_label, sizeof(hud->b_label), "peak N");
+        hud->a = (float)sc->exited;
+        hud->b = sc->ahead;
+    } else if (name_is(sc->name, "evac_react")) {
+        snprintf(hud->a_label, sizeof(hud->a_label), "exited");
+        snprintf(hud->b_label, sizeof(hud->b_label), "waiting");
+        hud->a = (float)sc->exited;
+        hud->b = sc->behind;
+    } else if (name_is(sc->name, "evac_lanes")) {
+        snprintf(hud->a_label, sizeof(hud->a_label), "order");
+        snprintf(hud->b_label, sizeof(hud->b_label), "flow m/s");
+        hud->a = sc->cur_order;
+        hud->b = sc->speed_n ? (float)(sc->speed_sum / sc->speed_n) : 0.0f;
     } else if (name_is(sc->name, "circle_pit")) {
         snprintf(hud->a_label, sizeof(hud->a_label), "spin px2/s");
         snprintf(hud->b_label, sizeof(hud->b_label), "core/ring");

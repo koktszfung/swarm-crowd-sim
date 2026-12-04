@@ -19,6 +19,8 @@
 #define MODE_WAYPOINTS 2
 #define MODE_HOLD 3
 #define MODE_STOP 4
+#define MODE_HEADING 5
+#define MODE_FORMATION 6
 
 #define CONTACT_K 5.0f
 #define CONTACT_C 7.5f
@@ -89,12 +91,37 @@ typedef struct {
     float slow_radius; /* < 0 uses SLOW_RADIUS; 0 disables */
     float centroid_x, centroid_y;
     int centroid_n;
+    /* War-sim prototype: faction, formation & retreat */
+    uint8_t faction;
+    float form_x, form_y, form_theta, form_spacing_m;
+    int form_cols;
+    int has_retreat;
+    float retreat_x, retreat_y;
 } Mob;
 
 typedef struct {
     float d;
     int i;
 } HeapNode;
+
+#define EXIT_MAX 8
+#define FIRE_MAX 8
+#define GROUP_MAX 128
+
+typedef struct {
+    float x, y;
+    float width_m;
+    int open;
+    int queue;
+    float smoke_level;
+} ExitZone;
+
+typedef struct {
+    float x, y;
+    float rate;
+    float radius_m;
+    float start_s;
+} FireSource;
 
 struct World {
     Swarm *swarm;
@@ -137,6 +164,57 @@ struct World {
     float contact_kappa;
     double last_step_ms;
     float *pressure;
+    /* Phase 1: metric evacuation physics */
+    int evac_physics;
+    int substeps;
+    float px_per_meter;
+    float wall_A;
+    float wall_B;
+    float crush_threshold_n;
+    float crush_duration_s;
+    float pressure_peak;
+    int wall_grid_epoch;
+    /* Phase 2: TTC predictive avoidance, FOV occlusion, social proof */
+    int ttc_enabled;
+    float ttc_k;
+    float ttc_tau0;
+    float ttc_horizon;
+    float fov_cos;
+    int fov_occlusion;
+    int social_proof;
+    float sp_radius_m;
+    float sp_thresh;
+    float sp_accel;
+    float *ttc_ax;
+    float *ttc_ay;
+    /* Phase 3: dynamic panic, social groups, multi-exit routing, smoke/fire */
+    float sim_time;
+    int step_count;
+    int panic_contagion;
+    int dynamic_routing;
+    ExitZone exits[EXIT_MAX];
+    int exit_count;
+    int smoke_enabled;
+    float *smoke;
+    float *smoke_tmp;
+    FireSource fires[FIRE_MAX];
+    int fire_count;
+    float group_cx[GROUP_MAX];
+    float group_cy[GROUP_MAX];
+    float group_min_v[GROUP_MAX];
+    int group_n[GROUP_MAX];
+    int group_exit[GROUP_MAX];
+    /* 2.5D terrain: heightfield (meters), slopes & cliffs */
+    int terrain_enabled;
+    float *height;
+    float cliff_slope_max;
+    float cliff_dz_max;
+    uint32_t cliff_falls;
+    /* War-sim prototype */
+    int combat_enabled;
+    float *slot_x;
+    float *slot_y;
+    uint8_t *has_slot;
 };
 
 static int mob_ok(const World *w, MobId id) {
@@ -194,12 +272,32 @@ static int ensure_maps(World *w) {
     float *pr = realloc(w->pressure, sizeof(float) * cap);
     if (!pr) return 0;
     w->pressure = pr;
+    float *tax = realloc(w->ttc_ax, sizeof(float) * cap);
+    if (!tax) return 0;
+    w->ttc_ax = tax;
+    float *tay = realloc(w->ttc_ay, sizeof(float) * cap);
+    if (!tay) return 0;
+    w->ttc_ay = tay;
+    float *sx = realloc(w->slot_x, sizeof(float) * cap);
+    if (!sx) return 0;
+    w->slot_x = sx;
+    float *sy = realloc(w->slot_y, sizeof(float) * cap);
+    if (!sy) return 0;
+    w->slot_y = sy;
+    uint8_t *hs = realloc(w->has_slot, sizeof(uint8_t) * cap);
+    if (!hs) return 0;
+    w->has_slot = hs;
     for (size_t i = w->map_cap; i < cap; ++i) {
         w->agent_mob[i] = MOB_NONE;
         w->desx[i] = 0.0f;
         w->pressure[i] = 0.0f;
         w->desy[i] = 0.0f;
         w->spd[i] = 0.0f;
+        w->ttc_ax[i] = 0.0f;
+        w->ttc_ay[i] = 0.0f;
+        w->slot_x[i] = 0.0f;
+        w->slot_y[i] = 0.0f;
+        w->has_slot[i] = 0;
     }
     w->map_cap = cap;
     return 1;
@@ -210,7 +308,11 @@ static int alloc_flow(World *w) {
     w->blocked_tmp = calloc(FLOW_N, 1);
     w->heap = malloc(sizeof(HeapNode) * HEAP_MAX);
     w->ground = malloc(sizeof(float) * FLOW_N);
-    if (!w->blocked || !w->blocked_tmp || !w->heap || !w->ground) return 0;
+    w->smoke = calloc(FLOW_N, sizeof(float));
+    w->smoke_tmp = calloc(FLOW_N, sizeof(float));
+    w->height = calloc(FLOW_N, sizeof(float));
+    if (!w->blocked || !w->blocked_tmp || !w->heap || !w->ground ||
+        !w->smoke || !w->smoke_tmp || !w->height) return 0;
     for (int i = 0; i < FLOW_N; ++i) w->ground[i] = 1.0f;
     for (int i = 0; i < FLOW_CACHE; ++i) {
         w->flow[i].dist = malloc(sizeof(float) * FLOW_N);
@@ -246,6 +348,28 @@ World *world_create(size_t agent_capacity, size_t wall_capacity) {
     w->contact_c = CONTACT_C;
     w->contact_mu = CONTACT_MU;
     w->contact_kappa = 0.0f;
+    w->evac_physics = 0;
+    w->substeps = 1;
+    w->px_per_meter = 1.0f;
+    w->wall_A = 0.0f;
+    w->wall_B = 0.0f;
+    w->crush_threshold_n = 0.0f;
+    w->crush_duration_s = 1.5f;
+    w->pressure_peak = 0.0f;
+    w->wall_grid_epoch = -1;
+    w->ttc_enabled = 0;
+    w->ttc_k = 1.5f;
+    w->ttc_tau0 = 3.0f;
+    w->ttc_horizon = 3.5f;
+    w->fov_cos = -1.0f;
+    w->fov_occlusion = 0;
+    w->social_proof = 0;
+    w->sp_radius_m = 4.0f;
+    w->sp_thresh = 0.25f;
+    w->sp_accel = 3.0f;
+    w->terrain_enabled = 0;
+    w->cliff_slope_max = 0.70f;
+    w->cliff_dz_max = 0.85f;
     return w;
 }
 
@@ -261,11 +385,19 @@ void world_destroy(World *world) {
     free(world->blocked);
     free(world->blocked_tmp);
     free(world->ground);
+    free(world->smoke);
+    free(world->smoke_tmp);
+    free(world->height);
     free(world->agent_mob);
     free(world->desx);
     free(world->desy);
     free(world->spd);
     free(world->pressure);
+    free(world->ttc_ax);
+    free(world->ttc_ay);
+    free(world->slot_x);
+    free(world->slot_y);
+    free(world->has_slot);
     hashgrid_destroy(world->hashgrid);
     swarm_destroy(world->swarm);
     walls_destroy(world->walls);
@@ -635,6 +767,16 @@ void mob_set_goal(World *w, MobId id, Vec2 pt) {
     m->goal_y = pt.y;
 }
 
+void mob_set_heading(World *w, MobId id, Vec2 dir) {
+    Mob *m = mob_ptr(w, id);
+    if (!m) return;
+    float len = sqrtf(dir.x * dir.x + dir.y * dir.y);
+    if (len < 1e-5f) return;
+    m->mode = MODE_HEADING;
+    m->goal_x = dir.x / len;
+    m->goal_y = dir.y / len;
+}
+
 void mob_set_waypoints(World *w, MobId id, const Vec2 *pts, size_t n, int loop) {
     Mob *m = mob_ptr(w, id);
     if (!m || !pts || n == 0) return;
@@ -935,6 +1077,7 @@ static FlowField *flow_for_goal(World *w, float gx, float gy) {
         if (node.d > f->dist[node.i]) continue;
         int x = node.i % FLOW_W;
         int y = node.i / FLOW_W;
+        float cell_m = FLOW_CELL / (w->px_per_meter > 0.1f ? w->px_per_meter : 25.0f);
         for (int k = 0; k < 8; ++k) {
             int nx = x + OFFX[k];
             int ny = y + OFFY[k];
@@ -945,8 +1088,26 @@ static FlowField *flow_for_goal(World *w, float gx, float gy) {
                 int side_a = y * FLOW_W + nx;
                 int side_b = ny * FLOW_W + x;
                 if (w->blocked[side_a] || w->blocked[side_b]) continue;
+                if (w->terrain_enabled && w->height) {
+                    if (fabsf(w->height[node.i] - w->height[side_a]) > w->cliff_dz_max ||
+                        fabsf(w->height[node.i] - w->height[side_b]) > w->cliff_dz_max ||
+                        fabsf(w->height[ni] - w->height[side_a]) > w->cliff_dz_max ||
+                        fabsf(w->height[ni] - w->height[side_b]) > w->cliff_dz_max) continue;
+                }
             }
-            float nd = node.d + STEP_COST[k] * (w->ground ? w->ground[ni] : 1.0f);
+            float cell_cost = w->ground ? w->ground[ni] : 1.0f;
+            if (w->smoke_enabled && w->dynamic_routing && w->smoke) {
+                cell_cost += 18.0f * w->smoke[ni];
+            }
+            if (w->terrain_enabled && w->height) {
+                /* Walking direction is ni -> node.i */
+                float dz = w->height[node.i] - w->height[ni];
+                float dist_m = STEP_COST[k] * cell_m;
+                float slope = dz / dist_m;
+                if (fabsf(dz) > w->cliff_dz_max || fabsf(slope) > w->cliff_slope_max) continue;
+                cell_cost *= expf(3.2f * fabsf(slope + 0.05f));
+            }
+            float nd = node.d + STEP_COST[k] * cell_cost;
             if (nd + 1.0e-6f < f->dist[ni]) {
                 f->dist[ni] = nd;
                 HeapNode nxt;
@@ -956,6 +1117,7 @@ static FlowField *flow_for_goal(World *w, float gx, float gy) {
             }
         }
     }
+    float cell_m_g = FLOW_CELL / (w->px_per_meter > 0.1f ? w->px_per_meter : 25.0f);
     for (int i = 0; i < FLOW_N; ++i) {
         if (f->dist[i] > 1.0e20f) continue;
         int x = i % FLOW_W;
@@ -967,6 +1129,12 @@ static FlowField *flow_for_goal(World *w, float gx, float gy) {
             int ny = y + OFFY[k];
             if (nx < 0 || ny < 0 || nx >= FLOW_W || ny >= FLOW_H) continue;
             int ni = ny * FLOW_W + nx;
+            if (w->blocked[ni]) continue;
+            if (w->terrain_enabled && w->height) {
+                float dz = w->height[ni] - w->height[i];
+                float slope = dz / (STEP_COST[k] * cell_m_g);
+                if (fabsf(dz) > w->cliff_dz_max || fabsf(slope) > w->cliff_slope_max) continue;
+            }
             if (f->dist[ni] + 1.0e-4f >= f->dist[i]) continue;
             float wgt = f->dist[i] - f->dist[ni];
             sx += (float)OFFX[k] * wgt;
@@ -1102,10 +1270,11 @@ static void tick_mob_timers(World *w) {
         float gy = m->wp[m->wp_i].y;
         float dx = m->centroid_x - gx;
         float dy = m->centroid_y - gy;
-        if (dx * dx + dy * dy > 22.0f * 22.0f) continue;
+        float wp_r = w->combat_enabled ? 42.0f : 22.0f;
+        if (dx * dx + dy * dy > wp_r * wp_r) continue;
         if (m->wp_i + 1 < m->wp_n) m->wp_i++;
         else if (m->wp_loop) m->wp_i = 0;
-        else m->mode = MODE_HOLD;
+        else if (!w->combat_enabled) m->mode = MODE_HOLD;
     }
 }
 
@@ -1115,8 +1284,39 @@ static void prefer_direction(World *w, size_t a, Mob *m, Steer *st, float *goal_
     float x = s->x[a];
     float y = s->y[a];
     if (m->mode == MODE_HOLD || m->mode == MODE_STOP) return;
+    if (m->mode == MODE_HEADING) {
+        steer_add(st, m->goal_x, m->goal_y, 1.0f);
+        if (m->keep_right > 0.0f) steer_add(st, -m->goal_y, m->goal_x, m->keep_right);
+    }
     float gx, gy;
-    if (active_goal(m, &gx, &gy)) {
+    int has_goal = 0;
+    if (s->state[a] == AGENT_ROUTING && m->has_retreat) {
+        gx = m->retreat_x;
+        gy = m->retreat_y;
+        has_goal = 1;
+    } else if (m->mode == MODE_FORMATION && w->has_slot && a < w->map_cap && w->has_slot[a]) {
+        float sx = w->slot_x[a];
+        float sy = w->slot_y[a];
+        float pdx = sx - x;
+        float pdy = sy - y;
+        float pd = sqrtf(pdx * pdx + pdy * pdy);
+        float S = w->px_per_meter > 0.1f ? w->px_per_meter : 25.0f;
+        *goal_dist = pd;
+        if (pd > 5.0f * S) {
+            gx = m->form_x;
+            gy = m->form_y;
+            has_goal = 1;
+        } else if (pd > 0.25f * S) {
+            steer_add(st, pdx, pdy, 1.0f);
+        }
+    } else if (w->exit_count > 0 && s->exit_choice[a] >= 0 && s->exit_choice[a] < w->exit_count) {
+        gx = w->exits[s->exit_choice[a]].x;
+        gy = w->exits[s->exit_choice[a]].y;
+        has_goal = 1;
+    } else if (active_goal(m, &gx, &gy)) {
+        has_goal = 1;
+    }
+    if (has_goal) {
         FlowField *f = flow_for_goal(w, gx, gy);
         float fdx = 0.0f, fdy = 0.0f, fd = 0.0f;
         flow_sample(w, f, x, y, &fdx, &fdy, &fd);
@@ -1134,6 +1334,17 @@ static void prefer_direction(World *w, size_t a, Mob *m, Steer *st, float *goal_
             } else steer_add(st, pdx, pdy, 1.0f);
         } else if (pd > stop_here) {
             steer_add(st, pdx, pdy, 1.0f);
+        }
+    }
+    if (s->group_id[a] >= 0 && s->group_id[a] < GROUP_MAX && w->group_n[s->group_id[a]] > 1) {
+        int gid = s->group_id[a];
+        float gdx = w->group_cx[gid] - x;
+        float gdy = w->group_cy[gid] - y;
+        float gd = sqrtf(gdx * gdx + gdy * gdy);
+        float S = w->px_per_meter > 0.1f ? w->px_per_meter : 1.0f;
+        if (gd > 1.1f * S) {
+            float cw = 0.45f * fminf(1.5f, (gd / S - 1.1f) * 0.8f);
+            steer_add(st, gdx, gdy, cw);
         }
     }
     if (m->leader >= 0 && (size_t)m->leader < s->count) {
@@ -1352,6 +1563,10 @@ static void social_on(World *w, size_t a, size_t b) {
     float B = m->params.B;
     if (A <= 0.0f || B < 0.05f) return;
     Swarm *s = w->swarm;
+    if (s->state[b] == AGENT_DEAD) return;
+    if (w->combat_enabled && s->state[a] == AGENT_ACTIVE && s->faction[a] != 0 && s->faction[b] != 0 &&
+        s->faction[a] != s->faction[b]) return;
+    if (s->group_id[a] >= 0 && s->group_id[a] == s->group_id[b]) A *= 0.35f;
     float dx = s->x[b] - s->x[a];
     float dy = s->y[b] - s->y[a];
     float d2 = dx * dx + dy * dy;
@@ -1562,17 +1777,1363 @@ float world_touching_agent_fraction(const World *w) {
     return (float)touching / (float)n;
 }
 
+void world_set_evac_physics(World *w, int enabled, int substeps, float px_per_meter) {
+    if (!w) return;
+    w->evac_physics = enabled ? 1 : 0;
+    if (substeps < 1) substeps = 1;
+    if (substeps > 20) substeps = 20;
+    w->substeps = substeps;
+    if (px_per_meter < 0.1f) px_per_meter = 1.0f;
+    w->px_per_meter = px_per_meter;
+}
+
+int world_evac_physics(const World *w) {
+    return w ? w->evac_physics : 0;
+}
+
+float world_px_per_meter(const World *w) {
+    return w ? w->px_per_meter : 1.0f;
+}
+
+void world_set_wall_social(World *w, float A_w, float B_w) {
+    if (!w) return;
+    w->wall_A = A_w > 0.0f ? A_w : 0.0f;
+    w->wall_B = B_w > 0.0f ? B_w : 0.0f;
+}
+
+void world_set_crush_limits(World *w, float force_threshold_n, float duration_s) {
+    if (!w) return;
+    w->crush_threshold_n = force_threshold_n > 0.0f ? force_threshold_n : 0.0f;
+    w->crush_duration_s = duration_s > 0.05f ? duration_s : 0.05f;
+}
+
+void world_set_agent_mass(World *w, size_t agent, float mass) {
+    if (!w || agent >= w->swarm->count) return;
+    if (mass < 0.1f) mass = 0.1f;
+    w->swarm->mass[agent] = mass;
+}
+
+void mob_assign_masses(World *w, MobId id, float mass_min, float mass_max) {
+    const Mob *m = mob_ptr_c(w, id);
+    if (!m) return;
+    if (mass_min < 1.0f) mass_min = 1.0f;
+    if (mass_max < mass_min) mass_max = mass_min;
+    float r_span = m->params.r_max - m->params.r_min;
+    Swarm *s = w->swarm;
+    for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+        if (w->agent_mob[a] != id) continue;
+        float t = (r_span > 1e-4f) ? (s->r[a] - m->params.r_min) / r_span : 0.5f;
+        if (t < 0.0f) t = 0.0f;
+        if (t > 1.0f) t = 1.0f;
+        s->mass[a] = mass_min + t * (mass_max - mass_min);
+    }
+}
+
+uint32_t world_fallen_count(const World *w) {
+    if (!w || !w->swarm) return 0;
+    uint32_t n = 0;
+    for (size_t a = 0; a < w->swarm->count; ++a) {
+        if (w->swarm->state[a] == AGENT_FALLEN) n++;
+    }
+    return n;
+}
+
+float world_pressure_peak(const World *w) {
+    return w ? w->pressure_peak : 0.0f;
+}
+
+static float wrap_angle(float a) {
+    while (a > 3.14159265f) a -= 6.28318530f;
+    while (a < -3.14159265f) a += 6.28318530f;
+    return a;
+}
+
+void world_enable_terrain(World *w, int enabled, float cliff_slope_max, float cliff_dz_max) {
+    if (!w) return;
+    w->terrain_enabled = enabled ? 1 : 0;
+    if (cliff_slope_max > 0.1f) w->cliff_slope_max = cliff_slope_max;
+    if (cliff_dz_max > 0.1f) w->cliff_dz_max = cliff_dz_max;
+    w->cost_epoch++;
+}
+
+int world_terrain_enabled(const World *w) {
+    return w ? w->terrain_enabled : 0;
+}
+
+void world_set_height(World *w, int cx, int cy, float z_meters) {
+    if (!w || !w->height || cx < 0 || cy < 0 || cx >= FLOW_W || cy >= FLOW_H) return;
+    w->height[(size_t)cy * FLOW_W + (size_t)cx] = z_meters;
+    w->cost_epoch++;
+}
+
+float world_height_at_cell(const World *w, int cx, int cy) {
+    if (!w || !w->height) return 0.0f;
+    if (cx < 0) cx = 0;
+    if (cy < 0) cy = 0;
+    if (cx >= FLOW_W) cx = FLOW_W - 1;
+    if (cy >= FLOW_H) cy = FLOW_H - 1;
+    return w->height[(size_t)cy * FLOW_W + (size_t)cx];
+}
+
+void world_sample_terrain(const World *w, float x, float y, float *z_m, float *gx, float *gy) {
+    if (!w || !w->terrain_enabled || !w->height) {
+        if (z_m) *z_m = 0.0f;
+        if (gx) *gx = 0.0f;
+        if (gy) *gy = 0.0f;
+        return;
+    }
+    float fx = x / FLOW_CELL - 0.5f;
+    float fy = y / FLOW_CELL - 0.5f;
+    int x0 = (int)floorf(fx);
+    int y0 = (int)floorf(fy);
+    float tx = fx - (float)x0;
+    float ty = fy - (float)y0;
+    if (x0 < 0) { x0 = 0; tx = 0.0f; }
+    if (y0 < 0) { y0 = 0; ty = 0.0f; }
+    int x1 = x0 + 1 < FLOW_W ? x0 + 1 : FLOW_W - 1;
+    int y1 = y0 + 1 < FLOW_H ? y0 + 1 : FLOW_H - 1;
+    if (x0 >= FLOW_W) { x0 = x1 = FLOW_W - 1; tx = 0.0f; }
+    if (y0 >= FLOW_H) { y0 = y1 = FLOW_H - 1; ty = 0.0f; }
+
+    float h00 = w->height[(size_t)y0 * FLOW_W + (size_t)x0];
+    float h10 = w->height[(size_t)y0 * FLOW_W + (size_t)x1];
+    float h01 = w->height[(size_t)y1 * FLOW_W + (size_t)x0];
+    float h11 = w->height[(size_t)y1 * FLOW_W + (size_t)x1];
+
+    if (z_m) {
+        *z_m = (h00 * (1.0f - tx) + h10 * tx) * (1.0f - ty) +
+               (h01 * (1.0f - tx) + h11 * tx) * ty;
+    }
+    if (gx || gy) {
+        float cell_m = FLOW_CELL / (w->px_per_meter > 0.1f ? w->px_per_meter : 25.0f);
+        float inv_cm = 1.0f / cell_m;
+        if (gx) *gx = ((h10 - h00) * (1.0f - ty) + (h11 - h01) * ty) * inv_cm;
+        if (gy) *gy = ((h01 - h00) * (1.0f - tx) + (h11 - h10) * tx) * inv_cm;
+    }
+}
+
+int world_terrain_los_clear(const World *w, float x0, float y0, float eye0_m,
+                            float x1, float y1, float eye1_m) {
+    if (!w || !w->terrain_enabled || !w->height) return 1;
+    float dx = x1 - x0;
+    float dy = y1 - y0;
+    float dist = sqrtf(dx * dx + dy * dy);
+    if (dist < FLOW_CELL) return 1;
+    float z0 = 0.0f, z1 = 0.0f;
+    world_sample_terrain(w, x0, y0, &z0, NULL, NULL);
+    world_sample_terrain(w, x1, y1, &z1, NULL, NULL);
+    z0 += eye0_m;
+    z1 += eye1_m;
+    int steps = (int)(dist / (FLOW_CELL * 0.6f));
+    if (steps < 2) steps = 2;
+    if (steps > 200) steps = 200;
+    for (int i = 1; i < steps; ++i) {
+        float t = (float)i / (float)steps;
+        float px = x0 + dx * t;
+        float py = y0 + dy * t;
+        float zg = 0.0f;
+        world_sample_terrain(w, px, py, &zg, NULL, NULL);
+        float zray = z0 + (z1 - z0) * t;
+        if (zg > zray) return 0;
+    }
+    return 1;
+}
+
+uint32_t world_cliff_falls(const World *w) {
+    return w ? w->cliff_falls : 0;
+}
+
+static void integrate_agent_evac(World *w, size_t a, float dt) {
+    Swarm *s = w->swarm;
+    float x0 = s->x[a];
+    float y0 = s->y[a];
+    float S = w->px_per_meter > 0.1f ? w->px_per_meter : 1.0f;
+
+    /* Safety runaway clamp only; never clip physical arching forces */
+    float amax = 2500.0f * S;
+    float am = sqrtf(s->ax[a] * s->ax[a] + s->ay[a] * s->ay[a]);
+    if (am > amax) {
+        float sc = amax / am;
+        s->ax[a] *= sc;
+        s->ay[a] *= sc;
+    }
+
+    s->ay[a] += w->gravity;
+    s->vx[a] += s->ax[a] * dt;
+    s->vy[a] += s->ay[a] * dt;
+
+    float vmax = 10.0f * S;
+    float sm = sqrtf(s->vx[a] * s->vx[a] + s->vy[a] * s->vy[a]);
+    if (sm > vmax) {
+        float sc = vmax / sm;
+        s->vx[a] *= sc;
+        s->vy[a] *= sc;
+    }
+
+    s->x[a] += s->vx[a] * dt;
+    s->y[a] += s->vy[a] * dt;
+    wall_block_tunnel(s, a, w->walls, x0, y0);
+
+    /* 2.5D terrain: asymmetric cliff edges + ballistic falling */
+    if (w->terrain_enabled && w->height) {
+        float z0 = 0.0f, z1 = 0.0f, gx1 = 0.0f, gy1 = 0.0f;
+        world_sample_terrain(w, x0, y0, &z0, NULL, NULL);
+        world_sample_terrain(w, s->x[a], s->y[a], &z1, &gx1, &gy1);
+        float gmag1 = sqrtf(gx1 * gx1 + gy1 * gy1);
+        float dz = z1 - z0;
+
+        if (s->state[a] == AGENT_FALLING) {
+            /* Airborne ballistic drop */
+            s->vz[a] -= 9.81f * dt;
+            s->z[a] += s->vz[a] * dt;
+            if (s->z[a] <= z1) {
+                s->z[a] = z1;
+                if (fabsf(s->vz[a]) > 4.2f) {
+                    s->state[a] = AGENT_FALLEN;
+                    s->vx[a] *= 0.25f;
+                    s->vy[a] *= 0.25f;
+                } else {
+                    s->state[a] = AGENT_ACTIVE;
+                }
+                s->vz[a] = 0.0f;
+            }
+        } else {
+            int uphill_cliff = (dz > 0.10f && (dz > w->cliff_dz_max * 0.45f || gmag1 > w->cliff_slope_max * 1.15f));
+            int drop_cliff   = (dz < -0.10f && (-dz > w->cliff_dz_max * 0.45f || gmag1 > w->cliff_slope_max * 1.15f));
+            if (uphill_cliff) {
+                /* Cannot step up a vertical cliff wall */
+                s->x[a] = x0;
+                s->y[a] = y0;
+                float ginv = gmag1 > 1e-4f ? 1.0f / gmag1 : 0.0f;
+                float nx = gx1 * ginv;
+                float ny = gy1 * ginv;
+                float vn = s->vx[a] * nx + s->vy[a] * ny;
+                if (vn > 0.0f) {
+                    s->vx[a] -= vn * nx;
+                    s->vy[a] -= vn * ny;
+                }
+                s->z[a] = z0;
+            } else if (drop_cliff) {
+                float press = (w->pressure && a < w->map_cap) ? w->pressure[a] : 0.0f;
+                if (press < 320.0f && s->state[a] != AGENT_FALLEN) {
+                    /* Calm self-preservation stops agent safely at cliff lip */
+                    s->x[a] = x0;
+                    s->y[a] = y0;
+                    float ginv = gmag1 > 1e-4f ? 1.0f / gmag1 : 0.0f;
+                    float nx = -gx1 * ginv;
+                    float ny = -gy1 * ginv;
+                    float vn = s->vx[a] * nx + s->vy[a] * ny;
+                    if (vn > 0.0f) {
+                        s->vx[a] -= vn * nx;
+                        s->vy[a] -= vn * ny;
+                    }
+                    s->z[a] = z0;
+                } else {
+                    /* Heavy crush/pushback forces agent over the cliff edge! */
+                    s->state[a] = AGENT_FALLING;
+                    s->z[a] = z0;
+                    s->vz[a] = 0.0f;
+                    w->cliff_falls++;
+                }
+            } else {
+                s->z[a] = z1;
+                s->vz[a] = 0.0f;
+            }
+        }
+    }
+
+    /* Torso orientation dynamics: formation soldiers hold form_theta; others align with heading */
+    if (s->state[a] == AGENT_ACTIVE || s->state[a] == AGENT_ROUTING) {
+        Mob *m = (a < w->map_cap) ? mob_ptr(w, w->agent_mob[a]) : NULL;
+        if (s->state[a] == AGENT_ACTIVE && m && m->mode == MODE_FORMATION) {
+            float err = wrap_angle(m->form_theta - s->theta[a]);
+            s->torque[a] += 28.0f * err - 8.0f * s->omega[a];
+        } else {
+            float hx = s->vx[a];
+            float hy = s->vy[a];
+            if (hx * hx + hy * hy < (0.15f * S) * (0.15f * S)) {
+                hx = w->desx[a];
+                hy = w->desy[a];
+            }
+            if (hx * hx + hy * hy > 1e-4f) {
+                float target = atan2f(hy, hx);
+                float err = wrap_angle(target - s->theta[a]);
+                s->torque[a] += 18.0f * err - 6.0f * s->omega[a];
+            } else {
+                s->torque[a] -= 6.0f * s->omega[a];
+            }
+        }
+    } else {
+        s->torque[a] -= 10.0f * s->omega[a];
+    }
+    s->omega[a] += s->torque[a] * dt;
+    if (s->omega[a] > 12.0f) s->omega[a] = 12.0f;
+    if (s->omega[a] < -12.0f) s->omega[a] = -12.0f;
+    s->theta[a] = wrap_angle(s->theta[a] + s->omega[a] * dt);
+    s->torque[a] = 0.0f;
+
+    for (size_t k = 0; k < w->walls->count; ++k) {
+        if (segments_cross(x0, y0, s->x[a], s->y[a],
+                           w->walls->x1[k], w->walls->y1[k], w->walls->x2[k], w->walls->y2[k])) {
+            w->crossings++;
+        }
+    }
+
+    s->ax[a] = 0.0f;
+    s->ay[a] = 0.0f;
+    if (s->x[a] < 0.0f || s->x[a] > (float)WIN_WIDTH || s->y[a] < 0.0f || s->y[a] > (float)WIN_HEIGHT) {
+        w->escapes++;
+    }
+    if (s->x[a] - s->r[a] < 0.0f) { s->x[a] = s->r[a]; if (s->vx[a] < 0.0f) s->vx[a] = 0.0f; }
+    if (s->x[a] + s->r[a] > (float)WIN_WIDTH) { s->x[a] = (float)WIN_WIDTH - s->r[a]; if (s->vx[a] > 0.0f) s->vx[a] = 0.0f; }
+    if (s->y[a] - s->r[a] < 0.0f) { s->y[a] = s->r[a]; if (s->vy[a] < 0.0f) s->vy[a] = 0.0f; }
+    if (s->y[a] + s->r[a] > (float)WIN_HEIGHT) { s->y[a] = (float)WIN_HEIGHT - s->r[a]; if (s->vy[a] > 0.0f) s->vy[a] = 0.0f; }
+}
+
+void world_set_ttc(World *w, int enabled, float k_ttc, float tau0, float horizon_s) {
+    if (!w) return;
+    w->ttc_enabled = enabled ? 1 : 0;
+    if (k_ttc > 0.0f) w->ttc_k = k_ttc;
+    if (tau0 > 0.05f) w->ttc_tau0 = tau0;
+    if (horizon_s > 0.1f) w->ttc_horizon = horizon_s;
+}
+
+void world_set_fov(World *w, float half_angle_deg, int wall_occlusion) {
+    if (!w) return;
+    if (half_angle_deg >= 180.0f) {
+        w->fov_cos = -1.0f;
+    } else {
+        if (half_angle_deg < 10.0f) half_angle_deg = 10.0f;
+        w->fov_cos = cosf(half_angle_deg * (3.14159265f / 180.0f));
+    }
+    w->fov_occlusion = wall_occlusion ? 1 : 0;
+}
+
+void world_set_social_proof(World *w, int enabled, float radius_m, float threshold_frac, float accel_mult) {
+    if (!w) return;
+    w->social_proof = enabled ? 1 : 0;
+    if (radius_m > 0.2f) w->sp_radius_m = radius_m;
+    if (threshold_frac >= 0.0f && threshold_frac <= 1.0f) w->sp_thresh = threshold_frac;
+    if (accel_mult >= 1.0f) w->sp_accel = accel_mult;
+}
+
+void mob_assign_heterogeneous(World *w, MobId id, float v0_min_px, float v0_max_px,
+                              float pre_evac_min_s, float pre_evac_max_s, uint32_t seed) {
+    const Mob *m = mob_ptr_c(w, id);
+    if (!m) return;
+    uint32_t rng = seed ? seed : 0x517CC1B7u;
+    float S = w->px_per_meter > 0.1f ? w->px_per_meter : 1.0f;
+    Swarm *s = w->swarm;
+    for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+        if (w->agent_mob[a] != id) continue;
+        float u_mob = rng_unit(&rng);
+        float u_spd = rng_unit(&rng);
+        float base_v = v0_min_px + u_spd * (v0_max_px - v0_min_px);
+        if (u_mob < 0.72f) {
+            s->mobility[a] = MOBILITY_ADULT;
+            s->v0[a] = base_v;
+            s->mass[a] = 65.0f + rng_unit(&rng) * 25.0f;
+        } else if (u_mob < 0.86f) {
+            s->mobility[a] = MOBILITY_CHILD;
+            s->r[a] = fmaxf(0.16f * S, s->r[a] * 0.78f);
+            s->v0[a] = base_v * 0.85f;
+            s->mass[a] = 28.0f + rng_unit(&rng) * 16.0f;
+        } else {
+            s->mobility[a] = MOBILITY_ELDERLY;
+            s->v0[a] = base_v * 0.62f;
+            s->mass[a] = 58.0f + rng_unit(&rng) * 18.0f;
+        }
+        if (pre_evac_max_s > 0.0f) {
+            float delay = pre_evac_min_s + rng_unit(&rng) * (pre_evac_max_s - pre_evac_min_s);
+            if (delay > 0.01f) {
+                s->pre_evac[a] = delay;
+                s->state[a] = AGENT_PRE_EVAC;
+            }
+        }
+    }
+}
+
+uint32_t world_pre_evac_count(const World *w) {
+    if (!w || !w->swarm) return 0;
+    uint32_t n = 0;
+    for (size_t a = 0; a < w->swarm->count; ++a) {
+        if (w->swarm->state[a] == AGENT_PRE_EVAC) n++;
+    }
+    return n;
+}
+
+static int agent_can_see(const World *w, size_t a, size_t b) {
+    const Swarm *s = w->swarm;
+    if (w->fov_cos > -0.999f) {
+        float dx = s->x[b] - s->x[a];
+        float dy = s->y[b] - s->y[a];
+        float d2 = dx * dx + dy * dy;
+        if (d2 > 1e-6f) {
+            float inv_d = 1.0f / sqrtf(d2);
+            float ct = cosf(s->theta[a]);
+            float st = sinf(s->theta[a]);
+            float dot = (dx * ct + dy * st) * inv_d;
+            if (dot < w->fov_cos) return 0;
+        }
+    }
+    if (w->fov_occlusion) {
+        if (!walls_los_clear(w->walls, s->x[a], s->y[a], s->x[b], s->y[b])) return 0;
+        if (w->terrain_enabled &&
+            !world_terrain_los_clear(w, s->x[a], s->y[a], 1.65f, s->x[b], s->y[b], 1.65f)) return 0;
+    }
+    return 1;
+}
+
+static void tick_pre_evac(World *w) {
+    Swarm *s = w->swarm;
+    float S = w->px_per_meter > 0.1f ? w->px_per_meter : 1.0f;
+    float sp_r = w->sp_radius_m * S;
+    float sp_r2 = sp_r * sp_r;
+    int rings = (int)ceilf(sp_r / w->hashgrid->cell_dim);
+    if (rings < 1) rings = 1;
+    if (rings > 5) rings = 5;
+    float active_spd2 = (0.25f * S) * (0.25f * S);
+
+    for (size_t a = 0; a < s->count; ++a) {
+        if (s->state[a] != AGENT_PRE_EVAC) continue;
+        float rate = 1.0f;
+        if (w->social_proof) {
+            int vis_total = 0;
+            int vis_evac = 0;
+            int32_t cx = cell_coord(w->hashgrid->cell_dim, s->x[a]);
+            int32_t cy = cell_coord(w->hashgrid->cell_dim, s->y[a]);
+            for (int oy = -rings; oy <= rings; ++oy) {
+                for (int ox = -rings; ox <= rings; ++ox) {
+                    HashCell *cell = hashgrid_find(w->hashgrid, cx + ox, cy + oy);
+                    if (!cell) continue;
+                    for (size_t k = 0; k < cell->count; ++k) {
+                        size_t b = cell->indices[k];
+                        if (b == a) continue;
+                        float dx = s->x[b] - s->x[a];
+                        float dy = s->y[b] - s->y[a];
+                        if (dx * dx + dy * dy > sp_r2) continue;
+                        if (w->fov_occlusion && !walls_los_clear(w->walls, s->x[a], s->y[a], s->x[b], s->y[b])) {
+                            continue;
+                        }
+                        vis_total++;
+                        if (s->state[b] == AGENT_ACTIVE) {
+                            float v2 = s->vx[b] * s->vx[b] + s->vy[b] * s->vy[b];
+                            if (v2 >= active_spd2) vis_evac++;
+                        }
+                    }
+                }
+            }
+            if (vis_total > 0 && (float)vis_evac >= w->sp_thresh * (float)vis_total) {
+                rate = w->sp_accel;
+            }
+        }
+        s->pre_evac[a] -= PHYSICS_DT * rate;
+        if (s->pre_evac[a] <= 0.0f) {
+            s->pre_evac[a] = 0.0f;
+            s->state[a] = AGENT_ACTIVE;
+        }
+    }
+}
+
+static void compute_ttc_forces(World *w) {
+    Swarm *s = w->swarm;
+    if (!w->ttc_ax || !w->ttc_ay) return;
+    for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+        w->ttc_ax[a] = 0.0f;
+        w->ttc_ay[a] = 0.0f;
+    }
+    if (!w->ttc_enabled) return;
+
+    float S = w->px_per_meter > 0.1f ? w->px_per_meter : 1.0f;
+    float max_dist = 4.5f * S;
+    float max_dist2 = max_dist * max_dist;
+    int rings = (int)ceilf(max_dist / w->hashgrid->cell_dim);
+    if (rings < 2) rings = 2;
+    if (rings > 5) rings = 5;
+
+    float k_ttc = w->ttc_k;
+    float tau0 = w->ttc_tau0;
+    float horizon = w->ttc_horizon;
+    float pair_cap = 12.0f * S;
+    float total_cap = 18.0f * S;
+
+    for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+        if (s->state[a] != AGENT_ACTIVE && s->state[a] != AGENT_ROUTING) continue;
+        float fax = 0.0f;
+        float fay = 0.0f;
+        int32_t cx = cell_coord(w->hashgrid->cell_dim, s->x[a]);
+        int32_t cy = cell_coord(w->hashgrid->cell_dim, s->y[a]);
+        for (int oy = -rings; oy <= rings; ++oy) {
+            for (int ox = -rings; ox <= rings; ++ox) {
+                HashCell *cell = hashgrid_find(w->hashgrid, cx + ox, cy + oy);
+                if (!cell) continue;
+                for (size_t n = 0; n < cell->count; ++n) {
+                    size_t b = cell->indices[n];
+                    if (b == a) continue;
+                    if (s->state[b] == AGENT_DEAD) continue;
+                    if (w->combat_enabled && s->state[a] == AGENT_ACTIVE &&
+                        s->faction[a] != 0 && s->faction[b] != 0 && s->faction[a] != s->faction[b]) {
+                        continue;
+                    }
+                    float rx = s->x[a] - s->x[b];
+                    float ry = s->y[a] - s->y[b];
+                    float d2 = rx * rx + ry * ry;
+                    if (d2 > max_dist2 || d2 < 1e-6f) continue;
+
+                    float R = s->r[a] + s->r[b] + 0.05f * S;
+                    float qc = d2 - R * R;
+                    if (qc <= 0.0f) continue; /* already in physical contact */
+
+                    if (!agent_can_see(w, a, b)) continue;
+
+                    float vx = s->vx[a] - s->vx[b];
+                    float vy = s->vy[a] - s->vy[b];
+                    float qb = rx * vx + ry * vy;
+                    if (qb >= 0.0f) continue; /* moving apart */
+                    float qa = vx * vx + vy * vy;
+                    if (qa < 1e-4f) continue;
+
+                    float disc = qb * qb - qa * qc;
+                    if (disc <= 0.0f) continue; /* no collision on current trajectories */
+                    float sqrt_d = sqrtf(disc);
+                    float tau = (-qb - sqrt_d) / qa;
+                    if (tau <= 0.0f || tau > horizon) continue;
+
+                    float tau_c = tau < 0.14f ? 0.14f : tau;
+                    float px = rx + vx * tau;
+                    float py = ry + vy * tau;
+
+                    /* Break exact head-on symmetry smoothly without global handedness */
+                    float cross = rx * vy - ry * vx;
+                    float vmag = sqrtf(qa);
+                    if (fabsf(cross) < 0.08f * R * vmag) {
+                        float side = ((a ^ b) & 1u) ? 1.0f : -1.0f;
+                        px += (-vy / vmag) * (0.25f * R * side);
+                        py += (vx / vmag) * (0.25f * R * side);
+                    }
+
+                    float denom = sqrt_d < 0.05f * S * S ? 0.05f * S * S : sqrt_d;
+                    float coeff = (k_ttc * S * S) * expf(-tau_c / tau0) *
+                                  (2.0f / tau_c + 1.0f / tau0) / (tau_c * tau_c * denom);
+                    float fx = coeff * px;
+                    float fy = coeff * py;
+                    float fm = sqrtf(fx * fx + fy * fy);
+                    if (fm > pair_cap) {
+                        float sc = pair_cap / fm;
+                        fx *= sc;
+                        fy *= sc;
+                    }
+                    fax += fx;
+                    fay += fy;
+                }
+            }
+        }
+        float tm = sqrtf(fax * fax + fay * fay);
+        if (tm > total_cap) {
+            float sc = total_cap / tm;
+            fax *= sc;
+            fay *= sc;
+        }
+        w->ttc_ax[a] = fax;
+        w->ttc_ay[a] = fay;
+    }
+}
+
+static void step_evac_physics(World *w) {
+    Swarm *s = w->swarm;
+    if (w->wall_grid_epoch != w->wall_epoch) {
+        walls_build_grid(w->walls, CELL_DIM * 2.0f);
+        w->wall_grid_epoch = w->wall_epoch;
+    }
+    int substeps = w->substeps > 0 ? w->substeps : 1;
+    float dt_sub = PHYSICS_DT / (float)substeps;
+    float S = w->px_per_meter > 0.1f ? w->px_per_meter : 1.0f;
+    float kappa_px = w->contact_kappa / S;
+    float wall_A_px = w->wall_A * S;
+    float wall_B_px = w->wall_B * S;
+
+    for (int sub = 0; sub < substeps; ++sub) {
+        if (sub > 0) rebuild_hash(w);
+        for (size_t a = 0; a < s->count; ++a) {
+            s->ax[a] = 0.0f;
+            s->ay[a] = 0.0f;
+            s->torque[a] = 0.0f;
+        }
+        for (size_t a = 0; a < s->count; ++a) {
+            Mob *m = (a < w->map_cap) ? mob_ptr(w, w->agent_mob[a]) : NULL;
+            if (s->state[a] == AGENT_DEAD) {
+                s->vx[a] = 0.0f;
+                s->vy[a] = 0.0f;
+                continue;
+            }
+            if (s->state[a] == AGENT_FALLING) {
+                /* Airborne: horizontal coast with light air drag */
+                s->ax[a] -= 0.4f * s->vx[a];
+                s->ay[a] -= 0.4f * s->vy[a];
+            } else if (s->state[a] == AGENT_FALLEN) {
+                /* Fallen person cannot drive and experiences high floor drag */
+                s->ax[a] -= 12.0f * s->vx[a];
+                s->ay[a] -= 12.0f * s->vy[a];
+            } else if (s->state[a] == AGENT_PRE_EVAC) {
+                /* Waiting before reacting to alarm/social proof */
+                s->ax[a] -= 4.0f * s->vx[a];
+                s->ay[a] -= 4.0f * s->vy[a];
+            } else if (m && m->params.tau > 1.0e-3f) {
+                s->ax[a] += (w->desx[a] - s->vx[a]) / m->params.tau;
+                s->ay[a] += (w->desy[a] - s->vy[a]) / m->params.tau;
+                if (w->ttc_enabled && w->ttc_ax && a < w->map_cap) {
+                    s->ax[a] += w->ttc_ax[a];
+                    s->ay[a] += w->ttc_ay[a];
+                }
+            }
+            /* 2.5D slope gravity & static boot traction */
+            if (w->terrain_enabled && w->height && s->state[a] != AGENT_FALLING) {
+                float gx = 0.0f, gy = 0.0f;
+                world_sample_terrain(w, s->x[a], s->y[a], NULL, &gx, &gy);
+                float gmag = sqrtf(gx * gx + gy * gy);
+                if (gmag > 0.02f && gmag <= w->cliff_slope_max * 1.15f) {
+                    float inv_g = 1.0f / gmag;
+                    float inv_sec2 = 1.0f / (1.0f + gmag * gmag);
+                    float ag = 9.81f * gmag * inv_sec2; /* m/s^2 downslope */
+                    float mu_boot = (s->state[a] == AGENT_FALLEN) ? 0.15f : 0.45f;
+                    float tract = mu_boot * 9.81f * sqrtf(inv_sec2);
+                    float slide = fmaxf(0.0f, ag - tract) + 0.18f * ag;
+                    s->ax[a] -= (gx * inv_g) * slide * S;
+                    s->ay[a] -= (gy * inv_g) * slide * S;
+                }
+            }
+            int32_t cx = cell_coord(w->hashgrid->cell_dim, s->x[a]);
+            int32_t cy = cell_coord(w->hashgrid->cell_dim, s->y[a]);
+            for (int oy = -1; oy <= 1; ++oy) {
+                for (int ox = -1; ox <= 1; ++ox) {
+                    HashCell *cell = hashgrid_find(w->hashgrid, cx + ox, cy + oy);
+                    if (!cell) continue;
+                    for (size_t n = 0; n < cell->count; ++n) {
+                        size_t b = cell->indices[n];
+                        if (b == a || s->state[b] == AGENT_DEAD) continue;
+                        if (s->state[a] == AGENT_ACTIVE || s->state[a] == AGENT_ROUTING) {
+                            if (!w->fov_occlusion || walls_los_clear(w->walls, s->x[a], s->y[a], s->x[b], s->y[b])) {
+                                social_on(w, a, b);
+                            }
+                        }
+                        if (a > b) {
+                            float agg = 0.5f * (agent_aggression(w, a) + agent_aggression(w, b));
+                            float mu_pair = w->contact_mu;
+                            if (w->combat_enabled && s->faction[a] != 0 && s->faction[a] == s->faction[b]) {
+                                mu_pair *= 0.30f; /* rear ranks slide smoothly to plug gaps */
+                            }
+                            float fn = repel_helbing(s, a, b, w->contact_k * agg, w->contact_c,
+                                                     mu_pair, kappa_px, dt_sub);
+                            if (fn > 0.0f && w->pressure) {
+                                float fn_n = fn / S;
+                                if (a < w->map_cap) w->pressure[a] += fn_n / (float)substeps;
+                                if (b < w->map_cap) w->pressure[b] += fn_n / (float)substeps;
+                            }
+                        }
+                    }
+                }
+            }
+            float fn_w = repel_walls_helbing(s, a, w->walls, w->contact_k, w->contact_c,
+                                             w->contact_mu, kappa_px, wall_A_px, wall_B_px, dt_sub);
+            if (fn_w > 0.0f && w->pressure && a < w->map_cap) {
+                w->pressure[a] += (fn_w / S) / (float)substeps;
+            }
+        }
+        for (size_t a = 0; a < s->count; ++a) integrate_agent_evac(w, a, dt_sub);
+    }
+
+    /* Track peak physical crush force (N) and fallen/incapacitated transitions */
+    if (w->pressure) {
+        for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+            float p = w->pressure[a];
+            if (p > w->pressure_peak) w->pressure_peak = p;
+            if (w->crush_threshold_n > 0.0f && s->state[a] == AGENT_ACTIVE) {
+                if (p >= w->crush_threshold_n) {
+                    s->crush_time[a] += PHYSICS_DT;
+                    if (s->crush_time[a] >= w->crush_duration_s) {
+                        s->state[a] = AGENT_FALLEN;
+                    }
+                } else {
+                    s->crush_time[a] = fmaxf(0.0f, s->crush_time[a] - PHYSICS_DT * 0.5f);
+                }
+            }
+        }
+    }
+}
+
+void world_set_panic_contagion(World *w, int enabled) {
+    if (w) w->panic_contagion = enabled ? 1 : 0;
+}
+
+float world_mean_panic(const World *w) {
+    if (!w || !w->swarm || w->swarm->count == 0) return 0.0f;
+    double sum = 0.0;
+    for (size_t a = 0; a < w->swarm->count; ++a) sum += w->swarm->panic[a];
+    return (float)(sum / (double)w->swarm->count);
+}
+
+void mob_assign_groups(World *w, MobId id, float group_fraction, int min_size, int max_size, uint32_t seed) {
+    if (!w || !mob_ok(w, id)) return;
+    if (min_size < 2) min_size = 2;
+    if (max_size < min_size) max_size = min_size;
+    if (group_fraction < 0.0f) group_fraction = 0.0f;
+    if (group_fraction > 1.0f) group_fraction = 1.0f;
+
+    Swarm *s = w->swarm;
+    size_t n = s->count;
+    if (n == 0) return;
+
+    uint32_t rng = seed ? seed : 0x7F4A7C15u;
+    int next_gid = 0;
+    for (size_t a = 0; a < n && a < w->map_cap; ++a) {
+        if (s->group_id[a] >= next_gid) next_gid = s->group_id[a] + 1;
+    }
+
+    size_t target = (size_t)((float)n * group_fraction);
+    size_t assigned = 0;
+    float S = w->px_per_meter > 0.1f ? w->px_per_meter : 1.0f;
+    float max_link_r2 = (3.5f * S) * (3.5f * S);
+
+    for (size_t a = 0; a < n && a < w->map_cap && assigned < target && next_gid < GROUP_MAX; ++a) {
+        if (w->agent_mob[a] != id || s->group_id[a] >= 0) continue;
+        int want = min_size + (int)(rng_u32(&rng) % (uint32_t)(max_size - min_size + 1));
+        int gid = next_gid;
+        size_t members[8];
+        int mcount = 0;
+        members[mcount++] = a;
+
+        /* Pick nearest unassigned neighbors within 3.5 m so families start together */
+        for (int k = 1; k < want && mcount < 8; ++k) {
+            size_t best_b = n;
+            float best_d2 = max_link_r2;
+            for (size_t b = 0; b < n && b < w->map_cap; ++b) {
+                if (b == a || w->agent_mob[b] != id || s->group_id[b] >= 0) continue;
+                int already = 0;
+                for (int j = 0; j < mcount; ++j) if (members[j] == b) { already = 1; break; }
+                if (already) continue;
+                float dx = s->x[b] - s->x[a];
+                float dy = s->y[b] - s->y[a];
+                float d2 = dx * dx + dy * dy;
+                if (d2 < best_d2) {
+                    best_d2 = d2;
+                    best_b = b;
+                }
+            }
+            if (best_b < n) members[mcount++] = best_b;
+            else break;
+        }
+        if (mcount >= 2) {
+            for (int j = 0; j < mcount; ++j) s->group_id[members[j]] = gid;
+            assigned += (size_t)mcount;
+            next_gid++;
+        }
+    }
+}
+
+float world_group_mean_spread_m(const World *w) {
+    if (!w || !w->swarm) return 0.0f;
+    float S = w->px_per_meter > 0.1f ? w->px_per_meter : 1.0f;
+    const Swarm *s = w->swarm;
+    double sum = 0.0;
+    int cnt = 0;
+    for (size_t a = 0; a < s->count; ++a) {
+        int gid = s->group_id[a];
+        if (gid < 0 || gid >= GROUP_MAX || w->group_n[gid] < 2) continue;
+        if (s->state[a] != AGENT_ACTIVE) continue;
+        float dx = s->x[a] - w->group_cx[gid];
+        float dy = s->y[a] - w->group_cy[gid];
+        sum += sqrtf(dx * dx + dy * dy) / S;
+        cnt++;
+    }
+    return cnt > 0 ? (float)(sum / (double)cnt) : 0.0f;
+}
+
+void world_clear_exits(World *w) {
+    if (!w) return;
+    w->exit_count = 0;
+    for (size_t a = 0; a < w->swarm->count; ++a) w->swarm->exit_choice[a] = -1;
+}
+
+int world_add_exit(World *w, float x, float y, float width_m) {
+    if (!w || w->exit_count >= EXIT_MAX) return -1;
+    int idx = w->exit_count++;
+    w->exits[idx].x = x;
+    w->exits[idx].y = y;
+    w->exits[idx].width_m = width_m > 0.4f ? width_m : 1.0f;
+    w->exits[idx].open = 1;
+    w->exits[idx].queue = 0;
+    w->exits[idx].smoke_level = 0.0f;
+    return idx;
+}
+
+void world_set_exit_open(World *w, int exit_idx, int open) {
+    if (!w || exit_idx < 0 || exit_idx >= w->exit_count) return;
+    w->exits[exit_idx].open = open ? 1 : 0;
+}
+
+void world_set_dynamic_routing(World *w, int enabled) {
+    if (w) w->dynamic_routing = enabled ? 1 : 0;
+}
+
+int world_exit_count(const World *w) {
+    return w ? w->exit_count : 0;
+}
+
+int world_exit_info(const World *w, int idx, float *x, float *y, int *open, int *queue) {
+    if (!w || idx < 0 || idx >= w->exit_count) return 0;
+    if (x) *x = w->exits[idx].x;
+    if (y) *y = w->exits[idx].y;
+    if (open) *open = w->exits[idx].open;
+    if (queue) *queue = w->exits[idx].queue;
+    return 1;
+}
+
+void world_enable_smoke(World *w, int enabled) {
+    if (!w) return;
+    w->smoke_enabled = enabled ? 1 : 0;
+    if (!w->smoke_enabled && w->smoke) memset(w->smoke, 0, sizeof(float) * FLOW_N);
+}
+
+int world_smoke_enabled(const World *w) {
+    return w ? w->smoke_enabled : 0;
+}
+
+void world_add_fire(World *w, float x, float y, float rate, float radius_m, float start_s) {
+    if (!w || w->fire_count >= FIRE_MAX) return;
+    int idx = w->fire_count++;
+    w->fires[idx].x = x;
+    w->fires[idx].y = y;
+    w->fires[idx].rate = rate > 0.0f ? rate : 1.0f;
+    w->fires[idx].radius_m = radius_m > 0.3f ? radius_m : 1.0f;
+    w->fires[idx].start_s = start_s > 0.0f ? start_s : 0.0f;
+}
+
+int world_fire_count(const World *w) {
+    return w ? w->fire_count : 0;
+}
+
+int world_fire_info(const World *w, int idx, float *x, float *y, float *radius_px, int *active) {
+    if (!w || idx < 0 || idx >= w->fire_count) return 0;
+    float S = w->px_per_meter > 0.1f ? w->px_per_meter : 1.0f;
+    if (x) *x = w->fires[idx].x;
+    if (y) *y = w->fires[idx].y;
+    if (radius_px) *radius_px = w->fires[idx].radius_m * S;
+    if (active) *active = (w->sim_time >= w->fires[idx].start_s) ? 1 : 0;
+    return 1;
+}
+
+float world_smoke_at(const World *w, int cx, int cy) {
+    if (!w || !w->smoke || cx < 0 || cy < 0 || cx >= FLOW_W || cy >= FLOW_H) return 0.0f;
+    return w->smoke[(size_t)cy * FLOW_W + (size_t)cx];
+}
+
+float world_smoke_at_pos(const World *w, float x, float y) {
+    if (!w || !w->smoke_enabled || !w->smoke) return 0.0f;
+    int cx = (int)floorf(x / FLOW_CELL);
+    int cy = (int)floorf(y / FLOW_CELL);
+    return world_smoke_at(w, cx, cy);
+}
+
+static void tick_smoke(World *w) {
+    if (!w->smoke_enabled || !w->smoke || !w->smoke_tmp) return;
+    if ((w->step_count % 5) != 0) return; /* 20 Hz diffusion */
+    rebuild_blocked(w);
+    float S = w->px_per_meter > 0.1f ? w->px_per_meter : 1.0f;
+    int any_active = 0;
+
+    /* Inject smoke from active fire sources */
+    for (int f = 0; f < w->fire_count; ++f) {
+        if (w->sim_time < w->fires[f].start_s) continue;
+        any_active = 1;
+        float fx = w->fires[f].x;
+        float fy = w->fires[f].y;
+        float rpx = w->fires[f].radius_m * S;
+        int cx0 = (int)floorf((fx - rpx) / FLOW_CELL);
+        int cx1 = (int)ceilf((fx + rpx) / FLOW_CELL);
+        int cy0 = (int)floorf((fy - rpx) / FLOW_CELL);
+        int cy1 = (int)ceilf((fy + rpx) / FLOW_CELL);
+        if (cx0 < 0) cx0 = 0;
+        if (cy0 < 0) cy0 = 0;
+        if (cx1 >= FLOW_W) cx1 = FLOW_W - 1;
+        if (cy1 >= FLOW_H) cy1 = FLOW_H - 1;
+        for (int cy = cy0; cy <= cy1; ++cy) {
+            for (int cx = cx0; cx <= cx1; ++cx) {
+                size_t idx = (size_t)cy * FLOW_W + (size_t)cx;
+                if (w->blocked[idx]) continue;
+                float px = ((float)cx + 0.5f) * FLOW_CELL;
+                float py = ((float)cy + 0.5f) * FLOW_CELL;
+                float dx = px - fx;
+                float dy = py - fy;
+                float d = sqrtf(dx * dx + dy * dy);
+                if (d > rpx) continue;
+                float add = w->fires[f].rate * (1.0f - d / rpx) * 0.22f;
+                w->smoke[idx] = fminf(1.0f, w->smoke[idx] + add);
+            }
+        }
+    }
+    if (!any_active) return;
+
+    /* Wall-respecting 2D diffusion with slight dissipation */
+    const float diff = 0.21f;
+    const float decay = 0.996f;
+    for (int y = 0; y < FLOW_H; ++y) {
+        for (int x = 0; x < FLOW_W; ++x) {
+            size_t idx = (size_t)y * FLOW_W + (size_t)x;
+            if (w->blocked[idx]) {
+                w->smoke_tmp[idx] = 0.0f;
+                continue;
+            }
+            float cur = w->smoke[idx];
+            float acc = 0.0f;
+            int cnt = 0;
+            if (x > 0 && !w->blocked[idx - 1]) { acc += w->smoke[idx - 1]; cnt++; }
+            if (x + 1 < FLOW_W && !w->blocked[idx + 1]) { acc += w->smoke[idx + 1]; cnt++; }
+            if (y > 0 && !w->blocked[idx - FLOW_W]) { acc += w->smoke[idx - FLOW_W]; cnt++; }
+            if (y + 1 < FLOW_H && !w->blocked[idx + FLOW_W]) { acc += w->smoke[idx + FLOW_W]; cnt++; }
+            float nxt = cur + diff * (acc - (float)cnt * cur);
+            nxt *= decay;
+            if (nxt < 0.0f) nxt = 0.0f;
+            if (nxt > 1.0f) nxt = 1.0f;
+            w->smoke_tmp[idx] = nxt;
+        }
+    }
+    memcpy(w->smoke, w->smoke_tmp, sizeof(float) * FLOW_N);
+
+    if (w->dynamic_routing && (w->step_count % 40) == 0) {
+        w->cost_epoch++;
+    }
+}
+
+static void refresh_groups(World *w) {
+    for (int g = 0; g < GROUP_MAX; ++g) {
+        w->group_cx[g] = 0.0f;
+        w->group_cy[g] = 0.0f;
+        w->group_min_v[g] = 1e9f;
+        w->group_n[g] = 0;
+        w->group_exit[g] = -1;
+    }
+    Swarm *s = w->swarm;
+    for (size_t a = 0; a < s->count; ++a) {
+        int g = s->group_id[a];
+        if (g < 0 || g >= GROUP_MAX) continue;
+        if (s->state[a] != AGENT_ACTIVE) continue;
+        w->group_cx[g] += s->x[a];
+        w->group_cy[g] += s->y[a];
+        float v = s->v0[a] > 0.0f ? s->v0[a] : 40.0f;
+        if (v < w->group_min_v[g]) w->group_min_v[g] = v;
+        w->group_n[g]++;
+    }
+    for (int g = 0; g < GROUP_MAX; ++g) {
+        if (w->group_n[g] > 0) {
+            w->group_cx[g] /= (float)w->group_n[g];
+            w->group_cy[g] /= (float)w->group_n[g];
+        }
+    }
+}
+
+static void tick_exits_and_routing(World *w) {
+    if (w->exit_count <= 0) return;
+    if ((w->step_count % 25) != 0) return;
+    Swarm *s = w->swarm;
+    float S = w->px_per_meter > 0.1f ? w->px_per_meter : 1.0f;
+    float q_rad2 = (3.5f * S) * (3.5f * S);
+
+    /* Measure queue and smoke around each exit */
+    FlowField *efields[EXIT_MAX];
+    for (int e = 0; e < w->exit_count; ++e) {
+        w->exits[e].queue = 0;
+        w->exits[e].smoke_level = world_smoke_at_pos(w, w->exits[e].x, w->exits[e].y);
+        /* Also sample slightly inward from exit */
+        float ex = w->exits[e].x;
+        float ey = w->exits[e].y;
+        float sm = w->exits[e].smoke_level;
+        float offs[4][2] = {{-24.0f, 0.0f}, {24.0f, 0.0f}, {0.0f, -24.0f}, {0.0f, 24.0f}};
+        for (int k = 0; k < 4; ++k) {
+            float v = world_smoke_at_pos(w, ex + offs[k][0], ey + offs[k][1]);
+            if (v > sm) sm = v;
+        }
+        w->exits[e].smoke_level = sm;
+        efields[e] = flow_for_goal(w, ex, ey);
+    }
+    for (size_t a = 0; a < s->count; ++a) {
+        if (s->state[a] != AGENT_ACTIVE) continue;
+        for (int e = 0; e < w->exit_count; ++e) {
+            float dx = s->x[a] - w->exits[e].x;
+            float dy = s->y[a] - w->exits[e].y;
+            if (dx * dx + dy * dy <= q_rad2) w->exits[e].queue++;
+        }
+    }
+
+    if (!w->dynamic_routing) {
+        /* Static mode: everyone sticks to exit 0 (or initial exit) */
+        for (size_t a = 0; a < s->count; ++a) {
+            if (s->exit_choice[a] < 0) s->exit_choice[a] = 0;
+        }
+        return;
+    }
+
+    for (size_t a = 0; a < s->count; ++a) {
+        if (s->state[a] != AGENT_ACTIVE) continue;
+        int cur = s->exit_choice[a];
+        float cur_cost = 1e18f;
+        int best_e = cur >= 0 && cur < w->exit_count ? cur : 0;
+        float best_cost = 1e18f;
+
+        for (int e = 0; e < w->exit_count; ++e) {
+            if (!w->exits[e].open) continue;
+            float fdx, fdy, fd_px;
+            flow_sample(w, efields[e], s->x[a], s->y[a], &fdx, &fdy, &fd_px);
+            float dist_m = fd_px / S;
+            /* Unfamiliar agents initially prefer primary exit 0 unless smoke/queue is obvious */
+            float fam_pen = (e > 0) ? (1.0f - s->familiarity[a]) * 5.0f : 0.0f;
+            float cost = dist_m + 0.40f * (float)w->exits[e].queue + 35.0f * w->exits[e].smoke_level + fam_pen;
+            if (e == cur) cur_cost = cost;
+            if (cost < best_cost) {
+                best_cost = cost;
+                best_e = e;
+            }
+        }
+        /* Hysteresis: switch only if current exit is invalid/smoky or new exit is >15% better */
+        if (cur < 0 || cur >= w->exit_count || !w->exits[cur].open ||
+            w->exits[cur].smoke_level > 0.25f || best_cost < cur_cost * 0.85f) {
+            s->exit_choice[a] = (int8_t)best_e;
+        }
+    }
+
+    /* Social groups align on a shared exit choice so families don't split */
+    for (int g = 0; g < GROUP_MAX; ++g) {
+        if (w->group_n[g] < 2) continue;
+        int votes[EXIT_MAX];
+        memset(votes, 0, sizeof(votes));
+        for (size_t a = 0; a < s->count; ++a) {
+            if (s->group_id[a] != g || s->state[a] != AGENT_ACTIVE) continue;
+            int e = s->exit_choice[a];
+            if (e >= 0 && e < w->exit_count) votes[e]++;
+        }
+        int win = 0;
+        for (int e = 1; e < w->exit_count; ++e) {
+            if (votes[e] > votes[win]) win = e;
+        }
+        w->group_exit[g] = win;
+    }
+    for (size_t a = 0; a < s->count; ++a) {
+        int g = s->group_id[a];
+        if (g >= 0 && g < GROUP_MAX && w->group_exit[g] >= 0) {
+            s->exit_choice[a] = (int8_t)w->group_exit[g];
+        }
+    }
+}
+
+static void tick_panic_contagion(World *w) {
+    if (!w->panic_contagion) return;
+    Swarm *s = w->swarm;
+    float S = w->px_per_meter > 0.1f ? w->px_per_meter : 1.0f;
+    float r_cont = 4.0f * S;
+    float r_cont2 = r_cont * r_cont;
+    int rings = (int)ceilf(r_cont / w->hashgrid->cell_dim);
+    if (rings < 1) rings = 1;
+    if (rings > 4) rings = 4;
+
+    for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+        if (s->state[a] == AGENT_FALLEN || s->state[a] == AGENT_DEAD) continue;
+        float p = s->panic[a];
+        float sm = world_smoke_at_pos(w, s->x[a], s->y[a]);
+        float pr = w->pressure ? w->pressure[a] : 0.0f;
+
+        float dp = 0.0f;
+        /* Hazard & crush stress drive panic up (higher tolerance for tight combat formations) */
+        if (sm > 0.05f) dp += 0.90f * sm;
+        float pr_thresh = w->combat_enabled ? 1300.0f : 300.0f;
+        if (pr > pr_thresh) {
+            float pr_n = fminf(1.0f, (pr - pr_thresh) / 1400.0f);
+            dp += 0.50f * pr_n;
+        }
+
+        /* Contagion from visible panicked or routing neighbors (same faction in combat mode) */
+        int32_t cx = cell_coord(w->hashgrid->cell_dim, s->x[a]);
+        int32_t cy = cell_coord(w->hashgrid->cell_dim, s->y[a]);
+        float nb_max = 0.0f;
+        int nb_high = 0;
+        int nb_routing = 0;
+        int nb_steady = 0;
+        for (int oy = -rings; oy <= rings; ++oy) {
+            for (int ox = -rings; ox <= rings; ++ox) {
+                HashCell *cell = hashgrid_find(w->hashgrid, cx + ox, cy + oy);
+                if (!cell) continue;
+                for (size_t k = 0; k < cell->count; ++k) {
+                    size_t b = cell->indices[k];
+                    if (b == a || s->state[b] == AGENT_DEAD) continue;
+                    if (w->combat_enabled && s->faction[a] != 0 && s->faction[b] != s->faction[a]) continue;
+                    float dx = s->x[b] - s->x[a];
+                    float dy = s->y[b] - s->y[a];
+                    if (dx * dx + dy * dy > r_cont2) continue;
+                    if (w->fov_occlusion && !walls_los_clear(w->walls, s->x[a], s->y[a], s->x[b], s->y[b])) {
+                        continue;
+                    }
+                    if (s->state[b] == AGENT_ROUTING) nb_routing++;
+                    else if (s->state[b] == AGENT_ACTIVE && s->panic[b] < 0.35f) nb_steady++;
+                    if (s->panic[b] > p + 0.05f) {
+                        if (s->panic[b] > nb_max) nb_max = s->panic[b];
+                        nb_high++;
+                    }
+                }
+            }
+        }
+        if (nb_routing > 0) dp += 0.95f * fminf(1.0f, (float)nb_routing * 0.28f) * (1.0f - p);
+        if (nb_high > 0) dp += 0.55f * (nb_max - p);
+        else if (sm < 0.05f && pr < pr_thresh) dp -= 0.08f; /* calm decay */
+        if (w->combat_enabled && nb_steady >= 3 && nb_routing == 0) dp -= 0.07f;
+
+        p += dp * PHYSICS_DT;
+        if (p < 0.0f) p = 0.0f;
+        if (p > 1.0f) p = 1.0f;
+        s->panic[a] = p;
+
+        /* Morale break & rally transitions in combat mode */
+        if (w->combat_enabled) {
+            if (s->state[a] == AGENT_ACTIVE && p >= 0.80f) {
+                s->state[a] = AGENT_ROUTING;
+            } else if (s->state[a] == AGENT_ROUTING && p < 0.40f && nb_routing == 0) {
+                s->state[a] = AGENT_ACTIVE;
+            }
+        }
+    }
+}
+
+void world_enable_combat(World *w, int enabled) {
+    if (w) w->combat_enabled = enabled ? 1 : 0;
+}
+
+int world_combat_enabled(const World *w) {
+    return w ? w->combat_enabled : 0;
+}
+
+void mob_set_faction(World *w, MobId id, uint8_t faction) {
+    Mob *m = mob_ptr(w, id);
+    if (!m) return;
+    m->faction = faction;
+    Swarm *s = w->swarm;
+    for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+        if (w->agent_mob[a] == id) s->faction[a] = faction;
+    }
+}
+
+void mob_set_retreat(World *w, MobId id, Vec2 pt) {
+    Mob *m = mob_ptr(w, id);
+    if (!m) return;
+    m->has_retreat = 1;
+    m->retreat_x = pt.x;
+    m->retreat_y = pt.y;
+}
+
+void mob_set_formation(World *w, MobId id, Vec2 anchor, float facing_rad, int cols, float spacing_m) {
+    Mob *m = mob_ptr(w, id);
+    if (!m) return;
+    m->mode = MODE_FORMATION;
+    m->form_x = anchor.x;
+    m->form_y = anchor.y;
+    m->form_theta = facing_rad;
+    m->form_cols = cols > 0 ? cols : 10;
+    m->form_spacing_m = spacing_m > 0.35f ? spacing_m : 0.75f;
+}
+
+void world_faction_stats(const World *w, uint8_t faction, int *active, int *routing, int *dead) {
+    int ac = 0, rt = 0, dd = 0;
+    if (w && w->swarm) {
+        const Swarm *s = w->swarm;
+        for (size_t a = 0; a < s->count; ++a) {
+            if (s->faction[a] != faction) continue;
+            if (s->state[a] == AGENT_DEAD) dd++;
+            else if (s->state[a] == AGENT_ROUTING) rt++;
+            else ac++;
+        }
+    }
+    if (active) *active = ac;
+    if (routing) *routing = rt;
+    if (dead) *dead = dd;
+}
+
+static void refresh_formations(World *w) {
+    if (!w->has_slot || !w->slot_x || !w->slot_y) return;
+    Swarm *s = w->swarm;
+    for (size_t a = 0; a < s->count && a < w->map_cap; ++a) w->has_slot[a] = 0;
+    float S = w->px_per_meter > 0.1f ? w->px_per_meter : 25.0f;
+
+    for (int id = 0; id < MOB_MAX; ++id) {
+        Mob *m = &w->mobs[id];
+        if (!m->alive || m->mode != MODE_FORMATION) continue;
+        float fx = cosf(m->form_theta);
+        float fy = sinf(m->form_theta);
+        float rx = -fy; /* right vector perpendicular to facing */
+        float ry = fx;
+        float sp = m->form_spacing_m * S;
+        int cols = m->form_cols > 0 ? m->form_cols : 10;
+        int slot_idx = 0;
+        for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+            if (w->agent_mob[a] != id || s->state[a] != AGENT_ACTIVE) continue;
+            int row = slot_idx / cols;
+            int col = slot_idx % cols;
+            float lateral = ((float)col - 0.5f * (float)(cols - 1)) * sp;
+            float depth = -(float)row * sp * 0.92f;
+            w->slot_x[a] = m->form_x + rx * lateral + fx * depth;
+            w->slot_y[a] = m->form_y + ry * lateral + fy * depth;
+            w->has_slot[a] = 1;
+            slot_idx++;
+        }
+    }
+}
+
+static void tick_combat(World *w) {
+    if (!w->combat_enabled) return;
+    Swarm *s = w->swarm;
+    float S = w->px_per_meter > 0.1f ? w->px_per_meter : 25.0f;
+
+    /* Tick attack cooldowns every step */
+    for (size_t a = 0; a < s->count; ++a) {
+        if (s->attack_cd[a] > 0.0f) s->attack_cd[a] = fmaxf(0.0f, s->attack_cd[a] - PHYSICS_DT);
+    }
+    if ((w->step_count % 10) != 0) return; /* 10 Hz melee resolution */
+
+    float reach_extra = 0.68f * S;
+    float shock_r2 = (4.8f * S) * (4.8f * S);
+
+    for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+        if (s->state[a] != AGENT_ACTIVE || s->faction[a] == 0 || s->attack_cd[a] > 0.0f) continue;
+        Mob *ma = mob_ptr(w, w->agent_mob[a]);
+        float afx = cosf(s->theta[a]);
+        float afy = sinf(s->theta[a]);
+        int32_t cx = cell_coord(w->hashgrid->cell_dim, s->x[a]);
+        int32_t cy = cell_coord(w->hashgrid->cell_dim, s->y[a]);
+        size_t best_b = s->count;
+        float best_d2 = 1e18f;
+
+        for (int oy = -1; oy <= 1; ++oy) {
+            for (int ox = -1; ox <= 1; ++ox) {
+                HashCell *cell = hashgrid_find(w->hashgrid, cx + ox, cy + oy);
+                if (!cell) continue;
+                for (size_t n = 0; n < cell->count; ++n) {
+                    size_t b = cell->indices[n];
+                    if (b == a || s->state[b] == AGENT_DEAD) continue;
+                    if (s->faction[b] == 0 || s->faction[b] == s->faction[a]) continue;
+                    float dx = s->x[b] - s->x[a];
+                    float dy = s->y[b] - s->y[a];
+                    float d2 = dx * dx + dy * dy;
+                    float reach = s->r[a] + s->r[b] + reach_extra;
+                    if (d2 <= reach * reach && d2 < best_d2) {
+                        /* Formation soldiers engage targets in their forward hemisphere */
+                        if (ma && ma->mode == MODE_FORMATION && (dx * afx + dy * afy) < -0.15f * sqrtf(d2)) {
+                            continue;
+                        }
+                        best_d2 = d2;
+                        best_b = b;
+                    }
+                }
+            }
+        }
+        if (best_b >= s->count) continue;
+        size_t b = best_b;
+        if (!walls_los_clear(w->walls, s->x[a], s->y[a], s->x[b], s->y[b])) continue;
+
+        float dx = s->x[b] - s->x[a];
+        float dy = s->y[b] - s->y[a];
+        float d = sqrtf(best_d2);
+        if (d < 1e-4f) continue;
+        float nx = dx / d;
+        float ny = dy / d;
+
+        /* Face enemy during melee (formation soldiers hold their formation facing) */
+        if (!ma || ma->mode != MODE_FORMATION) {
+            s->theta[a] = atan2f(ny, nx);
+        }
+
+        /* Flank / Rear facing multiplier & shield-wall frontal block on defender b */
+        Mob *mb = (b < w->map_cap) ? mob_ptr(w, w->agent_mob[b]) : NULL;
+        float bfx = cosf(s->theta[b]);
+        float bfy = sinf(s->theta[b]);
+        float facing_dot = (-nx) * bfx + (-ny) * bfy; /* +1 = hit from b's front, -1 = hit from rear */
+        float arc_mult = 1.0f;
+        float morale_shock = 0.09f;
+        if (facing_dot < -0.25f) {
+            arc_mult = 2.65f; /* rear attack */
+            morale_shock = 0.38f;
+        } else if (facing_dot < 0.35f) {
+            arc_mult = 1.85f; /* flank attack */
+            morale_shock = 0.24f;
+        } else if (mb && mb->mode == MODE_FORMATION && s->state[b] == AGENT_ACTIVE) {
+            arc_mult = 0.62f; /* braced shield-wall frontal block */
+            morale_shock = 0.04f;
+        }
+
+        /* Continuous 2.5D high-ground advantage from elevation delta dz */
+        float dz = s->z[a] - s->z[b];
+        float elev_mult = 1.0f + fmaxf(-0.35f, fminf(0.55f, dz * 2.2f));
+
+        /* Charge momentum bonus */
+        float v_close = ((s->vx[a] - s->vx[b]) * nx + (s->vy[a] - s->vy[b]) * ny) / S;
+        float charge_bonus = v_close > 0.8f ? fminf(18.0f, (v_close - 0.8f) * 8.0f) : 0.0f;
+
+        float base_dmg = (22.0f + world_randf(w) * 10.0f) * (0.65f + 0.35f * s->stamina[a]);
+        float dmg = (base_dmg + charge_bonus) * arc_mult * elev_mult;
+        s->hp[b] -= dmg;
+        s->stamina[a] = fmaxf(0.15f, s->stamina[a] - 0.025f);
+        s->attack_cd[a] = 0.50f + world_randf(w) * 0.20f;
+
+        /* Physical knockback impulse */
+        float kb = (0.15f + 0.20f * (charge_bonus / 18.0f)) * S * (s->mass[a] / fmaxf(30.0f, s->mass[b]));
+        s->vx[b] += nx * kb;
+        s->vy[b] += ny * kb;
+
+        /* Morale shock to defender */
+        s->panic[b] = fminf(1.0f, s->panic[b] + morale_shock * elev_mult);
+
+        if (s->hp[b] <= 0.0f) {
+            s->hp[b] = 0.0f;
+            s->state[b] = AGENT_DEAD;
+            s->vx[b] = 0.0f;
+            s->vy[b] = 0.0f;
+            /* Witnessing a comrade fall shocks nearby friendlies of b */
+            int32_t bcx = cell_coord(w->hashgrid->cell_dim, s->x[b]);
+            int32_t bcy = cell_coord(w->hashgrid->cell_dim, s->y[b]);
+            for (int oy = -2; oy <= 2; ++oy) {
+                for (int ox = -2; ox <= 2; ++ox) {
+                    HashCell *cell = hashgrid_find(w->hashgrid, bcx + ox, bcy + oy);
+                    if (!cell) continue;
+                    for (size_t k = 0; k < cell->count; ++k) {
+                        size_t ally = cell->indices[k];
+                        if (ally == b || s->state[ally] == AGENT_DEAD) continue;
+                        if (s->faction[ally] != s->faction[b]) continue;
+                        float adx = s->x[ally] - s->x[b];
+                        float ady = s->y[ally] - s->y[b];
+                        if (adx * adx + ady * ady <= shock_r2) {
+                            s->panic[ally] = fminf(1.0f, s->panic[ally] + 0.16f);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 void world_step(World *w) {
     if (!w || !ensure_maps(w)) return;
     clock_t t0 = clock();
+    w->sim_time += PHYSICS_DT;
+    w->step_count++;
     refresh_centroids(w);
     tick_mob_timers(w);
+    if (w->evac_physics) {
+        tick_smoke(w);
+        refresh_groups(w);
+        refresh_formations(w);
+        tick_exits_and_routing(w);
+    }
     Swarm *s = w->swarm;
     for (size_t a = 0; a < s->count; ++a) {
         w->desx[a] = 0.0f;
         w->desy[a] = 0.0f;
         w->spd[a] = 0.0f;
         if (a >= w->map_cap) continue;
+        if (s->state[a] != AGENT_ACTIVE && s->state[a] != AGENT_ROUTING) continue;
         Mob *m = mob_ptr(w, w->agent_mob[a]);
         if (!m) continue;
         Steer st;
@@ -1586,19 +3147,62 @@ void world_step(World *w) {
             w->desx[a] = st.x / len;
             w->desy[a] = st.y / len;
         }
-        float speed = m->params.v0;
+        float speed = (s->v0[a] > 0.0f) ? s->v0[a] : m->params.v0;
         float p = m->params.panic;
-        speed *= (1.0f - p) + p * 1.8f;
+        if (!w->evac_physics) {
+            speed *= (1.0f - p) + p * 1.8f;
+        } else {
+            if (s->state[a] == AGENT_ROUTING) {
+                speed *= 1.28f; /* routing sprint */
+            } else if (w->panic_contagion && !w->combat_enabled) {
+                speed *= 1.0f + 0.45f * s->panic[a];
+            }
+            if (w->smoke_enabled) {
+                /* Jin's smoke visibility-speed reduction */
+                float sm = world_smoke_at_pos(w, s->x[a], s->y[a]);
+                speed *= (1.0f - 0.55f * fminf(1.0f, sm));
+            }
+            if (w->terrain_enabled && w->height) {
+                /* Tobler's hiking speed + horizontal slope projection cos(theta) */
+                float gx = 0.0f, gy = 0.0f;
+                world_sample_terrain(w, s->x[a], s->y[a], NULL, &gx, &gy);
+                float g2 = gx * gx + gy * gy;
+                float s_par = w->desx[a] * gx + w->desy[a] * gy;
+                float tobler = expf(-3.2f * fabsf(s_par + 0.05f));
+                if (tobler < 0.25f) tobler = 0.25f;
+                if (tobler > 1.15f) tobler = 1.15f;
+                float cos_t = 1.0f / sqrtf(1.0f + g2);
+                speed *= tobler * cos_t;
+            }
+            /* Group speed matching: stay near slowest member when ahead of group */
+            int gid = s->group_id[a];
+            if (gid >= 0 && gid < GROUP_MAX && w->group_n[gid] > 1) {
+                float cap_v = w->group_min_v[gid] * 1.18f;
+                if (w->panic_contagion && !w->combat_enabled) cap_v *= 1.0f + 0.45f * s->panic[a];
+                if (speed > cap_v) speed = cap_v;
+            }
+        }
         if (m->mode == MODE_HOLD || m->mode == MODE_STOP) speed = 0.0f;
-        if (goal_dist >= 0.0f) {
+        if (goal_dist >= 0.0f && s->state[a] != AGENT_ROUTING) {
             float stop_r = m->stop_radius < 0.0f ? STOP_RADIUS : m->stop_radius;
             float slow_r = m->slow_radius < 0.0f ? SLOW_RADIUS : m->slow_radius;
+            if (m->mode == MODE_FORMATION) {
+                float S = w->px_per_meter > 0.1f ? w->px_per_meter : 25.0f;
+                stop_r = 0.25f * S;
+                slow_r = 1.5f * S;
+            }
             if (stop_r > 0.0f && goal_dist <= stop_r) speed = 0.0f;
             else if (slow_r > 0.0f && goal_dist < slow_r) speed *= goal_dist / slow_r;
         }
         w->spd[a] = speed;
     }
     rebuild_hash(w);
+    if (w->evac_physics) {
+        tick_pre_evac(w);
+        tick_combat(w);
+        tick_panic_contagion(w);
+        compute_ttc_forces(w);
+    }
     if (w->pressure) {
         for (size_t a = 0; a < s->count && a < w->map_cap; ++a) w->pressure[a] = 0.0f;
     }
@@ -1606,6 +3210,14 @@ void world_step(World *w) {
     for (size_t a = 0; a < s->count; ++a) {
         w->desx[a] *= w->spd[a];
         w->desy[a] *= w->spd[a];
+    }
+
+    if (w->evac_physics) {
+        step_evac_physics(w);
+        rebuild_hash(w);
+        if (!w->skip_metrics) measure_overlap(w);
+        w->last_step_ms = 1000.0 * (double)(clock() - t0) / (double)CLOCKS_PER_SEC;
+        return;
     }
 
     const float cutoff = CELL_DIM;
