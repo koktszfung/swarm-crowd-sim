@@ -109,6 +109,7 @@ static void build_evac_smoke(World *w, Scenario *sc, uint32_t seed);
 static void build_evac_terrain(World *w, Scenario *sc, uint32_t seed);
 static void build_war_ridge(World *w, Scenario *sc, uint32_t seed);
 static void build_war_king(World *w, Scenario *sc, uint32_t seed);
+static void build_war_cannae(World *w, Scenario *sc, uint32_t seed);
 static void step_metrics(Scenario *sc, World *w, int step);
 static void set_copy(Scenario *sc, const char *title, const char *caption);
 
@@ -371,6 +372,8 @@ Scenario *scenario_begin(World *world, const char *name, uint32_t seed) {
         build_war_ridge(world, sc, seed);
     } else if (name_is(name, "war_king")) {
         build_war_king(world, sc, seed);
+    } else if (name_is(name, "war_cannae")) {
+        build_war_cannae(world, sc, seed);
     } else {
         fprintf(stderr, "Unknown scenario '%s'\n", name);
         free(sc);
@@ -889,6 +892,16 @@ void scenario_report(const Scenario *sc, const World *w, FILE *fp) {
                 "RESULT war_king wedge=%d king_captured=%d king_cap=%.2f blue_ldr=%d red_ldr=%d blue_active=%d blue_routing=%d blue_dead=%d red_active=%d red_routing=%d red_dead=%d crossings=%u nan=%u hash=%llu\n",
                 env_int("SWARM_WEDGE", 1), world_king_captured(w, 1), world_king_capture(w, 1),
                 world_leaders_alive(w, 1), world_leaders_alive(w, 2),
+                b_act, b_rt, b_dead, r_act, r_rt, r_dead,
+                world_wall_crossings(w), world_nan_events(w), (unsigned long long)hash);
+    } else if (strcmp(sc->name, "war_cannae") == 0) {
+        int b_act = 0, b_rt = 0, b_dead = 0;
+        int r_act = 0, r_rt = 0, r_dead = 0;
+        world_faction_stats(w, 1, &b_act, &b_rt, &b_dead);
+        world_faction_stats(w, 2, &r_act, &r_rt, &r_dead);
+        fprintf(fp,
+                "RESULT war_cannae n=%zu king_captured=%d blue_active=%d blue_routing=%d blue_dead=%d red_active=%d red_routing=%d red_dead=%d crossings=%u nan=%u hash=%llu\n",
+                world_swarm((World *)w)->count, world_king_captured(w, 2),
                 b_act, b_rt, b_dead, r_act, r_rt, r_dead,
                 world_wall_crossings(w), world_nan_events(w), (unsigned long long)hash);
     } else {
@@ -1530,6 +1543,140 @@ static void build_war_king(World *w, Scenario *sc, uint32_t seed) {
     sc->crowd0 = (int)sw->count;
 }
 
+static void build_war_cannae(World *w, Scenario *sc, uint32_t seed) {
+    world_set_gravity(w, 0.0f);
+    int total_n = env_int("SWARM_N", 2000);
+    if (total_n < 200) total_n = 200;
+    float S = (total_n > 3000) ? 8.5f : 11.5f; /* 800x600 = 70x52 m (2k) or 94x70 m (5k) */
+
+    char title[80];
+    snprintf(title, sizeof(title), "War W2: Battle of Cannae (%d Soldiers)", total_n);
+    set_copy(sc, title,
+             "Hannibal's Blue wings envelop Rome's dense Red center and close the rear pincer.");
+
+    world_set_evac_physics(w, 1, 3, S);
+    world_set_contact(w, 1.1e5f, 2400.0f, 0.55f, 2.0e5f);
+    world_set_wall_social(w, 300.0f, 0.07f);
+    world_set_ttc(w, 1, 1.4f, 2.5f, 2.2f);
+    world_set_fov(w, 100.0f, 1);
+    world_set_panic_contagion(w, 1);
+    world_enable_combat(w, 1);
+    world_enable_terrain(w, 1, 0.72f, 0.90f);
+
+    /* Shallow valley plain with gentle 1.3 m rises on North & South flanks */
+    int fw = world_flow_width();
+    int fh = world_flow_height();
+    for (int cy = 0; cy < fh; ++cy) {
+        for (int cx = 0; cx < fw; ++cx) {
+            float dy = ((float)cy - 37.5f) / 37.5f;
+            float z = 1.35f * dy * dy;
+            world_set_height(w, cx, cy, z);
+        }
+    }
+
+    int half = total_n / 2;
+    int rome_n = half - 25;
+    int carth_center = (int)(half * 0.42f);
+    int carth_wing = (half - carth_center - 2) / 2;
+
+    /* Red (Rome): dense deep center legion advancing East + Consul (ROLE_KING) with Praetorian ring */
+    MobParams rome_p = params_of(2.35f * S, 0.45f, 0.22f * S, 0.24f * S,
+                                 2.2f * S, 0.06f * S, 0.0f, 1.0f, 0.0f, 0xD1495Bu);
+    MobId rome = mob_create(w, rome_p);
+    mob_spawn_rect(w, rome, (size_t)rome_n, region_rect(125.0f, 185.0f, 205.0f, 230.0f), seed + 11u);
+    mob_assign_masses(w, rome, 76.0f, 90.0f);
+    mob_set_faction(w, rome, 2);
+    mob_set_goal(w, rome, vec2(495.0f, 300.0f));
+    mob_set_approach(w, rome, 32.0f, 80.0f);
+    mob_set_retreat(w, rome, vec2(35.0f, 300.0f));
+
+    MobParams consul_p = rome_p;
+    consul_p.v0 = 1.8f * S;
+    consul_p.colour = 0x991B1Bu;
+    MobId consul_mob = mob_create(w, consul_p);
+    world_place_in_mob(w, consul_mob, 0.30f * S, 118.0f, 300.0f);
+    int consul = first_agent(w, consul_mob);
+    mob_set_faction(w, consul_mob, 2);
+    if (consul >= 0) world_set_agent_role(w, (size_t)consul, ROLE_KING, 260.0f, 95.0f, 0.30f * S);
+    mob_set_goal(w, consul_mob, vec2(250.0f, 300.0f));
+    mob_set_approach(w, consul_mob, 12.0f, 32.0f);
+    mob_set_retreat(w, consul_mob, vec2(40.0f, 300.0f));
+
+    MobParams praet_p = rome_p;
+    praet_p.colour = 0xEF4444u;
+    MobId praet = mob_create(w, praet_p);
+    mob_spawn_disc(w, praet, 24, region_disc(118.0f, 300.0f, 34.0f), seed + 19u);
+    mob_assign_masses(w, praet, 86.0f, 98.0f);
+    mob_set_faction(w, praet, 2);
+    mob_set_formation(w, praet, vec2(118.0f, 300.0f), 0.0f, 12, 0.68f);
+    mob_set_formation_shape(w, praet, FORM_RING, consul, 0.0f);
+    mob_set_retreat(w, praet, vec2(35.0f, 300.0f));
+
+    /* Blue (Carthage): yielding center line + North & South African heavy pincer wings */
+    MobParams blue_p = params_of(2.1f * S, 0.45f, 0.22f * S, 0.24f * S,
+                                 2.2f * S, 0.06f * S, 0.0f, 1.0f, 0.0f, 0x2B59C3u);
+    MobId c_mid = mob_create(w, blue_p);
+    mob_spawn_rect(w, c_mid, (size_t)carth_center, region_rect(445.0f, 200.0f, 120.0f, 200.0f), seed + 31u);
+    mob_assign_masses(w, c_mid, 76.0f, 90.0f);
+    mob_set_faction(w, c_mid, 1);
+    mob_set_formation(w, c_mid, vec2(455.0f, 300.0f), 3.14159265f, 32, 0.64f);
+    mob_set_retreat(w, c_mid, vec2(760.0f, 300.0f));
+
+    /* North Pincer Wing + General */
+    MobParams wing_p = blue_p;
+    wing_p.v0 = 2.95f * S;
+    wing_p.colour = 0x1D4ED8u;
+    MobId n_gen_mob = mob_create(w, wing_p);
+    world_place_in_mob(w, n_gen_mob, 0.30f * S, 465.0f, 125.0f);
+    int n_gen = first_agent(w, n_gen_mob);
+    mob_set_faction(w, n_gen_mob, 1);
+    if (n_gen >= 0) world_set_agent_role(w, (size_t)n_gen, ROLE_LEADER, 420.0f, 120.0f, 0.30f * S);
+    Vec2 n_wps[3] = { vec2(320.0f, 110.0f), vec2(215.0f, 185.0f), vec2(290.0f, 295.0f) };
+    mob_set_waypoints(w, n_gen_mob, n_wps, 3, 0);
+    mob_set_target_king(w, n_gen_mob, 2);
+    mob_set_approach(w, n_gen_mob, 14.0f, 35.0f);
+    mob_set_retreat(w, n_gen_mob, vec2(760.0f, 120.0f));
+
+    MobId n_wing = mob_create(w, wing_p);
+    mob_spawn_rect(w, n_wing, (size_t)carth_wing, region_rect(470.0f, 70.0f, 165.0f, 115.0f), seed + 41u);
+    mob_assign_masses(w, n_wing, 82.0f, 96.0f);
+    mob_set_faction(w, n_wing, 1);
+    mob_set_waypoints(w, n_wing, n_wps, 3, 0);
+    mob_set_target_king(w, n_wing, 2);
+    mob_set_approach(w, n_wing, 26.0f, 65.0f);
+    mob_set_retreat(w, n_wing, vec2(760.0f, 120.0f));
+
+    /* South Pincer Wing + General */
+    MobId s_gen_mob = mob_create(w, wing_p);
+    world_place_in_mob(w, s_gen_mob, 0.30f * S, 465.0f, 475.0f);
+    int s_gen = first_agent(w, s_gen_mob);
+    mob_set_faction(w, s_gen_mob, 1);
+    if (s_gen >= 0) world_set_agent_role(w, (size_t)s_gen, ROLE_LEADER, 420.0f, 120.0f, 0.30f * S);
+    Vec2 s_wps[3] = { vec2(320.0f, 490.0f), vec2(215.0f, 415.0f), vec2(290.0f, 305.0f) };
+    mob_set_waypoints(w, s_gen_mob, s_wps, 3, 0);
+    mob_set_target_king(w, s_gen_mob, 2);
+    mob_set_approach(w, s_gen_mob, 14.0f, 35.0f);
+    mob_set_retreat(w, s_gen_mob, vec2(760.0f, 480.0f));
+
+    MobId s_wing = mob_create(w, wing_p);
+    mob_spawn_rect(w, s_wing, (size_t)carth_wing, region_rect(470.0f, 415.0f, 165.0f, 115.0f), seed + 53u);
+    mob_assign_masses(w, s_wing, 82.0f, 96.0f);
+    mob_set_faction(w, s_wing, 1);
+    mob_set_waypoints(w, s_wing, s_wps, 3, 0);
+    mob_set_target_king(w, s_wing, 2);
+    mob_set_approach(w, s_wing, 26.0f, 65.0f);
+    mob_set_retreat(w, s_wing, vec2(760.0f, 480.0f));
+
+    Swarm *sw = world_swarm(w);
+    for (size_t i = 0; i < sw->count; ++i) {
+        float zg = 0.0f;
+        world_sample_terrain(w, sw->x[i], sw->y[i], &zg, NULL, NULL);
+        sw->z[i] = zg;
+        sw->theta[i] = (sw->faction[i] == 1) ? 3.14159265f : 0.0f;
+    }
+    sc->crowd0 = (int)sw->count;
+}
+
 static void build_make_way(World *w, Scenario *sc, uint32_t seed) {
     world_set_gravity(w, 0.0f);
     set_copy(sc, "make way", "The downstream strip thins and the home strip fills after the runner passes.");
@@ -2096,7 +2243,7 @@ static void step_metrics(Scenario *sc, World *w, int step) {
             float pct = sc->crowd0 > 0 ? 100.0f * (float)sc->exited / (float)sc->crowd0 : 0.0f;
             sc->spark[sc->spark_n++] = pct;
         }
-    } else if (name_is(sc->name, "war_ridge") || name_is(sc->name, "war_king")) {
+    } else if (name_is(sc->name, "war_ridge") || name_is(sc->name, "war_king") || name_is(sc->name, "war_cannae")) {
         int b_act = 0, b_rt = 0, b_dead = 0;
         int r_act = 0, r_rt = 0, r_dead = 0;
         world_faction_stats(w, 1, &b_act, &b_rt, &b_dead);
@@ -2134,7 +2281,7 @@ void scenario_hud(const Scenario *sc, SceneHud *hud) {
         snprintf(hud->b_label, sizeof(hud->b_label), "cliff falls");
         hud->a = (float)sc->exited;
         hud->b = sc->ahead;
-    } else if (name_is(sc->name, "war_ridge") || name_is(sc->name, "war_king")) {
+    } else if (name_is(sc->name, "war_ridge") || name_is(sc->name, "war_king") || name_is(sc->name, "war_cannae")) {
         snprintf(hud->a_label, sizeof(hud->a_label), "Blue");
         snprintf(hud->b_label, sizeof(hud->b_label), "Red");
         hud->a = sc->ahead;

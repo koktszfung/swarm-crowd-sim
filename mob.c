@@ -5,6 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #define MOB_MAX 64
 #define FLOW_CELL 8.0f
@@ -13,6 +16,9 @@
 #define FLOW_N (FLOW_W * FLOW_H)
 #define FLOW_CACHE 6
 #define HEAP_MAX (FLOW_N * 8)
+#define CSR_MAX_W 80
+#define CSR_MAX_H 60
+#define CSR_MAX_N (CSR_MAX_W * CSR_MAX_H)
 
 #define MODE_NONE 0
 #define MODE_GOAL 1
@@ -222,6 +228,15 @@ struct World {
     uint8_t *arrived;
     int king_captured_faction;
     float king_capture_time;
+    /* Optimization (W2): flat CSR counting-sort spatial grid & 2-tier slow-force cache */
+    float csr_cell;
+    int csr_w, csr_h;
+    int csr_count[CSR_MAX_N];
+    int csr_start[CSR_MAX_N + 1];
+    int csr_write[CSR_MAX_N];
+    uint32_t *csr_agents;
+    float *slow_ax;
+    float *slow_ay;
 };
 
 static int mob_ok(const World *w, MobId id) {
@@ -297,6 +312,15 @@ static int ensure_maps(World *w) {
     uint8_t *ar = realloc(w->arrived, sizeof(uint8_t) * cap);
     if (!ar) return 0;
     w->arrived = ar;
+    uint32_t *ca = realloc(w->csr_agents, sizeof(uint32_t) * cap);
+    if (!ca) return 0;
+    w->csr_agents = ca;
+    float *sax = realloc(w->slow_ax, sizeof(float) * cap);
+    if (!sax) return 0;
+    w->slow_ax = sax;
+    float *say = realloc(w->slow_ay, sizeof(float) * cap);
+    if (!say) return 0;
+    w->slow_ay = say;
     for (size_t i = w->map_cap; i < cap; ++i) {
         w->agent_mob[i] = MOB_NONE;
         w->desx[i] = 0.0f;
@@ -309,6 +333,9 @@ static int ensure_maps(World *w) {
         w->slot_y[i] = 0.0f;
         w->has_slot[i] = 0;
         w->arrived[i] = 0;
+        w->csr_agents[i] = 0;
+        w->slow_ax[i] = 0.0f;
+        w->slow_ay[i] = 0.0f;
     }
     w->map_cap = cap;
     return 1;
@@ -410,6 +437,9 @@ void world_destroy(World *world) {
     free(world->slot_y);
     free(world->has_slot);
     free(world->arrived);
+    free(world->csr_agents);
+    free(world->slow_ax);
+    free(world->slow_ay);
     hashgrid_destroy(world->hashgrid);
     swarm_destroy(world->swarm);
     walls_destroy(world->walls);
@@ -1401,14 +1431,26 @@ static void prefer_direction(World *w, size_t a, Mob *m, Steer *st, float *goal_
             float enx = 0.0f, eny = 0.0f;
             int has_enemy = 0;
             float r_al2 = (2.8f * S) * (2.8f * S);
-            int32_t ccx = cell_coord(w->hashgrid->cell_dim, x);
-            int32_t ccy = cell_coord(w->hashgrid->cell_dim, y);
-            for (int oy = -2; oy <= 2; ++oy) {
-                for (int ox = -2; ox <= 2; ++ox) {
-                    HashCell *cell = hashgrid_find(w->hashgrid, ccx + ox, ccy + oy);
-                    if (!cell) continue;
-                    for (size_t k = 0; k < cell->count; ++k) {
-                        size_t b = cell->indices[k];
+            int cw = w->csr_w;
+            int ch = w->csr_h;
+            float inv_cell = 1.0f / (w->csr_cell > 1.0f ? w->csr_cell : 20.0f);
+            int rings = (int)ceilf(4.8f * S * inv_cell);
+            if (rings < 1) rings = 1;
+            if (rings > 4) rings = 4;
+            int cx = (int)(x * inv_cell);
+            int cy = (int)(y * inv_cell);
+            if (cx < 0) cx = 0; else if (cx >= cw) cx = cw - 1;
+            if (cy < 0) cy = 0; else if (cy >= ch) cy = ch - 1;
+            int y0 = cy - rings; if (y0 < 0) y0 = 0;
+            int y1 = cy + rings; if (y1 >= ch) y1 = ch - 1;
+            int x0 = cx - rings; if (x0 < 0) x0 = 0;
+            int x1 = cx + rings; if (x1 >= cw) x1 = cw - 1;
+            for (int gy_c = y0; gy_c <= y1; ++gy_c) {
+                int row = gy_c * cw;
+                for (int gx_c = x0; gx_c <= x1; ++gx_c) {
+                    int end = w->csr_start[row + gx_c + 1];
+                    for (int k = w->csr_start[row + gx_c]; k < end; ++k) {
+                        size_t b = (size_t)w->csr_agents[k];
                         if (b == a || s->state[b] != AGENT_ACTIVE) continue;
                         float dx = s->x[b] - x;
                         float dy = s->y[b] - y;
@@ -2152,6 +2194,9 @@ static void integrate_agent_evac(World *w, size_t a, float dt) {
                     s->state[a] = AGENT_FALLING;
                     s->z[a] = z0;
                     s->vz[a] = 0.0f;
+#ifdef _OPENMP
+                    #pragma omp atomic
+#endif
                     w->cliff_falls++;
                 }
             } else {
@@ -2225,6 +2270,9 @@ static void integrate_agent_evac(World *w, size_t a, float dt) {
     for (size_t k = 0; k < w->walls->count; ++k) {
         if (segments_cross(x0, y0, s->x[a], s->y[a],
                            w->walls->x1[k], w->walls->y1[k], w->walls->x2[k], w->walls->y2[k])) {
+#ifdef _OPENMP
+            #pragma omp atomic
+#endif
             w->crossings++;
         }
     }
@@ -2232,6 +2280,9 @@ static void integrate_agent_evac(World *w, size_t a, float dt) {
     s->ax[a] = 0.0f;
     s->ay[a] = 0.0f;
     if (s->x[a] < 0.0f || s->x[a] > (float)WIN_WIDTH || s->y[a] < 0.0f || s->y[a] > (float)WIN_HEIGHT) {
+#ifdef _OPENMP
+        #pragma omp atomic
+#endif
         w->escapes++;
     }
     if (s->x[a] - s->r[a] < 0.0f) { s->x[a] = s->r[a]; if (s->vx[a] < 0.0f) s->vx[a] = 0.0f; }
@@ -2312,27 +2363,7 @@ uint32_t world_pre_evac_count(const World *w) {
     return n;
 }
 
-static int agent_can_see(const World *w, size_t a, size_t b) {
-    const Swarm *s = w->swarm;
-    if (w->fov_cos > -0.999f) {
-        float dx = s->x[b] - s->x[a];
-        float dy = s->y[b] - s->y[a];
-        float d2 = dx * dx + dy * dy;
-        if (d2 > 1e-6f) {
-            float inv_d = 1.0f / sqrtf(d2);
-            float ct = cosf(s->theta[a]);
-            float st = sinf(s->theta[a]);
-            float dot = (dx * ct + dy * st) * inv_d;
-            if (dot < w->fov_cos) return 0;
-        }
-    }
-    if (w->fov_occlusion) {
-        if (!walls_los_clear(w->walls, s->x[a], s->y[a], s->x[b], s->y[b])) return 0;
-        if (w->terrain_enabled &&
-            !world_terrain_los_clear(w, s->x[a], s->y[a], 1.65f, s->x[b], s->y[b], 1.65f)) return 0;
-    }
-    return 1;
-}
+
 
 static void tick_pre_evac(World *w) {
     Swarm *s = w->swarm;
@@ -2385,48 +2416,180 @@ static void tick_pre_evac(World *w) {
     }
 }
 
+static void rebuild_csr(World *w) {
+    Swarm *s = w->swarm;
+    float S = w->px_per_meter > 0.1f ? w->px_per_meter : 25.0f;
+    float cell = fmaxf(10.0f, 0.85f * S);
+    int cw = (int)ceilf((float)WIN_WIDTH / cell);
+    int ch = (int)ceilf((float)WIN_HEIGHT / cell);
+    if (cw < 1) cw = 1;
+    if (ch < 1) ch = 1;
+    if (cw > CSR_MAX_W) { cw = CSR_MAX_W; cell = (float)WIN_WIDTH / (float)cw; }
+    if (ch > CSR_MAX_H) { ch = CSR_MAX_H; }
+    w->csr_cell = cell;
+    w->csr_w = cw;
+    w->csr_h = ch;
+    int cn = cw * ch;
+    memset(w->csr_count, 0, sizeof(int) * (size_t)cn);
+
+    float inv_cell = 1.0f / cell;
+    size_t n = s->count < w->map_cap ? s->count : w->map_cap;
+    for (size_t a = 0; a < n; ++a) {
+        if (s->state[a] == AGENT_DEAD || s->state[a] == AGENT_CAPTURED) continue;
+        int cx = (int)(s->x[a] * inv_cell);
+        int cy = (int)(s->y[a] * inv_cell);
+        if (cx < 0) cx = 0; else if (cx >= cw) cx = cw - 1;
+        if (cy < 0) cy = 0; else if (cy >= ch) cy = ch - 1;
+        w->csr_count[cy * cw + cx]++;
+    }
+    int sum = 0;
+    for (int i = 0; i < cn; ++i) {
+        w->csr_start[i] = sum;
+        w->csr_write[i] = sum;
+        sum += w->csr_count[i];
+    }
+    w->csr_start[cn] = sum;
+    for (size_t a = 0; a < n; ++a) {
+        if (s->state[a] == AGENT_DEAD || s->state[a] == AGENT_CAPTURED) continue;
+        int cx = (int)(s->x[a] * inv_cell);
+        int cy = (int)(s->y[a] * inv_cell);
+        if (cx < 0) cx = 0; else if (cx >= cw) cx = cw - 1;
+        if (cy < 0) cy = 0; else if (cy >= ch) cy = ch - 1;
+        int idx = cy * cw + cx;
+        w->csr_agents[w->csr_write[idx]++] = (uint32_t)a;
+    }
+}
+
+/* Lock-free gather-only Helbing contact force on agent a due to neighbor b.
+   Mathematically identical to repel_helbing's action on a1=a, allowing bit-for-bit
+   deterministic OpenMP parallelization with zero write races. */
+static float repel_helbing_on(const Swarm *s, size_t a, size_t b,
+                              float k, float c, float mu, float kappa, float dt,
+                              float *ax_out, float *ay_out, float *tq_out) {
+    float dx = s->x[b] - s->x[a];
+    float dy = s->y[b] - s->y[a];
+    float r0 = s->r[a] + s->r[b];
+    float d2 = dx * dx + dy * dy;
+    if (d2 >= r0 * r0 || d2 < 1e-8f) return 0.0f;
+
+    float d = sqrtf(d2);
+    float delta = r0 - d;
+    float nx = dx / d;
+    float ny = dy / d;
+
+    float dvx = s->vx[a] - s->vx[b];
+    float dvy = s->vy[a] - s->vy[b];
+    float v_n = dvx * nx + dvy * ny;
+
+    float f_normal = k * delta + c * v_n;
+    if (f_normal < 0.0f) f_normal = 0.0f;
+
+    float v_tx = dvx - v_n * nx;
+    float v_ty = dvy - v_n * ny;
+    float v_t_mag = sqrtf(v_tx * v_tx + v_ty * v_ty);
+
+    float m1 = s->mass[a] > 1e-3f ? s->mass[a] : 1.0f;
+    float m2 = s->mass[b] > 1e-3f ? s->mass[b] : 1.0f;
+    float inv_m1 = 1.0f / m1;
+    float m_eff = 1.0f / (inv_m1 + 1.0f / m2);
+
+    float f_tx = 0.0f;
+    float f_ty = 0.0f;
+    if (v_t_mag > 1e-5f) {
+        float f_t_mag = mu * f_normal + kappa * delta * v_t_mag;
+        if (dt > 1e-6f) {
+            float max_stop = 0.9f * m_eff * v_t_mag / dt;
+            if (f_t_mag > max_stop) f_t_mag = max_stop;
+        }
+        f_tx = f_t_mag * (v_tx / v_t_mag);
+        f_ty = f_t_mag * (v_ty / v_t_mag);
+
+        float tx = -ny;
+        float ty = nx;
+        float ft_signed = f_tx * tx + f_ty * ty;
+        float I1 = 0.5f * m1 * s->r[a] * s->r[a];
+        if (I1 > 1e-5f) *tq_out -= (ft_signed * s->r[a]) / I1;
+    }
+
+    float fx = f_normal * nx + f_tx;
+    float fy = f_normal * ny + f_ty;
+    *ax_out -= fx * inv_m1;
+    *ay_out -= fy * inv_m1;
+    return f_normal;
+}
+
 static void compute_ttc_forces(World *w) {
     Swarm *s = w->swarm;
     if (!w->ttc_ax || !w->ttc_ay) return;
-    for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
-        w->ttc_ax[a] = 0.0f;
-        w->ttc_ay[a] = 0.0f;
+    if (!w->ttc_enabled) {
+        size_t n = s->count < w->map_cap ? s->count : w->map_cap;
+        for (size_t a = 0; a < n; ++a) {
+            w->ttc_ax[a] = 0.0f;
+            w->ttc_ay[a] = 0.0f;
+        }
+        return;
     }
-    if (!w->ttc_enabled) return;
+    /* In combat mode, decimate TTC to 20 Hz (predictive avoidance over a 2.5 s horizon) */
+    if (w->combat_enabled && (w->step_count % 5) != 1) return;
 
     float S = w->px_per_meter > 0.1f ? w->px_per_meter : 1.0f;
-    float max_dist = 4.5f * S;
+    float max_dist = (w->combat_enabled ? 3.2f : 4.5f) * S;
     float max_dist2 = max_dist * max_dist;
-    int rings = (int)ceilf(max_dist / w->hashgrid->cell_dim);
-    if (rings < 2) rings = 2;
-    if (rings > 5) rings = 5;
+    float inv_cell = 1.0f / (w->csr_cell > 1.0f ? w->csr_cell : 20.0f);
+    int rings = (int)ceilf(max_dist * inv_cell);
+    if (rings < 1) rings = 1;
+    if (rings > 4) rings = 4;
 
     float k_ttc = w->ttc_k;
     float tau0 = w->ttc_tau0;
     float horizon = w->ttc_horizon;
     float pair_cap = 12.0f * S;
     float total_cap = 18.0f * S;
+    int has_walls = (w->walls && w->walls->count > 0);
+    int cw = w->csr_w;
+    int ch = w->csr_h;
+    size_t n = s->count < w->map_cap ? s->count : w->map_cap;
 
-    for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(n >= 128)
+#endif
+    for (size_t a = 0; a < n; ++a) {
+        w->ttc_ax[a] = 0.0f;
+        w->ttc_ay[a] = 0.0f;
         if (s->state[a] != AGENT_ACTIVE && s->state[a] != AGENT_ROUTING) continue;
+        if (w->combat_enabled) {
+            if (w->arrived && w->arrived[a]) continue;
+            Mob *ma = mob_ptr(w, w->agent_mob[a]);
+            if (ma && ma->mode == MODE_FORMATION && s->state[a] == AGENT_ACTIVE) continue;
+        }
+        float ax_pos = s->x[a];
+        float ay_pos = s->y[a];
+        float ct = cosf(s->theta[a]);
+        float st = sinf(s->theta[a]);
         float fax = 0.0f;
         float fay = 0.0f;
-        int32_t cx = cell_coord(w->hashgrid->cell_dim, s->x[a]);
-        int32_t cy = cell_coord(w->hashgrid->cell_dim, s->y[a]);
-        for (int oy = -rings; oy <= rings; ++oy) {
-            for (int ox = -rings; ox <= rings; ++ox) {
-                HashCell *cell = hashgrid_find(w->hashgrid, cx + ox, cy + oy);
-                if (!cell) continue;
-                for (size_t n = 0; n < cell->count; ++n) {
-                    size_t b = cell->indices[n];
+        int cx = (int)(ax_pos * inv_cell);
+        int cy = (int)(ay_pos * inv_cell);
+        if (cx < 0) cx = 0; else if (cx >= cw) cx = cw - 1;
+        if (cy < 0) cy = 0; else if (cy >= ch) cy = ch - 1;
+        int y0 = cy - rings; if (y0 < 0) y0 = 0;
+        int y1 = cy + rings; if (y1 >= ch) y1 = ch - 1;
+        int x0 = cx - rings; if (x0 < 0) x0 = 0;
+        int x1 = cx + rings; if (x1 >= cw) x1 = cw - 1;
+
+        for (int gy = y0; gy <= y1; ++gy) {
+            int row = gy * cw;
+            for (int gx = x0; gx <= x1; ++gx) {
+                int end = w->csr_start[row + gx + 1];
+                for (int k = w->csr_start[row + gx]; k < end; ++k) {
+                    size_t b = (size_t)w->csr_agents[k];
                     if (b == a) continue;
-                    if (s->state[b] == AGENT_DEAD) continue;
                     if (w->combat_enabled && s->state[a] == AGENT_ACTIVE &&
                         s->faction[a] != 0 && s->faction[b] != 0 && s->faction[a] != s->faction[b]) {
                         continue;
                     }
-                    float rx = s->x[a] - s->x[b];
-                    float ry = s->y[a] - s->y[b];
+                    float rx = ax_pos - s->x[b];
+                    float ry = ay_pos - s->y[b];
                     float d2 = rx * rx + ry * ry;
                     if (d2 > max_dist2 || d2 < 1e-6f) continue;
 
@@ -2434,8 +2597,7 @@ static void compute_ttc_forces(World *w) {
                     float qc = d2 - R * R;
                     if (qc <= 0.0f) continue; /* already in physical contact */
 
-                    if (!agent_can_see(w, a, b)) continue;
-
+                    /* Cheap trajectory cull BEFORE FOV/LOS checks (eliminates ~90% of pairs) */
                     float vx = s->vx[a] - s->vx[b];
                     float vy = s->vy[a] - s->vy[b];
                     float qb = rx * vx + ry * vy;
@@ -2449,11 +2611,21 @@ static void compute_ttc_forces(World *w) {
                     float tau = (-qb - sqrt_d) / qa;
                     if (tau <= 0.0f || tau > horizon) continue;
 
+                    /* Fast inline FOV check (skip 2.5D terrain raymarch at < 4.5 m TTC range) */
+                    if (w->fov_cos > -0.99f) {
+                        float inv_d = 1.0f / sqrtf(d2);
+                        float dot = ((-rx) * ct + (-ry) * st) * inv_d;
+                        if (dot < w->fov_cos) continue;
+                    }
+                    if (w->fov_occlusion && has_walls &&
+                        !walls_los_clear(w->walls, ax_pos, ay_pos, s->x[b], s->y[b])) {
+                        continue;
+                    }
+
                     float tau_c = tau < 0.14f ? 0.14f : tau;
                     float px = rx + vx * tau;
                     float py = ry + vy * tau;
 
-                    /* Break exact head-on symmetry smoothly without global handedness */
                     float cross = rx * vy - ry * vx;
                     float vmag = sqrtf(qa);
                     if (fabsf(cross) < 0.08f * R * vmag) {
@@ -2496,105 +2668,166 @@ static void step_evac_physics(World *w) {
         w->wall_grid_epoch = w->wall_epoch;
     }
     int substeps = w->substeps > 0 ? w->substeps : 1;
+    if (w->combat_enabled && substeps > 3) substeps = 3;
     float dt_sub = PHYSICS_DT / (float)substeps;
     float S = w->px_per_meter > 0.1f ? w->px_per_meter : 1.0f;
     float kappa_px = w->contact_kappa / S;
     float wall_A_px = w->wall_A * S;
     float wall_B_px = w->wall_B * S;
+    int has_walls = (w->walls && w->walls->count > 0);
+    int cw = w->csr_w;
+    int ch = w->csr_h;
+    float inv_cell = 1.0f / (w->csr_cell > 1.0f ? w->csr_cell : 20.0f);
+    size_t n = s->count < w->map_cap ? s->count : w->map_cap;
 
-    for (int sub = 0; sub < substeps; ++sub) {
-        if (sub > 0) rebuild_hash(w);
-        for (size_t a = 0; a < s->count; ++a) {
+    /* 2-Tier Force Splitting (Pass 0, 100 Hz): compute slow social + 2.5D terrain forces once per step */
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(n >= 128)
+#endif
+    for (size_t a = 0; a < n; ++a) {
+        w->slow_ax[a] = 0.0f;
+        w->slow_ay[a] = 0.0f;
+        if (s->state[a] == AGENT_DEAD || s->state[a] == AGENT_CAPTURED) continue;
+
+        float sax = 0.0f;
+        float say = 0.0f;
+        /* 2.5D slope gravity & static boot traction */
+        if (w->terrain_enabled && w->height && s->state[a] != AGENT_FALLING) {
+            float gx = 0.0f, gy = 0.0f;
+            world_sample_terrain(w, s->x[a], s->y[a], NULL, &gx, &gy);
+            float gmag = sqrtf(gx * gx + gy * gy);
+            if (gmag > 0.02f && gmag <= w->cliff_slope_max * 1.15f) {
+                float inv_g = 1.0f / gmag;
+                float inv_sec2 = 1.0f / (1.0f + gmag * gmag);
+                float ag = 9.81f * gmag * inv_sec2;
+                float mu_boot = (s->state[a] == AGENT_FALLEN) ? 0.15f : 0.45f;
+                float tract = mu_boot * 9.81f * sqrtf(inv_sec2);
+                float slide = fmaxf(0.0f, ag - tract) + 0.18f * ag;
+                sax -= (gx * inv_g) * slide * S;
+                say -= (gy * inv_g) * slide * S;
+            }
+        }
+        /* Exponential social repulsion over 3x3 CSR cells */
+        if (s->state[a] == AGENT_ACTIVE || s->state[a] == AGENT_ROUTING) {
             s->ax[a] = 0.0f;
             s->ay[a] = 0.0f;
-            s->torque[a] = 0.0f;
-        }
-        for (size_t a = 0; a < s->count; ++a) {
-            Mob *m = (a < w->map_cap) ? mob_ptr(w, w->agent_mob[a]) : NULL;
-            if (s->state[a] == AGENT_DEAD || s->state[a] == AGENT_CAPTURED) {
-                s->vx[a] = 0.0f;
-                s->vy[a] = 0.0f;
-                continue;
-            }
-            if (s->state[a] == AGENT_FALLING) {
-                /* Airborne: horizontal coast with light air drag */
-                s->ax[a] -= 0.4f * s->vx[a];
-                s->ay[a] -= 0.4f * s->vy[a];
-            } else if (s->state[a] == AGENT_FALLEN) {
-                /* Fallen person cannot drive and experiences high floor drag */
-                s->ax[a] -= 12.0f * s->vx[a];
-                s->ay[a] -= 12.0f * s->vy[a];
-            } else if (s->state[a] == AGENT_PRE_EVAC) {
-                /* Waiting before reacting to alarm/social proof */
-                s->ax[a] -= 4.0f * s->vx[a];
-                s->ay[a] -= 4.0f * s->vy[a];
-            } else if (m && m->params.tau > 1.0e-3f) {
-                s->ax[a] += (w->desx[a] - s->vx[a]) / m->params.tau;
-                s->ay[a] += (w->desy[a] - s->vy[a]) / m->params.tau;
-                if (w->ttc_enabled && w->ttc_ax && a < w->map_cap) {
-                    s->ax[a] += w->ttc_ax[a];
-                    s->ay[a] += w->ttc_ay[a];
-                }
-            }
-            /* 2.5D slope gravity & static boot traction */
-            if (w->terrain_enabled && w->height && s->state[a] != AGENT_FALLING) {
-                float gx = 0.0f, gy = 0.0f;
-                world_sample_terrain(w, s->x[a], s->y[a], NULL, &gx, &gy);
-                float gmag = sqrtf(gx * gx + gy * gy);
-                if (gmag > 0.02f && gmag <= w->cliff_slope_max * 1.15f) {
-                    float inv_g = 1.0f / gmag;
-                    float inv_sec2 = 1.0f / (1.0f + gmag * gmag);
-                    float ag = 9.81f * gmag * inv_sec2; /* m/s^2 downslope */
-                    float mu_boot = (s->state[a] == AGENT_FALLEN) ? 0.15f : 0.45f;
-                    float tract = mu_boot * 9.81f * sqrtf(inv_sec2);
-                    float slide = fmaxf(0.0f, ag - tract) + 0.18f * ag;
-                    s->ax[a] -= (gx * inv_g) * slide * S;
-                    s->ay[a] -= (gy * inv_g) * slide * S;
-                }
-            }
-            int32_t cx = cell_coord(w->hashgrid->cell_dim, s->x[a]);
-            int32_t cy = cell_coord(w->hashgrid->cell_dim, s->y[a]);
-            for (int oy = -1; oy <= 1; ++oy) {
-                for (int ox = -1; ox <= 1; ++ox) {
-                    HashCell *cell = hashgrid_find(w->hashgrid, cx + ox, cy + oy);
-                    if (!cell) continue;
-                    for (size_t n = 0; n < cell->count; ++n) {
-                        size_t b = cell->indices[n];
-                        if (b == a || s->state[b] == AGENT_DEAD) continue;
-                        if (s->state[a] == AGENT_ACTIVE || s->state[a] == AGENT_ROUTING) {
-                            if (!w->fov_occlusion || walls_los_clear(w->walls, s->x[a], s->y[a], s->x[b], s->y[b])) {
-                                social_on(w, a, b);
-                            }
-                        }
-                        if (a > b) {
-                            float agg = 0.5f * (agent_aggression(w, a) + agent_aggression(w, b));
-                            float mu_pair = w->contact_mu;
-                            if (w->combat_enabled && s->faction[a] != 0 && s->faction[a] == s->faction[b]) {
-                                mu_pair *= 0.30f; /* rear ranks slide smoothly to plug gaps */
-                            }
-                            float fn = repel_helbing(s, a, b, w->contact_k * agg, w->contact_c,
-                                                     mu_pair, kappa_px, dt_sub);
-                            if (fn > 0.0f && w->pressure) {
-                                float fn_n = fn / S;
-                                if (a < w->map_cap) w->pressure[a] += fn_n / (float)substeps;
-                                if (b < w->map_cap) w->pressure[b] += fn_n / (float)substeps;
-                            }
+            int cx = (int)(s->x[a] * inv_cell);
+            int cy = (int)(s->y[a] * inv_cell);
+            if (cx < 0) cx = 0; else if (cx >= cw) cx = cw - 1;
+            if (cy < 0) cy = 0; else if (cy >= ch) cy = ch - 1;
+            int y0 = cy > 0 ? cy - 1 : 0;
+            int y1 = cy + 1 < ch ? cy + 1 : ch - 1;
+            int x0 = cx > 0 ? cx - 1 : 0;
+            int x1 = cx + 1 < cw ? cx + 1 : cw - 1;
+            for (int gy = y0; gy <= y1; ++gy) {
+                int row = gy * cw;
+                for (int gx = x0; gx <= x1; ++gx) {
+                    int end = w->csr_start[row + gx + 1];
+                    for (int k = w->csr_start[row + gx]; k < end; ++k) {
+                        size_t b = (size_t)w->csr_agents[k];
+                        if (b == a) continue;
+                        if (!w->fov_occlusion || !has_walls ||
+                            walls_los_clear(w->walls, s->x[a], s->y[a], s->x[b], s->y[b])) {
+                            social_on(w, a, b);
                         }
                     }
                 }
             }
-            float fn_w = repel_walls_helbing(s, a, w->walls, w->contact_k, w->contact_c,
-                                             w->contact_mu, kappa_px, wall_A_px, wall_B_px, dt_sub);
-            if (fn_w > 0.0f && w->pressure && a < w->map_cap) {
-                w->pressure[a] += (fn_w / S) / (float)substeps;
+            sax += s->ax[a];
+            say += s->ay[a];
+            if (w->ttc_enabled && w->ttc_ax) {
+                sax += w->ttc_ax[a];
+                say += w->ttc_ay[a];
             }
         }
-        for (size_t a = 0; a < s->count; ++a) integrate_agent_evac(w, a, dt_sub);
+        w->slow_ax[a] = sax;
+        w->slow_ay[a] = say;
+    }
+
+    /* Inner substeps: lock-free gather-only elastic Helbing contacts + integration */
+    for (int sub = 0; sub < substeps; ++sub) {
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(n >= 128)
+#endif
+        for (size_t a = 0; a < n; ++a) {
+            if (s->state[a] == AGENT_DEAD || s->state[a] == AGENT_CAPTURED) {
+                s->vx[a] = 0.0f;
+                s->vy[a] = 0.0f;
+                s->ax[a] = 0.0f;
+                s->ay[a] = 0.0f;
+                s->torque[a] = 0.0f;
+                continue;
+            }
+            float ax_acc = w->slow_ax[a];
+            float ay_acc = w->slow_ay[a];
+            float tq_acc = 0.0f;
+            Mob *m = mob_ptr(w, w->agent_mob[a]);
+            if (s->state[a] == AGENT_FALLING) {
+                ax_acc -= 0.4f * s->vx[a];
+                ay_acc -= 0.4f * s->vy[a];
+            } else if (s->state[a] == AGENT_FALLEN) {
+                ax_acc -= 12.0f * s->vx[a];
+                ay_acc -= 12.0f * s->vy[a];
+            } else if (s->state[a] == AGENT_PRE_EVAC) {
+                ax_acc -= 4.0f * s->vx[a];
+                ay_acc -= 4.0f * s->vy[a];
+            } else if (m && m->params.tau > 1.0e-3f) {
+                ax_acc += (w->desx[a] - s->vx[a]) / m->params.tau;
+                ay_acc += (w->desy[a] - s->vy[a]) / m->params.tau;
+            }
+
+            float fn_sum = 0.0f;
+            float agg_a = agent_aggression(w, a);
+            int cx = (int)(s->x[a] * inv_cell);
+            int cy = (int)(s->y[a] * inv_cell);
+            if (cx < 0) cx = 0; else if (cx >= cw) cx = cw - 1;
+            if (cy < 0) cy = 0; else if (cy >= ch) cy = ch - 1;
+            int y0 = cy > 0 ? cy - 1 : 0;
+            int y1 = cy + 1 < ch ? cy + 1 : ch - 1;
+            int x0 = cx > 0 ? cx - 1 : 0;
+            int x1 = cx + 1 < cw ? cx + 1 : cw - 1;
+            for (int gy = y0; gy <= y1; ++gy) {
+                int row = gy * cw;
+                for (int gx = x0; gx <= x1; ++gx) {
+                    int end = w->csr_start[row + gx + 1];
+                    for (int k = w->csr_start[row + gx]; k < end; ++k) {
+                        size_t b = (size_t)w->csr_agents[k];
+                        if (b == a) continue;
+                        float agg = 0.5f * (agg_a + agent_aggression(w, b));
+                        float mu_pair = w->contact_mu;
+                        if (w->combat_enabled && s->faction[a] != 0 && s->faction[a] == s->faction[b]) {
+                            mu_pair *= 0.30f;
+                        }
+                        float fn = repel_helbing_on(s, a, b, w->contact_k * agg, w->contact_c,
+                                                    mu_pair, kappa_px, dt_sub, &ax_acc, &ay_acc, &tq_acc);
+                        if (fn > 0.0f) fn_sum += fn;
+                    }
+                }
+            }
+            s->ax[a] = ax_acc;
+            s->ay[a] = ay_acc;
+            s->torque[a] = tq_acc;
+            if (has_walls) {
+                float fn_w = repel_walls_helbing(s, a, w->walls, w->contact_k, w->contact_c,
+                                                 w->contact_mu, kappa_px, wall_A_px, wall_B_px, dt_sub);
+                if (fn_w > 0.0f) fn_sum += fn_w;
+            }
+            if (fn_sum > 0.0f && w->pressure) {
+                w->pressure[a] += (fn_sum / S) / (float)substeps;
+            }
+        }
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(n >= 128)
+#endif
+        for (size_t a = 0; a < n; ++a) {
+            if (s->state[a] == AGENT_DEAD || s->state[a] == AGENT_CAPTURED) continue;
+            integrate_agent_evac(w, a, dt_sub);
+        }
     }
 
     /* Track peak physical crush force (N) and fallen/incapacitated transitions */
     if (w->pressure) {
-        for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+        for (size_t a = 0; a < n; ++a) {
             float p = w->pressure[a];
             if (p > w->pressure_peak) w->pressure_peak = p;
             if (w->crush_threshold_n > 0.0f && s->state[a] == AGENT_ACTIVE) {
@@ -2976,13 +3209,22 @@ static void tick_exits_and_routing(World *w) {
 
 static void tick_panic_contagion(World *w) {
     if (!w->panic_contagion) return;
+    float dt_m = PHYSICS_DT;
+    if (w->combat_enabled) {
+        if ((w->step_count % 10) != 0) return; /* 10 Hz combat morale */
+        dt_m = 10.0f * PHYSICS_DT;
+    }
     Swarm *s = w->swarm;
     float S = w->px_per_meter > 0.1f ? w->px_per_meter : 1.0f;
     float r_cont = 4.0f * S;
     float r_cont2 = r_cont * r_cont;
-    int rings = (int)ceilf(r_cont / w->hashgrid->cell_dim);
+    float inv_cell = 1.0f / (w->csr_cell > 1.0f ? w->csr_cell : 20.0f);
+    int rings = (int)ceilf(r_cont * inv_cell);
     if (rings < 1) rings = 1;
     if (rings > 4) rings = 4;
+    int cw = w->csr_w;
+    int ch = w->csr_h;
+    int has_walls = (w->walls && w->walls->count > 0);
 
     /* Collect living Leaders & Kings for morale/rally aura in combat mode */
     size_t aura_idx[32];
@@ -2995,11 +3237,12 @@ static void tick_panic_contagion(World *w) {
         }
     }
     float r_aura2 = (7.5f * S) * (7.5f * S);
+    size_t n = s->count < w->map_cap ? s->count : w->map_cap;
 
-    for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+    for (size_t a = 0; a < n; ++a) {
         if (s->state[a] == AGENT_FALLEN || s->state[a] == AGENT_DEAD || s->state[a] == AGENT_CAPTURED) continue;
         float p = s->panic[a];
-        float sm = world_smoke_at_pos(w, s->x[a], s->y[a]);
+        float sm = w->smoke_enabled ? world_smoke_at_pos(w, s->x[a], s->y[a]) : 0.0f;
         float pr = w->pressure ? w->pressure[a] : 0.0f;
 
         float dp = 0.0f;
@@ -3011,26 +3254,34 @@ static void tick_panic_contagion(World *w) {
             dp += 0.50f * pr_n;
         }
 
-        /* Contagion from visible panicked or routing neighbors (same faction in combat mode) */
-        int32_t cx = cell_coord(w->hashgrid->cell_dim, s->x[a]);
-        int32_t cy = cell_coord(w->hashgrid->cell_dim, s->y[a]);
+        /* Contagion from visible panicked or routing neighbors over flat CSR grid */
+        int cx = (int)(s->x[a] * inv_cell);
+        int cy = (int)(s->y[a] * inv_cell);
+        if (cx < 0) cx = 0; else if (cx >= cw) cx = cw - 1;
+        if (cy < 0) cy = 0; else if (cy >= ch) cy = ch - 1;
+        int y0 = cy - rings; if (y0 < 0) y0 = 0;
+        int y1 = cy + rings; if (y1 >= ch) y1 = ch - 1;
+        int x0 = cx - rings; if (x0 < 0) x0 = 0;
+        int x1 = cx + rings; if (x1 >= cw) x1 = cw - 1;
+
         float nb_max = 0.0f;
         int nb_high = 0;
         int nb_routing = 0;
         int nb_steady = 0;
         int nb_ally = 0;
         int nb_enemy = 0;
-        for (int oy = -rings; oy <= rings; ++oy) {
-            for (int ox = -rings; ox <= rings; ++ox) {
-                HashCell *cell = hashgrid_find(w->hashgrid, cx + ox, cy + oy);
-                if (!cell) continue;
-                for (size_t k = 0; k < cell->count; ++k) {
-                    size_t b = cell->indices[k];
-                    if (b == a || s->state[b] == AGENT_DEAD || s->state[b] == AGENT_CAPTURED) continue;
+        for (int gy = y0; gy <= y1; ++gy) {
+            int row = gy * cw;
+            for (int gx = x0; gx <= x1; ++gx) {
+                int end = w->csr_start[row + gx + 1];
+                for (int k = w->csr_start[row + gx]; k < end; ++k) {
+                    size_t b = (size_t)w->csr_agents[k];
+                    if (b == a) continue;
                     float dx = s->x[b] - s->x[a];
                     float dy = s->y[b] - s->y[a];
                     if (dx * dx + dy * dy > r_cont2) continue;
-                    if (w->fov_occlusion && !walls_los_clear(w->walls, s->x[a], s->y[a], s->x[b], s->y[b])) {
+                    if (w->fov_occlusion && has_walls &&
+                        !walls_los_clear(w->walls, s->x[a], s->y[a], s->x[b], s->y[b])) {
                         continue;
                     }
                     if (w->combat_enabled && s->faction[a] != 0 && s->faction[b] != s->faction[a]) {
@@ -3097,7 +3348,7 @@ static void tick_panic_contagion(World *w) {
             else if (sm < 0.05f && pr < pr_thresh) dp -= 0.08f;
         }
 
-        p += dp * PHYSICS_DT;
+        p += dp * dt_m;
         if (p < 0.0f) p = 0.0f;
         if (p > 1.0f) p = 1.0f;
         s->panic[a] = p;
@@ -3626,6 +3877,7 @@ void world_step(World *w) {
     refresh_centroids(w);
     tick_mob_timers(w);
     if (w->evac_physics) {
+        rebuild_csr(w);
         tick_smoke(w);
         refresh_groups(w);
         refresh_formations(w);
@@ -3708,7 +3960,9 @@ void world_step(World *w) {
         }
         w->spd[a] = speed;
     }
-    rebuild_hash(w);
+    if (!w->evac_physics || w->social_proof || (w->combat_enabled && (w->step_count % 10) == 0)) {
+        rebuild_hash(w);
+    }
     if (w->evac_physics) {
         tick_pre_evac(w);
         tick_combat(w);

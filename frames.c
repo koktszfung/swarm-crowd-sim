@@ -187,43 +187,59 @@ int frame_write_ppm(const char *path, World *world, const Scenario *scenario, in
             blend(rgb, w, h, w - 1 - i, y, 27, 36, 68, 1.0f);
         }
     }
-    /* 2.5D Terrain: hypsometric tint + NW hillshade + 1 m contour lines + dark cliff rim */
+    /* 2.5D Terrain: pre-baked hypsometric tint + NW hillshade + 1 m contour lines + dark cliff rim */
     if (world_terrain_enabled(world)) {
-        for (int y = 14; y < h - 14; ++y) {
-            for (int x = 14; x < w - 14; ++x) {
-                float z = 0.0f, gx = 0.0f, gy = 0.0f;
-                world_sample_terrain(world, (float)x, (float)y, &z, &gx, &gy);
-                float t = z / 4.5f;
-                if (t < 0.0f) t = 0.0f;
-                if (t > 1.0f) t = 1.0f;
-                /* Valley sage-cream -> mid warm ochre -> plateau pale stone */
-                float br = 212.0f + t * 28.0f;
-                float bg = 224.0f - t * 14.0f;
-                float bb = 204.0f - t * 34.0f;
-                /* NW hillshading */
-                float shade = 1.0f + (-gx * 0.55f - gy * 0.55f) * 0.35f;
-                if (shade < 0.65f) shade = 0.65f;
-                if (shade > 1.18f) shade = 1.18f;
-                br *= shade; bg *= shade; bb *= shade;
-                /* Dark cliff escarpment rim where slope exceeds cliff threshold */
-                float gmag = sqrtf(gx * gx + gy * gy);
-                if (gmag > 0.72f) {
-                    br = 88.0f; bg = 78.0f; bb = 72.0f;
-                } else {
-                    /* Crisp contour line every 1.0 m */
-                    float fz = z - floorf(z);
-                    if (z > 0.2f && (fz < 0.06f || fz > 0.94f)) {
-                        br *= 0.86f; bg *= 0.86f; bb *= 0.86f;
+        static uint8_t *t_cache = NULL;
+        static int t_w = 0, t_h = 0;
+        static const World *t_world = NULL;
+        static float t_sig = -1.0f;
+        float z0 = 0.0f, z1 = 0.0f, z2 = 0.0f;
+        world_sample_terrain(world, 200.0f, 300.0f, &z0, NULL, NULL);
+        world_sample_terrain(world, 400.0f, 300.0f, &z1, NULL, NULL);
+        world_sample_terrain(world, 600.0f, 300.0f, &z2, NULL, NULL);
+        float sig = z0 * 13.0f + z1 * 37.0f + z2 * 71.0f;
+        if (!t_cache || t_w != w || t_h != h || t_world != world || fabsf(t_sig - sig) > 1e-4f) {
+            uint8_t *nb = realloc(t_cache, (size_t)w * (size_t)h * 3u);
+            if (nb) {
+                t_cache = nb;
+                t_w = w; t_h = h; t_world = world; t_sig = sig;
+                memcpy(t_cache, rgb, (size_t)w * (size_t)h * 3u);
+                for (int y = 14; y < h - 14; ++y) {
+                    for (int x = 14; x < w - 14; ++x) {
+                        float z = 0.0f, gx = 0.0f, gy = 0.0f;
+                        world_sample_terrain(world, (float)x, (float)y, &z, &gx, &gy);
+                        float t = z / 4.5f;
+                        if (t < 0.0f) t = 0.0f;
+                        if (t > 1.0f) t = 1.0f;
+                        float br = 212.0f + t * 28.0f;
+                        float bg = 224.0f - t * 14.0f;
+                        float bb = 204.0f - t * 34.0f;
+                        float shade = 1.0f + (-gx * 0.55f - gy * 0.55f) * 0.35f;
+                        if (shade < 0.65f) shade = 0.65f;
+                        if (shade > 1.18f) shade = 1.18f;
+                        br *= shade; bg *= shade; bb *= shade;
+                        float gmag = sqrtf(gx * gx + gy * gy);
+                        if (gmag > 0.72f) {
+                            br = 88.0f; bg = 78.0f; bb = 72.0f;
+                        } else {
+                            float fz = z - floorf(z);
+                            if (z > 0.2f && (fz < 0.06f || fz > 0.94f)) {
+                                br *= 0.86f; bg *= 0.86f; bb *= 0.86f;
+                            }
+                        }
+                        if (br > 255.0f) br = 255.0f;
+                        if (bg > 255.0f) bg = 255.0f;
+                        if (bb > 255.0f) bb = 255.0f;
+                        size_t idx = ((size_t)y * (size_t)w + (size_t)x) * 3u;
+                        t_cache[idx]     = (uint8_t)br;
+                        t_cache[idx + 1] = (uint8_t)bg;
+                        t_cache[idx + 2] = (uint8_t)bb;
                     }
                 }
-                if (br > 255.0f) br = 255.0f;
-                if (bg > 255.0f) bg = 255.0f;
-                if (bb > 255.0f) bb = 255.0f;
-                size_t idx = ((size_t)y * (size_t)w + (size_t)x) * 3u;
-                rgb[idx]     = (uint8_t)br;
-                rgb[idx + 1] = (uint8_t)bg;
-                rgb[idx + 2] = (uint8_t)bb;
             }
+        }
+        if (t_cache && t_w == w && t_h == h) {
+            memcpy(rgb, t_cache, (size_t)w * (size_t)h * 3u);
         }
     }
     /* Phase 3: Smoke plume overlay (drawn under walls & agents) */
