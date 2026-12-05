@@ -1052,7 +1052,7 @@ static void build_war_shukai(World *w, Scenario *sc, uint32_t seed) {
     if (total_n < 400) total_n = 400;
     float S = (total_n > 3200) ? 8.5f : 11.0f; /* 800x600 = 73x55 m battlefield */
 
-    char title[96];
+    char title[80];
     snprintf(title, sizeof(title), "War W3: Shukai Plains Combined Arms (%d Soldiers)", total_n);
     set_copy(sc, title,
              "Elastic shield wall, 2.5D hilltop archers, heavy cavalry wedges & reactive reserve.");

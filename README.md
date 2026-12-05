@@ -24,7 +24,7 @@ make asan     # AddressSanitizer + UBSan build
 Windows, [MSYS2](https://www.msys2.org/) `ucrt64`, with SDL2 and SDL2_ttf installed:
 
 ```sh
-gcc main.c swarm.c mob.c walls.c scenario.c scene_draw.c frames.c render.c -o main.exe -O2 -fopenmp -Wall -Wextra -std=c17 -LC:/msys64/ucrt64/lib -IC:/msys64/ucrt64/include/SDL2 -lmingw32 -lSDL2main -lSDL2 -lSDL2_ttf -lm
+gcc main.c swarm.c mob.c walls.c scenario.c scene_draw.c frames.c render.c ai_general.c -o main.exe -O2 -fopenmp -Wall -Wextra -std=c17 -LC:/msys64/ucrt64/lib -IC:/msys64/ucrt64/include/SDL2 -lmingw32 -lSDL2main -lSDL2 -lSDL2_ttf -lm
 ```
 
 Zero third-party C source dependencies beyond SDL2, SDL2_ttf, and libm. The Windows font tried first is `C:\Windows\Fonts\ARIAL.TTF`; on Linux, Liberation Sans and DejaVu Sans are probed automatically.
