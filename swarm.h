@@ -18,6 +18,10 @@
 #define ROLE_LEADER    1
 #define ROLE_KING      2
 
+#define UNIT_INFANTRY  0
+#define UNIT_CAVALRY   1
+#define UNIT_ARCHER    2
+
 #define MOBILITY_ADULT    0
 #define MOBILITY_CHILD    1
 #define MOBILITY_ELDERLY  2
@@ -46,13 +50,14 @@ typedef struct {
     /* 2.5D terrain: vertical position & velocity (meters, m/s) for cliff falls */
     float *z;
     float *vz;
-    /* War-sim prototype: allegiance, health, stamina, melee cooldown, role, king capture */
+    /* War-sim prototype: allegiance, health, stamina, melee cooldown, role, king capture, unit type */
     uint8_t *faction;
     float *hp;
     float *stamina;
     float *attack_cd;
     uint8_t *role;
     float *capture;
+    uint8_t *unit_type;
 } Swarm;
 
 Swarm* swarm_create(size_t initial_capacity);

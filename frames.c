@@ -380,18 +380,42 @@ int frame_write_ppm(const char *path, World *world, const Scenario *scenario, in
             float th = swarm->theta[i];
             float ct = cosf(th);
             float st = sinf(th);
-            /* Shoulders perpendicular to heading (-st, ct) */
-            float sh = swarm->r[i] * 0.55f;
-            float rad_sh = swarm->r[i] * 0.62f;
-            disk(rgb, w, h, swarm->x[i] - st * sh, swarm->y[i] + ct * sh, rad_sh, r, g, b);
-            disk(rgb, w, h, swarm->x[i] + st * sh, swarm->y[i] - ct * sh, rad_sh, r, g, b);
-            /* Front shield bar for active combat soldiers */
-            if (is_combat && swarm->state[i] == AGENT_ACTIVE) {
-                float fx = swarm->x[i] + ct * swarm->r[i] * 0.90f;
-                float fy = swarm->y[i] + st * swarm->r[i] * 0.90f;
-                float sw_len = swarm->r[i] * 0.85f;
-                thick_line(rgb, w, h, fx - st * sw_len, fy + ct * sw_len,
-                           fx + st * sw_len, fy - ct * sw_len, 2.2f, 245, 240, 220);
+            if (is_combat && swarm->unit_type[i] == UNIT_CAVALRY) {
+                /* Elongated warhorse body along heading + forward lance */
+                float ext = swarm->r[i] * 0.72f;
+                float mrad = swarm->r[i] * 0.72f;
+                uint8_t mr = (uint8_t)(r * 0.55f + 52.0f);
+                uint8_t mg = (uint8_t)(g * 0.45f + 40.0f);
+                uint8_t mb = (uint8_t)(b * 0.40f + 30.0f);
+                disk(rgb, w, h, swarm->x[i] - ct * ext, swarm->y[i] - st * ext, mrad, mr, mg, mb);
+                disk(rgb, w, h, swarm->x[i] + ct * ext, swarm->y[i] + st * ext, mrad * 0.92f, mr, mg, mb);
+                if (swarm->state[i] == AGENT_ACTIVE) {
+                    thick_line(rgb, w, h,
+                               swarm->x[i] + ct * swarm->r[i] * 0.5f,
+                               swarm->y[i] + st * swarm->r[i] * 0.5f,
+                               swarm->x[i] + ct * swarm->r[i] * 2.1f,
+                               swarm->y[i] + st * swarm->r[i] * 2.1f,
+                               1.6f, 240, 228, 180);
+                }
+            } else {
+                /* Shoulders perpendicular to heading (-st, ct) */
+                float sh = swarm->r[i] * 0.55f;
+                float rad_sh = swarm->r[i] * 0.62f;
+                disk(rgb, w, h, swarm->x[i] - st * sh, swarm->y[i] + ct * sh, rad_sh, r, g, b);
+                disk(rgb, w, h, swarm->x[i] + st * sh, swarm->y[i] - ct * sh, rad_sh, r, g, b);
+                /* Front shield bar (Infantry) or wooden bow (Archers) */
+                if (is_combat && swarm->state[i] == AGENT_ACTIVE) {
+                    float fx = swarm->x[i] + ct * swarm->r[i] * 0.90f;
+                    float fy = swarm->y[i] + st * swarm->r[i] * 0.90f;
+                    float sw_len = swarm->r[i] * 0.85f;
+                    if (swarm->unit_type[i] == UNIT_ARCHER) {
+                        thick_line(rgb, w, h, fx - st * sw_len, fy + ct * sw_len,
+                                   fx + st * sw_len, fy - ct * sw_len, 1.8f, 170, 128, 62);
+                    } else {
+                        thick_line(rgb, w, h, fx - st * sw_len, fy + ct * sw_len,
+                                   fx + st * sw_len, fy - ct * sw_len, 2.2f, 245, 240, 220);
+                    }
+                }
             }
             /* Head centered slightly forward */
             uint8_t hr = (uint8_t)(r * 0.72f);
@@ -403,6 +427,8 @@ int frame_write_ppm(const char *path, World *world, const Scenario *scenario, in
                 hr = 250; hg = 204; hb = 21; /* gold crown head */
             } else if (is_combat && swarm->role[i] == ROLE_LEADER) {
                 hr = 255; hg = 248; hb = 220; /* bright commander helm */
+            } else if (is_combat && swarm->unit_type[i] == UNIT_CAVALRY) {
+                hr = r; hg = g; hb = b; /* bright armored rider tunic */
             }
             disk(rgb, w, h, swarm->x[i] + ct * swarm->r[i] * 0.12f,
                  swarm->y[i] + st * swarm->r[i] * 0.12f, swarm->r[i] * 0.52f, hr, hg, hb);
@@ -451,6 +477,54 @@ int frame_write_ppm(const char *path, World *world, const Scenario *scenario, in
                        swarm->x[i] + nx * (swarm->r[i] + 4.0f),
                        swarm->y[i] + ny * (swarm->r[i] + 4.0f),
                        2.0f, r, g, b);
+        }
+    }
+
+    /* Stage 3C: Flying arrow volleys & Macro Tactical Unit Banners */
+    if (is_combat) {
+        int an = world_arrow_count(world);
+        for (int a = 0; a < an; ++a) {
+            float x0, y0, x1, y1;
+            uint8_t fac = 0;
+            if (!world_arrow_info(world, a, &x0, &y0, &x1, &y1, &fac)) continue;
+            /* Draw crisp tracer tail + bright arrowhead */
+            float mx = x0 + (x1 - x0) * 0.55f;
+            float my = y0 + (y1 - y0) * 0.55f;
+            uint8_t ar = (fac == 1) ? 185 : 255;
+            uint8_t ag = (fac == 1) ? 215 : 220;
+            uint8_t ab = (fac == 1) ? 255 : 140;
+            thick_line(rgb, w, h, mx, my, x1, y1, 1.3f, ar, ag, ab);
+            disk(rgb, w, h, x1, y1, 1.5f, 255, 250, 220);
+        }
+        if (swarm->count >= 350) {
+            int bn = world_mob_banner_count(world);
+            for (int b = 0; b < bn; ++b) {
+                float cx, cy;
+                uint8_t fac = 0, ut = 0;
+                int alive_n = 0, init_n = 1;
+                if (!world_mob_banner_info(world, b, &cx, &cy, &fac, &ut, &alive_n, &init_n)) continue;
+                float frac = init_n > 0 ? (float)alive_n / (float)init_n : 1.0f;
+                if (frac > 1.0f) frac = 1.0f;
+                uint8_t br = (fac == 1) ? 40 : 210;
+                uint8_t bg = (fac == 1) ? 95 : 52;
+                uint8_t bb = (fac == 1) ? 215 : 58;
+                float bx = cx;
+                float by = cy - 16.0f;
+                /* Dark backing strength bar + faction fill */
+                thick_line(rgb, w, h, bx - 13.0f, by, bx + 13.0f, by, 4.6f, 22, 24, 32);
+                float fill_x = (bx - 12.0f) + 24.0f * frac;
+                if (fill_x > bx - 11.5f) {
+                    thick_line(rgb, w, h, bx - 12.0f, by, fill_x, by, 3.0f, br, bg, bb);
+                }
+                /* Unit-type emblem above the bar: gold chevron = Cavalry, amber arc = Archer */
+                if (ut == UNIT_CAVALRY) {
+                    thick_line(rgb, w, h, bx - 5.0f, by - 5.0f, bx, by - 9.0f, 1.8f, 250, 210, 60);
+                    thick_line(rgb, w, h, bx + 5.0f, by - 5.0f, bx, by - 9.0f, 1.8f, 250, 210, 60);
+                } else if (ut == UNIT_ARCHER) {
+                    thick_line(rgb, w, h, bx - 5.0f, by - 6.0f, bx + 5.0f, by - 6.0f, 1.8f, 240, 190, 95);
+                    disk(rgb, w, h, bx, by - 6.0f, 2.0f, 255, 245, 200);
+                }
+            }
         }
     }
     SceneHud hud;
