@@ -204,6 +204,12 @@ uint32_t world_cliff_falls(const World *world);
 #define AI_HOLD_COUNTER 1
 #define AI_RESERVE      2
 
+#define DRILL_NONE         0
+#define DRILL_ROTATE_RANKS 1
+#define DRILL_BRACE        2
+#define DRILL_PUSH         3
+#define DRILL_SKIRMISH     4
+
 void     world_enable_combat(World *world, int enabled);
 int      world_combat_enabled(const World *world);
 void     mob_set_faction(World *world, MobId id, uint8_t faction);
@@ -214,6 +220,9 @@ void     mob_set_formation_auto(World *world, MobId id, Vec2 anchor, float facin
 void     mob_set_formation_shape(World *world, MobId id, int shape, int anchor_agent, float offset_m);
 void     mob_set_formation_flex(World *world, MobId id, float max_yield_m);
 void     mob_set_tactical_ai(World *world, MobId id, int ai_mode);
+void     mob_set_doctrine(World *world, MobId id, int doctrine);
+int      mob_doctrine(const World *world, MobId id);
+uint32_t mob_rotation_count(const World *world, MobId id);
 void     mob_set_unit_type(World *world, MobId id, uint8_t unit_type);
 void     mob_set_target_king(World *world, MobId id, uint8_t enemy_faction);
 int      world_set_agent_role(World *world, size_t agent, uint8_t role, float hp, float mass, float radius);

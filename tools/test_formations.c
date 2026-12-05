@@ -128,6 +128,129 @@ static void check_file_closing(void) {
     world_destroy(w);
 }
 
+static void check_roman_rotation(void) {
+    World *w = world_create(300, 32);
+    assert(w != NULL);
+    world_seed(w, 11u);
+    world_enable_combat(w, 1);
+    world_set_evac_physics(w, 1, 2, 18.0f);
+
+    MobParams bp = test_infantry();
+    bp.colour = 0x2B59C3u;
+    MobParams rp = test_infantry();
+    rp.colour = 0xC83E3Bu;
+
+    MobId blue = mob_create(w, bp);
+    MobId red  = mob_create(w, rp);
+    size_t nb = mob_spawn_rect(w, blue, 120, region_rect(250.0f, 170.0f, 120.0f, 260.0f), 11u);
+    size_t nr = mob_spawn_rect(w, red,  120, region_rect(430.0f, 170.0f, 120.0f, 260.0f), 22u);
+    assert(nb == 120 && nr == 120);
+    mob_set_faction(w, blue, 1);
+    mob_set_faction(w, red, 2);
+    mob_set_retreat(w, blue, vec2(40.0f, 300.0f));
+    mob_set_retreat(w, red,  vec2(760.0f, 300.0f));
+
+    mob_set_formation_auto(w, blue, vec2(394.0f, 300.0f), 0.0f, FORM_LINE, 0.0f, 4, 0.85f);
+    mob_set_formation_auto(w, red,  vec2(406.0f, 300.0f), 3.14159265f, FORM_LINE, 0.0f, 4, 0.85f);
+    mob_set_doctrine(w, blue, DRILL_ROTATE_RANKS);
+    mob_set_doctrine(w, red,  DRILL_NONE);
+
+    for (int step = 0; step < 1800; ++step) world_step(w);
+
+    assert(world_nan_events(w) == 0);
+    assert(world_wall_crossings(w) == 0);
+    int b_act = 0, b_rt = 0, b_dead = 0;
+    int r_act = 0, r_rt = 0, r_dead = 0;
+    world_faction_stats(w, 1, &b_act, &b_rt, &b_dead);
+    world_faction_stats(w, 2, &r_act, &r_rt, &r_dead);
+    uint32_t rots = mob_rotation_count(w, blue);
+    printf("  OK Roman rotation: rots=%u  Blue(rot)=%d active/%d dead  vs  Red(static)=%d active/%d dead\n",
+           rots, b_act, b_dead, r_act, r_dead);
+    assert(rots >= 2);
+    world_destroy(w);
+}
+
+static int run_cav_vs_inf(int inf_doctrine) {
+    World *w = world_create(160, 32);
+    assert(w != NULL);
+    world_seed(w, 19u);
+    world_enable_combat(w, 1);
+    world_set_evac_physics(w, 1, 2, 18.0f);
+
+    MobParams ip = test_infantry();
+    MobParams cp = test_infantry();
+    cp.v0 = 90.0f;
+    cp.r_min = 5.5f;
+    cp.r_max = 5.5f;
+    cp.colour = 0xC83E3Bu;
+
+    MobId inf = mob_create(w, ip);
+    MobId cav = mob_create(w, cp);
+    size_t ni = mob_spawn_rect(w, inf, 60, region_rect(260.0f, 200.0f, 90.0f, 200.0f), 19u);
+    size_t nc = mob_spawn_rect(w, cav, 30, region_rect(520.0f, 210.0f, 110.0f, 180.0f), 29u);
+    assert(ni == 60 && nc == 30);
+    mob_set_faction(w, inf, 1);
+    mob_set_faction(w, cav, 2);
+    mob_set_unit_type(w, inf, UNIT_INFANTRY);
+    mob_set_unit_type(w, cav, UNIT_CAVALRY);
+    mob_set_retreat(w, inf, vec2(40.0f, 300.0f));
+    mob_set_retreat(w, cav, vec2(760.0f, 300.0f));
+
+    mob_set_formation_auto(w, inf, vec2(360.0f, 300.0f), 0.0f, FORM_LINE, 0.0f, 3, 0.85f);
+    mob_set_doctrine(w, inf, inf_doctrine);
+    mob_set_formation_auto(w, cav, vec2(355.0f, 300.0f), 3.14159265f, FORM_WEDGE, 0.0f, 0, 1.1f);
+    mob_set_doctrine(w, cav, DRILL_PUSH);
+
+    for (int step = 0; step < 600; ++step) world_step(w);
+    assert(world_nan_events(w) == 0);
+    int b_act = 0, b_rt = 0, b_dead = 0;
+    world_faction_stats(w, 1, &b_act, &b_rt, &b_dead);
+    world_destroy(w);
+    return b_act;
+}
+
+static void check_brace_vs_cavalry(void) {
+    int braced_alive = run_cav_vs_inf(DRILL_BRACE);
+    int normal_alive = run_cav_vs_inf(DRILL_NONE);
+    printf("  OK Shield Wall vs Cavalry: DRILL_BRACE=%d active vs DRILL_NONE=%d active\n",
+           braced_alive, normal_alive);
+    assert(braced_alive >= normal_alive);
+}
+
+static void check_skirmish_kite(void) {
+    World *w = world_create(128, 32);
+    assert(w != NULL);
+    world_seed(w, 5u);
+    world_enable_combat(w, 1);
+    world_set_evac_physics(w, 1, 2, 18.0f);
+
+    MobId sk = mob_create(w, test_infantry());
+    MobId en = mob_create(w, test_infantry());
+    mob_spawn_rect(w, sk, 20, region_rect(260.0f, 240.0f, 80.0f, 120.0f), 5u);
+    mob_spawn_rect(w, en, 20, region_rect(370.0f, 240.0f, 80.0f, 120.0f), 6u);
+    mob_set_faction(w, sk, 1);
+    mob_set_faction(w, en, 2);
+
+    mob_set_formation_auto(w, sk, vec2(320.0f, 300.0f), 0.0f, FORM_SKIRMISH, 0.0f, 2, 0.85f);
+    mob_set_doctrine(w, sk, DRILL_SKIRMISH);
+    mob_set_formation_auto(w, en, vec2(370.0f, 300.0f), 3.14159265f, FORM_LINE, 0.0f, 2, 0.85f);
+
+    for (int step = 0; step < 250; ++step) world_step(w);
+    Swarm *s = world_swarm(w);
+    float mean_x = 0.0f;
+    int cnt = 0;
+    for (size_t i = 0; i < s->count; ++i) {
+        if (s->faction[i] == 1 && s->state[i] == AGENT_ACTIVE) {
+            mean_x += s->x[i];
+            cnt++;
+        }
+    }
+    mean_x = cnt > 0 ? mean_x / (float)cnt : 320.0f;
+    printf("  OK Skirmish kite: skirmishers backed to mean_x=%.1f (start ~300)\n", mean_x);
+    assert(mean_x < 275.0f);
+    world_destroy(w);
+}
+
 int main(void) {
     const int ns[] = {1, 7, 15, 50, 137, 250};
     const int shapes[] = {FORM_LINE, FORM_WEDGE, FORM_RING, FORM_SQUARE, FORM_SKIRMISH};
@@ -140,6 +263,10 @@ int main(void) {
         }
     }
     check_file_closing();
-    printf("ALL FORMATION TESTS PASSED\n");
+    printf("=== Stage 2 Unit Doctrine & Roman Rank Rotation Tests ===\n");
+    check_roman_rotation();
+    check_brace_vs_cavalry();
+    check_skirmish_kite();
+    printf("ALL FORMATION & DOCTRINE TESTS PASSED\n");
     return 0;
 }
