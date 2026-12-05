@@ -52,12 +52,10 @@ static void usage(void) {
             "  ./main --bench\n"
             "  ./main --record NAME --seed S --out file.mp4\n"
             "  ./main --shot NAME --seed S --out file.ppm\n"
-            "scenarios: funnel, door, settle, lanes, compress, circle_pit, two_doors,\n"
-            "          make_way, phantom_jam, desire_paths, herd, sandbox, hardcase,\n"
-            "          evac_fis, evac_lanes, evac_react, evac_smoke, evac_terrain,\n"
+            "scenarios: evac_fis, evac_lanes, evac_react, evac_smoke, evac_terrain,\n"
             "          war_ridge, war_king, war_cannae, war_shukai\n"
-            "keys: 0 funnel, 1 door, 2 settle, 3 lanes, 4 circle pit, 5 two doors,\n"
-            "      6 make way, 7 phantom jam, 8 desire paths, 9 herd. Tab cycles mobs,\n"
+            "keys: 1 evac_fis, 2 evac_lanes, 3 evac_react, 4 evac_smoke, 5 evac_terrain,\n"
+            "      6 war_ridge, 7 war_king, 8 war_cannae, 9 war_shukai. Tab cycles mobs,\n"
             "      right-click sets the selected mob goal, drag selects, G groups the selection,\n"
             "      space pauses, period steps, F1 debug, WASD pan, -/= zoom, R resets the camera\n");
 }
@@ -120,9 +118,7 @@ static int parse_cli(int argc, char **argv, Cli *cli) {
 
 static const char *default_scenario(const Cli *cli) {
     if (cli->scenario && cli->scenario[0]) return cli->scenario;
-    const char *hard = getenv("SWARM_HARDCASE");
-    if (hard && hard[0] == '1') return "hardcase";
-    return "funnel";
+    return "war_shukai";
 }
 
 static int run_headless(const Cli *cli) {
@@ -193,12 +189,13 @@ static int run_bench(void) {
     SDL_Renderer *ren = win ? SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED) : NULL;
     if (win && !ren) ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
     SDL_Texture *disc = ren ? disc_texture_create(ren) : NULL;
+    SDL_Texture *bg = NULL;
     Camera cam;
     cam.x = 0.0f;
     cam.y = 0.0f;
     cam.speed = 0.0f;
     cam.scale = 1.0f;
-    const int ns[4] = {1000, 5000, 10000, 20000};
+    const int ns[4] = {1000, 2000, 4000, 8000};
     for (int k = 0; k < 4; ++k) {
         int n = ns[k];
         World *world = world_create((size_t)n + 8, 32);
@@ -243,9 +240,7 @@ static int run_bench(void) {
             const int frames = 20;
             t0 = bench_now_ms();
             for (int f = 0; f < frames; ++f) {
-                SDL_SetRenderDrawColor(ren, 238, 234, 226, 255);
-                SDL_RenderClear(ren);
-                render_discs_batch(ren, &cam, disc, world_swarm(world), NULL, 1);
+                render_world_sdl(ren, &cam, disc, &bg, world, NULL, 0);
                 SDL_RenderPresent(ren);
             }
             t1 = bench_now_ms();
@@ -253,9 +248,7 @@ static int run_bench(void) {
             t0 = bench_now_ms();
             for (int f = 0; f < frames; ++f) {
                 world_step(world);
-                SDL_SetRenderDrawColor(ren, 238, 234, 226, 255);
-                SDL_RenderClear(ren);
-                render_discs_batch(ren, &cam, disc, world_swarm(world), NULL, 1);
+                render_world_sdl(ren, &cam, disc, &bg, world, NULL, 0);
                 SDL_RenderPresent(ren);
             }
             t1 = bench_now_ms();
@@ -268,6 +261,7 @@ static int run_bench(void) {
         fflush(stdout);
         world_destroy(world);
     }
+    if (bg) SDL_DestroyTexture(bg);
     if (disc) SDL_DestroyTexture(disc);
     if (ren) SDL_DestroyRenderer(ren);
     if (win) SDL_DestroyWindow(win);
@@ -327,7 +321,7 @@ static int run_shot(const Cli *cli) {
     World *world = world_create(4096, 256);
     if (!world) return 1;
     world_seed(world, cli->seed);
-    Scenario *scenario = scenario_begin(world, cli->scenario ? cli->scenario : "two_doors", cli->seed);
+    Scenario *scenario = scenario_begin(world, cli->scenario ? cli->scenario : "war_shukai", cli->seed);
     if (!scenario) {
         world_destroy(world);
         return 1;
@@ -368,7 +362,6 @@ int main(int argc, char **argv) {
     Camera *world_camera = NULL;
     Camera *screen_camera = NULL;
     GlyphAtlas *glyphatlas = NULL;
-    CircleAtlas *circleatlas = NULL;
     SDL_Texture *disc_tex = NULL;
     SDL_Texture *bg_tex = NULL;
     World *world = NULL;
@@ -430,6 +423,7 @@ int main(int argc, char **argv) {
     const char *novsync = getenv("SWARM_NOVSYNC");
     if (!(novsync && novsync[0] == '1')) renderer_flags |= SDL_RENDERER_PRESENTVSYNC;
     renderer = SDL_CreateRenderer(window, -1, renderer_flags);
+    if (!renderer) renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
     if (!renderer) {
         SDL_Log("Renderer creation failed: %s", SDL_GetError());
         goto cleanup;
@@ -438,9 +432,8 @@ int main(int argc, char **argv) {
     world_camera = camera_create(0.0f, 0.0f, CAMERA_SPEED, 1.0f);
     screen_camera = camera_create(0.0f, 0.0f, 0.0f, 1.0f);
     glyphatlas = glyphatlas_create(renderer, font, (uint16_t)33, (uint16_t)126);
-    circleatlas = circleatlas_create(renderer, 254);
     disc_tex = disc_texture_create(renderer);
-    if (!world_camera || !screen_camera || !glyphatlas || !circleatlas) {
+    if (!world_camera || !screen_camera || !glyphatlas) {
         fprintf(stderr, "Failed to create view\n");
         goto cleanup;
     }
@@ -526,12 +519,11 @@ int main(int argc, char **argv) {
         }
 
         const char *switch_names[] = {
-            "funnel", "door", "settle", "lanes",
-            "circle_pit", "two_doors", "make_way", "phantom_jam",
-            "desire_paths", "herd"
+            "evac_fis", "evac_lanes", "evac_react", "evac_smoke", "evac_terrain",
+            "war_ridge", "war_king", "war_cannae", "war_shukai"
         };
-        for (int i = 0; i < 10; ++i) {
-            SDL_Scancode code = (i == 0) ? SDL_SCANCODE_0 : (SDL_Scancode)(SDL_SCANCODE_1 + (i - 1));
+        for (int i = 0; i < 9; ++i) {
+            SDL_Scancode code = (SDL_Scancode)(SDL_SCANCODE_1 + i);
             if (!(curr_keys[code] && !prev_keys[code])) continue;
             World *rebuilt = world_create(4096, 256);
             if (!rebuilt) break;
@@ -640,8 +632,6 @@ int main(int argc, char **argv) {
         }
 
         Swarm *swarm = world_swarm(world);
-        Walls *walls = world_walls(world);
-        HashGrid *hashgrid = world_hashgrid(world);
         uint32_t substeps = 0;
         if (!paused) accumulator += frame_second * PHYSICS_SPEEDUP * sim_mul;
         while (accumulator >= PHYSICS_DT) {
@@ -650,8 +640,6 @@ int main(int argc, char **argv) {
             scenario_after_step(scenario, world, sim_step++);
             substeps++;
             swarm = world_swarm(world);
-            walls = world_walls(world);
-            hashgrid = world_hashgrid(world);
         }
         if (step_once) {
             world_step(world);
@@ -659,19 +647,14 @@ int main(int argc, char **argv) {
             step_once = 0;
             substeps++;
             swarm = world_swarm(world);
-            walls = world_walls(world);
-            hashgrid = world_hashgrid(world);
         }
-        UNUSED(hashgrid);
-        UNUSED(walls);
 
-        int crowd_scene = strcmp(scenario_name, "funnel") != 0 && strcmp(scenario_name, "hardcase") != 0;
-        render_world_sdl(renderer, world_camera, disc_tex, &bg_tex, world, scenario, colour_mode, crowd_scene);
+        render_world_sdl(renderer, world_camera, disc_tex, &bg_tex, world, scenario, colour_mode);
         for (size_t i = 0; i < selection.count; ++i) {
             size_t a = selection.agents[i];
             if (a >= swarm->count) continue;
-            render_circle_float_colored(renderer, world_camera, circleatlas, swarm->r[a] + 2.0f,
-                                        swarm->x[a], swarm->y[a], 255, 255, 255);
+            render_ring_sdl(renderer, world_camera, swarm->x[a], swarm->y[a],
+                            swarm->r[a] + 2.0f, 1.8f, 255, 255, 255);
         }
         Vec2 goal;
         if (mob_goal_point(world, selected, &goal)) {
@@ -698,7 +681,7 @@ int main(int argc, char **argv) {
         float fps = frame_tick > 0 ? 1000.0f / (float)frame_tick : 0.0f;
         SceneHud view;
         scenario_hud(scenario, &view);
-        if (crowd_scene && view.title[0]) {
+        if (view.title[0]) {
             render_text_colored(renderer, screen_camera, glyphatlas, view.title, 24, 18, 27, 36, 68);
             char line[96];
             snprintf(line, sizeof(line), "%s %.1f   %s %.1f", view.a_label, view.a, view.b_label, view.b);
@@ -715,11 +698,6 @@ int main(int argc, char **argv) {
                      mob_alive(world, selected) ? mob_keep_right(world, selected) : 0.0f,
                      colour_mode == 0 ? "mob" : (colour_mode == 1 ? "speed" : "pressure"));
             render_text_colored(renderer, screen_camera, glyphatlas, mobline, 24, 42, 27, 36, 68);
-        } else {
-            char hud[160];
-            snprintf(hud, sizeof(hud), "%s  mob %d  agents %zu  %s  %.0f fps",
-                     scenario_name, (int)selected, swarm->count, paused ? "pause" : "run", fps);
-            render_text_colored(renderer, screen_camera, glyphatlas, hud, 8, 6, 255, 255, 255);
         }
 
         if (perf_start_ms == 0) perf_start_ms = this_tick;
@@ -758,99 +736,11 @@ int main(int argc, char **argv) {
                 (float)WIN_HEIGHT * 1 / ZOOM_SCALE
             });
             #endif
-            #if DEBUG_TEXTURE
-            SDL_Rect src = {0, 0, circleatlas->total_width, circleatlas->total_height};
-            SDL_Rect dst = {10, 10, circleatlas->total_width, circleatlas->total_height};
-            SDL_RenderCopy(renderer, circleatlas->texture, &src, &dst);
-            #endif
-            #if DEBUG_HASHCELL_RECT
-            if (!world_evac_physics(world)) {
-                SDL_SetRenderDrawColor(renderer, 50, 255, 50, 255);
-                HashCell *cell, *tmp;
-                HASH_ITER(hh, hashgrid->hashtable, cell, tmp) {
-                    int32_t cx = cell_key_cx(cell->key);
-                    int32_t cy = cell_key_cy(cell->key);
-                    render_hashcell(renderer, world_camera, CELL_DIM, cx, cy);
-                }
-            }
-            #endif
-            #if DEBUG_HASHCELL_COORD
-            if (!world_evac_physics(world)) {
-                SDL_SetRenderDrawColor(renderer, 50, 255, 50, 255);
-                HashCell *cell, *tmp;
-                HASH_ITER(hh, hashgrid->hashtable, cell, tmp) {
-                    int32_t cx = cell_key_cx(cell->key);
-                    int32_t cy = cell_key_cy(cell->key);
-                    int x = cx * hashgrid->cell_dim;
-                    int y = cy * hashgrid->cell_dim;
-                    char coord_text[32];
-                    snprintf(coord_text, sizeof(coord_text), "(%d, %d)", x, y);
-                    render_text_colored(renderer, screen_camera, glyphatlas, coord_text, x + 10, y + 10, 50, 255, 50);
-                }
-            }
-            #endif
             #if DEBUG_SWARM_COORD
             for (size_t i = 0; i < swarm->count; ++i) {
                 char coord_text[32];
                 snprintf(coord_text, sizeof(coord_text), "(%.0f, %.0f)", swarm->x[i], swarm->y[i]);
                 render_text(renderer, screen_camera, glyphatlas, coord_text, swarm->x[i] + 10, swarm->y[i] - 10);
-            }
-            #endif
-            #if DEBUG_SWARM_NEIGHBOUR
-            if (!world_evac_physics(world)) {
-                SDL_SetRenderDrawColor(renderer, 255, 50, 50, 255);
-                for (size_t a = 0; a < swarm->count; ++a) {
-                    float x = swarm->x[a];
-                    float y = swarm->y[a];
-                    int32_t cx = cell_coord(hashgrid->cell_dim, x);
-                    int32_t cy = cell_coord(hashgrid->cell_dim, y);
-                    for (int8_t i = -1; i <= 1; ++i) {
-                        for (int8_t j = -1; j <= 1; ++j) {
-                            HashCell *adj_cell = hashgrid_find(hashgrid, cx + i, cy + j);
-                            if (!adj_cell) continue;
-                            for (size_t n = 0; n < adj_cell->count; ++n) {
-                                size_t adj_a = adj_cell->indices[n];
-                                if (a == adj_a) continue;
-                                SDL_RenderDrawLine(renderer, x, y, swarm->x[adj_a], swarm->y[adj_a]);
-                            }
-                        }
-                    }
-                }
-            }
-            #endif
-            #if DEBUG_WALLS
-            SDL_SetRenderDrawColor(renderer, 0, 255, 0, 255);
-            for (size_t wi = 0; wi < walls->count; wi++) {
-                int32_t cx1 = (int32_t)floorf(walls->x1[wi] / hashgrid->cell_dim);
-                int32_t cy1 = (int32_t)floorf(walls->y1[wi] / hashgrid->cell_dim);
-                int32_t cx2 = (int32_t)floorf(walls->x2[wi] / hashgrid->cell_dim);
-                int32_t cy2 = (int32_t)floorf(walls->y2[wi] / hashgrid->cell_dim);
-                int32_t dx = abs(cx2 - cx1);
-                int32_t dy = abs(cy2 - cy1);
-                int32_t sx = cx1 < cx2 ? 1 : -1;
-                int32_t sy = cy1 < cy2 ? 1 : -1;
-                int32_t err = dx - dy;
-                int32_t cx = cx1, cy = cy1;
-                for (int i = -1; i <= 1; i++) {
-                    for (int j = -1; j <= 1; j++) {
-                        render_hashcell(renderer, world_camera, CELL_DIM, cx + j, cy + i);
-                    }
-                }
-                while (cx != cx2 || cy != cy2) {
-                    int32_t vx = 0, vy = 0;
-                    int32_t err2 = 2 * err;
-                    if (err2 > -dy) {
-                        err -= dy;
-                        vx += sx;
-                    }
-                    if (err2 < dx) {
-                        err += dx;
-                        vy += sy;
-                    }
-                    cx += vx;
-                    cy += vy;
-                    render_hashcell(renderer, world_camera, CELL_DIM, cx + vx, cy + vy);
-                }
             }
             #endif
         }
@@ -863,7 +753,6 @@ int main(int argc, char **argv) {
     rc = 0;
 cleanup:
     if (perf_frames > 0 && world && world_swarm(world)) {
-        Census census = scenario_funnel_census(world);
         Swarm *swarm = world_swarm(world);
         float mean_fps = perf_stat_frames ? (float)(perf_sum_fps / (double)perf_stat_frames) : 0.0f;
         float mean_dt = perf_stat_frames ? (float)(perf_sum_dt_ms / (double)perf_stat_frames) : 0.0f;
@@ -885,11 +774,7 @@ cleanup:
                 "mean_frame_ms=%.2f\n"
                 "max_frame_ms=%.2f\n"
                 "mean_substeps=%.2f\n"
-                "max_substeps=%u\n"
-                "census_in_beaker=%zu\n"
-                "census_below_floor=%zu\n"
-                "census_above_mouth=%zu\n"
-                "census_elsewhere=%zu\n",
+                "max_substeps=%u\n",
                 scenario_name,
                 swarm->count,
                 perf_frames,
@@ -899,11 +784,7 @@ cleanup:
                 mean_dt,
                 perf_max_frame_ms,
                 mean_sub,
-                perf_max_substeps,
-                census.in_beaker,
-                census.below_floor,
-                census.above_mouth,
-                census.elsewhere);
+                perf_max_substeps);
         }
         if (summary) fclose(summary);
     }
@@ -911,7 +792,6 @@ cleanup:
     agentset_free(&selection);
     scenario_free(scenario);
     world_destroy(world);
-    circleatlas_destroy(circleatlas);
     if (bg_tex) SDL_DestroyTexture(bg_tex);
     if (disc_tex) SDL_DestroyTexture(disc_tex);
     glyphatlas_destroy(glyphatlas);

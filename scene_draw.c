@@ -5,16 +5,6 @@
 #include <string.h>
 #include "common.h"
 
-static void rgb_blend_px(uint8_t *rgb, int w, int h, int x, int y,
-                         uint8_t r, uint8_t g, uint8_t b, float a) {
-    if (x < 0 || y < 0 || x >= w || y >= h || a <= 0.0f) return;
-    if (a > 1.0f) a = 1.0f;
-    size_t i = ((size_t)y * (size_t)w + (size_t)x) * 3u;
-    rgb[i]     = (uint8_t)((float)rgb[i]     * (1.0f - a) + (float)r * a);
-    rgb[i + 1] = (uint8_t)((float)rgb[i + 1] * (1.0f - a) + (float)g * a);
-    rgb[i + 2] = (uint8_t)((float)rgb[i + 2] * (1.0f - a) + (float)b * a);
-}
-
 /* Shared cached 2.5D terrain RGB baker (reused across frames and across both backends). */
 static const uint8_t *baked_terrain_rgb(World *world, int w, int h,
                                         uint8_t bg_r, uint8_t bg_g, uint8_t bg_b) {
@@ -119,21 +109,18 @@ static const uint8_t *compose_smoke_rgb(World *world, int w, int h,
                 uint8_t sr = (uint8_t)(65.0f + sm * 45.0f);
                 uint8_t sg = (uint8_t)(62.0f + sm * 20.0f);
                 uint8_t sb = (uint8_t)(68.0f - sm * 18.0f);
-                rgb_blend_px(s_buf, w, h, x, y, sr, sg, sb, a);
+                scene_rgb_blend(s_buf, w, h, x, y, sr, sg, sb, a);
             }
         }
     }
     return s_buf;
 }
 
-void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario,
-                      int colour_mode, int crowd_scene) {
+void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario, int colour_mode) {
     if (!ops || !world) return;
     int w = WIN_WIDTH;
     int h = WIN_HEIGHT;
-    uint8_t bg_r = crowd_scene ? 238 : 50;
-    uint8_t bg_g = crowd_scene ? 234 : 150;
-    uint8_t bg_b = crowd_scene ? 226 : 255;
+    const uint8_t bg_r = 238, bg_g = 234, bg_b = 226;
 
     if (ops->fill_bg) ops->fill_bg(ops->ctx, bg_r, bg_g, bg_b);
 
@@ -175,12 +162,9 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
 
     /* 4. Walls */
     Walls *walls = world_walls(world);
-    uint8_t wr = crowd_scene ? 27 : 12;
-    uint8_t wg = crowd_scene ? 36 : 16;
-    uint8_t wb = crowd_scene ? 68 : 28;
     for (size_t i = 0; i < walls->count; ++i) {
         ops->thick_line(ops->ctx, walls->x1[i], walls->y1[i], walls->x2[i], walls->y2[i],
-                        7.0f, wr, wg, wb);
+                        7.0f, 27, 36, 68);
     }
 
     Swarm *swarm = world_swarm(world);
@@ -224,7 +208,6 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
         uint8_t r = 43, g = 58, b = 103;
         MobId mob = world_agent_mob(world, i);
         if (mob_alive(world, mob)) mob_rgb(world, mob, &r, &g, &b);
-        else if (!crowd_scene) { r = 255; g = 255; b = 255; }
 
         if (colour_mode == 1) {
             float t = world_agent_speed(world, i) / 80.0f;
@@ -240,7 +223,7 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
             r = (uint8_t)(43.0f + t * 190.0f);
             g = (uint8_t)(58.0f + t * 80.0f);
             b = (uint8_t)(103.0f - t * 40.0f);
-        } else if (evac) {
+        } else {
             if (swarm->state[i] == AGENT_FALLING) {
                 r = 240; g = 105; b = 32;
                 float zg = 0.0f;
@@ -276,103 +259,85 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
             }
         }
 
-        if (evac) {
-            float th = swarm->theta[i];
-            float ct = cosf(th);
-            float st = sinf(th);
-            if (is_combat && swarm->unit_type[i] == UNIT_CAVALRY) {
-                float ext = swarm->r[i] * 0.72f;
-                float mrad = swarm->r[i] * 0.72f;
-                uint8_t mr = (uint8_t)(r * 0.55f + 52.0f);
-                uint8_t mg = (uint8_t)(g * 0.45f + 40.0f);
-                uint8_t mb = (uint8_t)(b * 0.40f + 30.0f);
-                ops->disk(ops->ctx, swarm->x[i] - ct * ext, swarm->y[i] - st * ext, mrad, mr, mg, mb);
-                ops->disk(ops->ctx, swarm->x[i] + ct * ext, swarm->y[i] + st * ext, mrad * 0.92f, mr, mg, mb);
-                if (swarm->state[i] == AGENT_ACTIVE) {
-                    ops->thick_line(ops->ctx,
-                                    swarm->x[i] + ct * swarm->r[i] * 0.5f,
-                                    swarm->y[i] + st * swarm->r[i] * 0.5f,
-                                    swarm->x[i] + ct * swarm->r[i] * 2.1f,
-                                    swarm->y[i] + st * swarm->r[i] * 2.1f,
-                                    1.6f, 240, 228, 180);
-                }
-            } else {
-                float sh = swarm->r[i] * 0.55f;
-                float rad_sh = swarm->r[i] * 0.62f;
-                ops->disk(ops->ctx, swarm->x[i] - st * sh, swarm->y[i] + ct * sh, rad_sh, r, g, b);
-                ops->disk(ops->ctx, swarm->x[i] + st * sh, swarm->y[i] - ct * sh, rad_sh, r, g, b);
-                if (is_combat && swarm->state[i] == AGENT_ACTIVE) {
-                    float fx = swarm->x[i] + ct * swarm->r[i] * 0.90f;
-                    float fy = swarm->y[i] + st * swarm->r[i] * 0.90f;
-                    float sw_len = swarm->r[i] * 0.85f;
-                    if (swarm->unit_type[i] == UNIT_ARCHER) {
-                        ops->thick_line(ops->ctx, fx - st * sw_len, fy + ct * sw_len,
-                                        fx + st * sw_len, fy - ct * sw_len, 1.8f, 170, 128, 62);
-                    } else {
-                        ops->thick_line(ops->ctx, fx - st * sw_len, fy + ct * sw_len,
-                                        fx + st * sw_len, fy - ct * sw_len, 2.2f, 245, 240, 220);
-                    }
+        float th = swarm->theta[i];
+        float ct = cosf(th);
+        float st = sinf(th);
+        if (is_combat && swarm->unit_type[i] == UNIT_CAVALRY) {
+            float ext = swarm->r[i] * 0.72f;
+            float mrad = swarm->r[i] * 0.72f;
+            uint8_t mr = (uint8_t)(r * 0.55f + 52.0f);
+            uint8_t mg = (uint8_t)(g * 0.45f + 40.0f);
+            uint8_t mb = (uint8_t)(b * 0.40f + 30.0f);
+            ops->disk(ops->ctx, swarm->x[i] - ct * ext, swarm->y[i] - st * ext, mrad, mr, mg, mb);
+            ops->disk(ops->ctx, swarm->x[i] + ct * ext, swarm->y[i] + st * ext, mrad * 0.92f, mr, mg, mb);
+            if (swarm->state[i] == AGENT_ACTIVE) {
+                ops->thick_line(ops->ctx,
+                                swarm->x[i] + ct * swarm->r[i] * 0.5f,
+                                swarm->y[i] + st * swarm->r[i] * 0.5f,
+                                swarm->x[i] + ct * swarm->r[i] * 2.1f,
+                                swarm->y[i] + st * swarm->r[i] * 2.1f,
+                                1.6f, 240, 228, 180);
+            }
+        } else {
+            float sh = swarm->r[i] * 0.55f;
+            float rad_sh = swarm->r[i] * 0.62f;
+            ops->disk(ops->ctx, swarm->x[i] - st * sh, swarm->y[i] + ct * sh, rad_sh, r, g, b);
+            ops->disk(ops->ctx, swarm->x[i] + st * sh, swarm->y[i] - ct * sh, rad_sh, r, g, b);
+            if (is_combat && swarm->state[i] == AGENT_ACTIVE) {
+                float fx = swarm->x[i] + ct * swarm->r[i] * 0.90f;
+                float fy = swarm->y[i] + st * swarm->r[i] * 0.90f;
+                float sw_len = swarm->r[i] * 0.85f;
+                if (swarm->unit_type[i] == UNIT_ARCHER) {
+                    ops->thick_line(ops->ctx, fx - st * sw_len, fy + ct * sw_len,
+                                    fx + st * sw_len, fy - ct * sw_len, 1.8f, 170, 128, 62);
+                } else {
+                    ops->thick_line(ops->ctx, fx - st * sw_len, fy + ct * sw_len,
+                                    fx + st * sw_len, fy - ct * sw_len, 2.2f, 245, 240, 220);
                 }
             }
-            uint8_t hr = (uint8_t)(r * 0.72f);
-            uint8_t hg = (uint8_t)(g * 0.72f);
-            uint8_t hb = (uint8_t)(b * 0.72f);
-            if (is_combat && swarm->state[i] == AGENT_ROUTING) {
-                hr = 250; hg = 212; hb = 62;
-            } else if (is_combat && swarm->role[i] == ROLE_KING) {
-                hr = 250; hg = 204; hb = 21;
-            } else if (is_combat && swarm->role[i] == ROLE_LEADER) {
-                hr = 255; hg = 248; hb = 220;
-            } else if (is_combat && swarm->unit_type[i] == UNIT_CAVALRY) {
-                hr = r; hg = g; hb = b;
-            }
-            ops->disk(ops->ctx, swarm->x[i] + ct * swarm->r[i] * 0.12f,
-                      swarm->y[i] + st * swarm->r[i] * 0.12f, swarm->r[i] * 0.52f, hr, hg, hb);
-
-            if (is_combat && swarm->role[i] == ROLE_LEADER && swarm->state[i] == AGENT_ACTIVE) {
-                ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 3.5f, 1.0f, 1.6f, 250, 215, 90);
-                float px = swarm->x[i];
-                float py = swarm->y[i] - swarm->r[i] * 0.4f;
-                ops->thick_line(ops->ctx, px, py, px, py - 18.0f, 1.8f, 60, 45, 30);
-                ops->thick_line(ops->ctx, px + 1.0f, py - 17.0f, px + 11.0f, py - 14.0f, 3.2f, r, g, b);
-                ops->thick_line(ops->ctx, px + 1.0f, py - 17.0f, px + 11.0f, py - 14.0f, 1.2f, 250, 215, 90);
-            } else if (is_combat && swarm->role[i] == ROLE_KING) {
-                ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 4.5f, 1.0f, 2.2f, 245, 190, 25);
-                if (swarm->capture[i] > 0.01f) {
-                    ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 9.0f,
-                                  swarm->capture[i], 3.2f, 220, 38, 38);
-                }
-                if (swarm->state[i] == AGENT_CAPTURED) {
-                    float d = swarm->r[i] * 1.1f;
-                    ops->thick_line(ops->ctx, swarm->x[i] - d, swarm->y[i] - d,
-                                    swarm->x[i] + d, swarm->y[i] + d, 2.5f, 220, 38, 38);
-                    ops->thick_line(ops->ctx, swarm->x[i] - d, swarm->y[i] + d,
-                                    swarm->x[i] + d, swarm->y[i] - d, 2.5f, 220, 38, 38);
-                }
-            }
-            if (swarm->state[i] == AGENT_FALLEN) {
-                float d = swarm->r[i] * 0.75f;
-                ops->thick_line(ops->ctx, swarm->x[i] - d, swarm->y[i] - d,
-                                swarm->x[i] + d, swarm->y[i] + d, 2.0f, 220, 40, 40);
-                ops->thick_line(ops->ctx, swarm->x[i] - d, swarm->y[i] + d,
-                                swarm->x[i] + d, swarm->y[i] - d, 2.0f, 220, 40, 40);
-            }
-            continue;
         }
+        uint8_t hr = (uint8_t)(r * 0.72f);
+        uint8_t hg = (uint8_t)(g * 0.72f);
+        uint8_t hb = (uint8_t)(b * 0.72f);
+        if (is_combat && swarm->state[i] == AGENT_ROUTING) {
+            hr = 250; hg = 212; hb = 62;
+        } else if (is_combat && swarm->role[i] == ROLE_KING) {
+            hr = 250; hg = 204; hb = 21;
+        } else if (is_combat && swarm->role[i] == ROLE_LEADER) {
+            hr = 255; hg = 248; hb = 220;
+        } else if (is_combat && swarm->unit_type[i] == UNIT_CAVALRY) {
+            hr = r; hg = g; hb = b;
+        }
+        ops->disk(ops->ctx, swarm->x[i] + ct * swarm->r[i] * 0.12f,
+                  swarm->y[i] + st * swarm->r[i] * 0.12f, swarm->r[i] * 0.52f, hr, hg, hb);
 
-        ops->disk(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i], r, g, b);
-        float vx = swarm->vx[i];
-        float vy = swarm->vy[i];
-        float sp = sqrtf(vx * vx + vy * vy);
-        if (sp > 2.0f) {
-            float nx = vx / sp;
-            float ny = vy / sp;
-            ops->thick_line(ops->ctx,
-                            swarm->x[i] + nx * swarm->r[i] * 0.2f,
-                            swarm->y[i] + ny * swarm->r[i] * 0.2f,
-                            swarm->x[i] + nx * (swarm->r[i] + 4.0f),
-                            swarm->y[i] + ny * (swarm->r[i] + 4.0f),
-                            2.0f, r, g, b);
+        if (is_combat && swarm->role[i] == ROLE_LEADER && swarm->state[i] == AGENT_ACTIVE) {
+            ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 3.5f, 1.0f, 1.6f, 250, 215, 90);
+            float px = swarm->x[i];
+            float py = swarm->y[i] - swarm->r[i] * 0.4f;
+            ops->thick_line(ops->ctx, px, py, px, py - 18.0f, 1.8f, 60, 45, 30);
+            ops->thick_line(ops->ctx, px + 1.0f, py - 17.0f, px + 11.0f, py - 14.0f, 3.2f, r, g, b);
+            ops->thick_line(ops->ctx, px + 1.0f, py - 17.0f, px + 11.0f, py - 14.0f, 1.2f, 250, 215, 90);
+        } else if (is_combat && swarm->role[i] == ROLE_KING) {
+            ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 4.5f, 1.0f, 2.2f, 245, 190, 25);
+            if (swarm->capture[i] > 0.01f) {
+                ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 9.0f,
+                              swarm->capture[i], 3.2f, 220, 38, 38);
+            }
+            if (swarm->state[i] == AGENT_CAPTURED) {
+                float d = swarm->r[i] * 1.1f;
+                ops->thick_line(ops->ctx, swarm->x[i] - d, swarm->y[i] - d,
+                                swarm->x[i] + d, swarm->y[i] + d, 2.5f, 220, 38, 38);
+                ops->thick_line(ops->ctx, swarm->x[i] - d, swarm->y[i] + d,
+                                swarm->x[i] + d, swarm->y[i] - d, 2.5f, 220, 38, 38);
+            }
+        }
+        if (swarm->state[i] == AGENT_FALLEN) {
+            float d = swarm->r[i] * 0.75f;
+            ops->thick_line(ops->ctx, swarm->x[i] - d, swarm->y[i] - d,
+                            swarm->x[i] + d, swarm->y[i] + d, 2.0f, 220, 40, 40);
+            ops->thick_line(ops->ctx, swarm->x[i] - d, swarm->y[i] + d,
+                            swarm->x[i] + d, swarm->y[i] - d, 2.0f, 220, 40, 40);
         }
     }
 

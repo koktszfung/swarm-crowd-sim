@@ -5,7 +5,6 @@
 #include <stdbool.h>
 #include "swarm.h"
 #include "walls.h"
-#include "hashgrid.h"
 
 typedef struct World World;
 
@@ -81,7 +80,6 @@ uint64_t world_state_hash(const World *world);
 
 Swarm *world_swarm(World *world);
 Walls *world_walls(World *world);
-HashGrid *world_hashgrid(World *world);
 
 uint32_t world_wall_crossings(const World *world);
 uint32_t world_nan_events(const World *world);

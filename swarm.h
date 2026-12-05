@@ -65,5 +65,3 @@ bool   swarm_reserve(Swarm* swarm, size_t extra_capacity);
 void   swarm_add(Swarm* swarm, float r, float x, float y, float vx, float vy, float ax, float ay);
 void   swarm_remove(Swarm* swarm, size_t i);
 void   swarm_destroy(Swarm* swarm);
-
-void   repel(Swarm* swarm, size_t a1, size_t a2, const float k, const float c, const float mu, const float cutoff);

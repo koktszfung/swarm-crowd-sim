@@ -37,13 +37,9 @@ static void style_init(void) {
         sans_font = TTF_OpenFont(sans[i], 15);
 }
 
-static void blend(uint8_t *rgb, int w, int h, int x, int y, uint8_t r, uint8_t g, uint8_t b, float a) {
-    if (x < 0 || y < 0 || x >= w || y >= h || a <= 0.0f) return;
-    if (a > 1.0f) a = 1.0f;
-    size_t i = ((size_t)y * (size_t)w + (size_t)x) * 3u;
-    rgb[i] = (uint8_t)(rgb[i] * (1.0f - a) + r * a);
-    rgb[i + 1] = (uint8_t)(rgb[i + 1] * (1.0f - a) + g * a);
-    rgb[i + 2] = (uint8_t)(rgb[i + 2] * (1.0f - a) + b * a);
+static inline void blend(uint8_t *rgb, int w, int h, int x, int y,
+                         uint8_t r, uint8_t g, uint8_t b, float a) {
+    scene_rgb_blend(rgb, w, h, x, y, r, g, b, a);
 }
 
 static void fill(uint8_t *rgb, int w, int h, uint8_t r, uint8_t g, uint8_t b) {
@@ -204,10 +200,9 @@ static void ppm_ring_arc(void *v, float x, float y, float rad, float frac, float
 
 static int frame_render_rgb(uint8_t *rgb, int w, int h, World *world, const Scenario *scenario, int step) {
     style_init();
-    int crowd = scenario && strcmp(scenario_name(scenario), "funnel") != 0;
     PpmCtx ctx = { rgb, w, h };
     DrawOps ops = { &ctx, ppm_fill_bg, ppm_blit_rgb, ppm_disk, ppm_thick_line, ppm_ring_arc };
-    scene_draw_world(&ops, world, scenario, 0, crowd);
+    scene_draw_world(&ops, world, scenario, 0);
 
     /* Crisp navy frame border */
     for (int i = 10; i < 14; ++i) {

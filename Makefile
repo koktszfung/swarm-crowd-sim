@@ -6,8 +6,8 @@ OMP     ?= -fopenmp
 CFLAGS  := $(OPT) $(OMP) $(WARN) $(STD)
 LDFLAGS := -lSDL2 -lSDL2_ttf -lm
 
-SRCS := main.c swarm.c hashgrid.c mob.c walls.c scenario.c scene_draw.c frames.c render.c
-HDRS := common.h swarm.h hashgrid.h walls.h mob.h scenario.h scene_draw.h render.h
+SRCS := main.c swarm.c mob.c walls.c scenario.c scene_draw.c frames.c render.c
+HDRS := common.h swarm.h walls.h mob.h scenario.h scene_draw.h render.h
 TARGET := main
 
 .PHONY: all release debug asan test clean

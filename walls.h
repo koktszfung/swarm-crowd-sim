@@ -27,9 +27,6 @@ void   walls_add(Walls* walls, float x1, float y1, float x2, float y2);
 void   walls_destroy(Walls* walls);
 void   walls_build_grid(Walls* walls, float cell_size);
 
-// Same contact terms as repel. The segment does not move, so only the agent accelerates.
-void   repel_wall(Swarm* swarm, size_t a, float x1, float y1, float x2, float y2, const float k, const float c, const float mu);
-
 /* Physically grounded wall social repulsion + Helbing/Coulomb contact for one segment.
    Returns the normal contact force (N) on agent a. */
 float  repel_wall_helbing(Swarm* swarm, size_t a, float x1, float y1, float x2, float y2,
