@@ -5,6 +5,7 @@
 #include <SDL2/SDL_ttf.h>
 #include "common.h"
 #include "swarm.h"
+#include "scene_draw.h"
 
 typedef struct {
     float x, y;
@@ -40,15 +41,17 @@ CircleAtlas* circleatlas_create(SDL_Renderer* renderer, size_t idxmax);
 void circleatlas_destroy(CircleAtlas* circleatlas);
 
 void render_circle(SDL_Renderer* renderer, Camera* camera, CircleAtlas* circleatlas, float radius, int x, int y);
-void render_circle_colored(SDL_Renderer* renderer, Camera* camera, CircleAtlas* circleatlas, float radius, int x, int y, uint8_t r, uint8_t g, uint8_t b);
 void render_circle_float(SDL_Renderer* renderer, Camera* camera, CircleAtlas* circleatlas, float radius, float x, float y);
 void render_circle_float_colored(SDL_Renderer* renderer, Camera* camera, CircleAtlas* circleatlas, float radius, float x, float y, uint8_t r, uint8_t g, uint8_t b);
 
 SDL_Texture *disc_texture_create(SDL_Renderer *renderer);
-/* One draw for every agent: a pre-rendered disc, tinted per agent, plus a heading tick.
-   rgb is count*3 bytes, or NULL for a single navy colour. */
 void render_discs_batch(SDL_Renderer *renderer, const Camera *camera, SDL_Texture *disc,
                         const Swarm *swarm, const uint8_t *rgb, int headings);
+
+/* Full-parity SDL2 world renderer backed by scene_draw_world() + Camera pan/zoom. */
+void render_world_sdl(SDL_Renderer *renderer, const Camera *camera, SDL_Texture *disc,
+                      SDL_Texture **bg_tex, World *world, const Scenario *scenario,
+                      int colour_mode, int crowd_scene);
 
 void render_hashcell(SDL_Renderer* renderer, Camera* camera, float cell_dim, int32_t cx, int32_t cy);
 void render_segment(SDL_Renderer* renderer, Camera* camera, float x1, float y1, float x2, float y2);

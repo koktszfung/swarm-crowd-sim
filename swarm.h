@@ -67,7 +67,3 @@ void   swarm_remove(Swarm* swarm, size_t i);
 void   swarm_destroy(Swarm* swarm);
 
 void   repel(Swarm* swarm, size_t a1, size_t a2, const float k, const float c, const float mu, const float cutoff);
-
-/* Physically grounded Helbing + Coulomb contact between a1 and a2 (a1 > a2).
-   Applies forces divided by agent mass and returns the normal contact force (N). */
-float  repel_helbing(Swarm* swarm, size_t a1, size_t a2, float k, float c, float mu, float kappa, float dt);

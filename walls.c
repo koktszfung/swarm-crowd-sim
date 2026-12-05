@@ -66,18 +66,6 @@ void walls_add(Walls *walls, float x1, float y1, float x2, float y2) {
     walls->grid_valid = 0;
 }
 
-void walls_remove(Walls *walls, size_t i) {
-    if (i >= walls->count) return;
-    walls->count--;
-    if (i != walls->count) {
-        walls->x1[i] = walls->x1[walls->count];
-        walls->y1[i] = walls->y1[walls->count];
-        walls->x2[i] = walls->x2[walls->count];
-        walls->y2[i] = walls->y2[walls->count];
-    }
-    walls->grid_valid = 0;
-}
-
 void walls_destroy(Walls *walls) {
     if (!walls) return;
 

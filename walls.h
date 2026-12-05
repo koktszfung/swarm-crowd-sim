@@ -24,7 +24,6 @@ typedef struct {
 Walls* walls_create(size_t initial_capacity);
 bool   walls_reserve(Walls* walls, size_t extra_capacity);
 void   walls_add(Walls* walls, float x1, float y1, float x2, float y2);
-void   walls_remove(Walls* walls, size_t i);
 void   walls_destroy(Walls* walls);
 void   walls_build_grid(Walls* walls, float cell_size);
 

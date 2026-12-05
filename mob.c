@@ -532,9 +532,6 @@ uint32_t world_wall_crossings(const World *world) { return world ? world->crossi
 uint32_t world_nan_events(const World *world) { return world ? world->nan_events : 0; }
 float world_overlap_peak(const World *world) { return world ? world->overlap_peak : 0.0f; }
 float world_overlap_now(const World *world) { return world ? world->overlap_now : 0.0f; }
-void world_reset_overlap_peak(World *world) {
-    if (world) world->overlap_peak = 0.0f;
-}
 uint32_t world_touching_peak(const World *world) { return world ? world->touching_peak : 0; }
 uint32_t world_escapes(const World *world) { return world ? world->escapes : 0; }
 uint32_t world_inside_walls(const World *world) { return world ? world->inside_wall : 0; }
@@ -2011,12 +2008,6 @@ void world_set_crush_limits(World *w, float force_threshold_n, float duration_s)
     w->crush_duration_s = duration_s > 0.05f ? duration_s : 0.05f;
 }
 
-void world_set_agent_mass(World *w, size_t agent, float mass) {
-    if (!w || agent >= w->swarm->count) return;
-    if (mass < 0.1f) mass = 0.1f;
-    w->swarm->mass[agent] = mass;
-}
-
 void mob_assign_masses(World *w, MobId id, float mass_min, float mass_max) {
     const Mob *m = mob_ptr_c(w, id);
     if (!m) return;
@@ -2068,15 +2059,6 @@ void world_set_height(World *w, int cx, int cy, float z_meters) {
     if (!w || !w->height || cx < 0 || cy < 0 || cx >= FLOW_W || cy >= FLOW_H) return;
     w->height[(size_t)cy * FLOW_W + (size_t)cx] = z_meters;
     w->cost_epoch++;
-}
-
-float world_height_at_cell(const World *w, int cx, int cy) {
-    if (!w || !w->height) return 0.0f;
-    if (cx < 0) cx = 0;
-    if (cy < 0) cy = 0;
-    if (cx >= FLOW_W) cx = FLOW_W - 1;
-    if (cy >= FLOW_H) cy = FLOW_H - 1;
-    return w->height[(size_t)cy * FLOW_W + (size_t)cx];
 }
 
 void world_sample_terrain(const World *w, float x, float y, float *z_m, float *gx, float *gy) {
@@ -3048,11 +3030,6 @@ int world_add_exit(World *w, float x, float y, float width_m) {
     w->exits[idx].queue = 0;
     w->exits[idx].smoke_level = 0.0f;
     return idx;
-}
-
-void world_set_exit_open(World *w, int exit_idx, int open) {
-    if (!w || exit_idx < 0 || exit_idx >= w->exit_count) return;
-    w->exits[exit_idx].open = open ? 1 : 0;
 }
 
 void world_set_dynamic_routing(World *w, int enabled) {

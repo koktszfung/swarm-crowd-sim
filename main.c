@@ -370,6 +370,7 @@ int main(int argc, char **argv) {
     GlyphAtlas *glyphatlas = NULL;
     CircleAtlas *circleatlas = NULL;
     SDL_Texture *disc_tex = NULL;
+    SDL_Texture *bg_tex = NULL;
     World *world = NULL;
     Scenario *scenario = NULL;
     FILE *perf_csv = NULL;
@@ -662,57 +663,15 @@ int main(int argc, char **argv) {
             hashgrid = world_hashgrid(world);
         }
         UNUSED(hashgrid);
+        UNUSED(walls);
 
         int crowd_scene = strcmp(scenario_name, "funnel") != 0 && strcmp(scenario_name, "hardcase") != 0;
-        if (crowd_scene) SDL_SetRenderDrawColor(renderer, 238, 234, 226, 255);
-        else SDL_SetRenderDrawColor(renderer, 50, 150, 255, 255);
-        SDL_RenderClear(renderer);
-        static uint8_t *agent_rgb;
-        static size_t agent_rgb_cap;
-        if (agent_rgb_cap < swarm->count) {
-            uint8_t *grown = realloc(agent_rgb, swarm->count * 3u);
-            if (grown) {
-                agent_rgb = grown;
-                agent_rgb_cap = swarm->count;
-            }
-        }
-        if (agent_rgb) {
-            for (size_t i = 0; i < swarm->count; ++i) {
-                uint8_t cr = 43, cg = 58, cb = 103;
-                MobId mob = world_agent_mob(world, i);
-                if (mob_alive(world, mob)) mob_rgb(world, mob, &cr, &cg, &cb);
-                else if (!crowd_scene) { cr = 255; cg = 255; cb = 255; }
-                if (colour_mode == 1) {
-                    float t = world_agent_speed(world, i) / 80.0f;
-                    if (t < 0.0f) t = 0.0f;
-                    if (t > 1.0f) t = 1.0f;
-                    cr = (uint8_t)(43 + t * 180.0f);
-                    cg = (uint8_t)(90 - t * 40.0f);
-                    cb = (uint8_t)(103 - t * 70.0f);
-                } else if (colour_mode == 2) {
-                    float t = world_agent_pressure(world, i) / 300.0f;
-                    if (t < 0.0f) t = 0.0f;
-                    if (t > 1.0f) t = 1.0f;
-                    cr = (uint8_t)(43 + t * 190.0f);
-                    cg = (uint8_t)(58 + t * 80.0f);
-                    cb = (uint8_t)(103 - t * 40.0f);
-                }
-                agent_rgb[i * 3u] = cr;
-                agent_rgb[i * 3u + 1u] = cg;
-                agent_rgb[i * 3u + 2u] = cb;
-            }
-            render_discs_batch(renderer, world_camera, disc_tex, swarm, agent_rgb, 1);
-        }
+        render_world_sdl(renderer, world_camera, disc_tex, &bg_tex, world, scenario, colour_mode, crowd_scene);
         for (size_t i = 0; i < selection.count; ++i) {
             size_t a = selection.agents[i];
             if (a >= swarm->count) continue;
             render_circle_float_colored(renderer, world_camera, circleatlas, swarm->r[a] + 2.0f,
                                         swarm->x[a], swarm->y[a], 255, 255, 255);
-        }
-        if (crowd_scene) SDL_SetRenderDrawColor(renderer, 27, 36, 68, 255);
-        else SDL_SetRenderDrawColor(renderer, 12, 16, 28, 255);
-        for (size_t i = 0; i < walls->count; ++i) {
-            render_segment(renderer, world_camera, walls->x1[i], walls->y1[i], walls->x2[i], walls->y2[i]);
         }
         Vec2 goal;
         if (mob_goal_point(world, selected, &goal)) {
@@ -805,25 +764,29 @@ int main(int argc, char **argv) {
             SDL_RenderCopy(renderer, circleatlas->texture, &src, &dst);
             #endif
             #if DEBUG_HASHCELL_RECT
-            SDL_SetRenderDrawColor(renderer, 50, 255, 50, 255);
-            HashCell *cell, *tmp;
-            HASH_ITER(hh, hashgrid->hashtable, cell, tmp) {
-                int32_t cx = cell_key_cx(cell->key);
-                int32_t cy = cell_key_cy(cell->key);
-                render_hashcell(renderer, world_camera, CELL_DIM, cx, cy);
+            if (!world_evac_physics(world)) {
+                SDL_SetRenderDrawColor(renderer, 50, 255, 50, 255);
+                HashCell *cell, *tmp;
+                HASH_ITER(hh, hashgrid->hashtable, cell, tmp) {
+                    int32_t cx = cell_key_cx(cell->key);
+                    int32_t cy = cell_key_cy(cell->key);
+                    render_hashcell(renderer, world_camera, CELL_DIM, cx, cy);
+                }
             }
             #endif
             #if DEBUG_HASHCELL_COORD
-            SDL_SetRenderDrawColor(renderer, 50, 255, 50, 255);
-            HashCell *cell, *tmp;
-            HASH_ITER(hh, hashgrid->hashtable, cell, tmp) {
-                int32_t cx = cell_key_cx(cell->key);
-                int32_t cy = cell_key_cy(cell->key);
-                int x = cx * hashgrid->cell_dim;
-                int y = cy * hashgrid->cell_dim;
-                char coord_text[32];
-                snprintf(coord_text, sizeof(coord_text), "(%d, %d)", x, y);
-                render_text_colored(renderer, screen_camera, glyphatlas, coord_text, x + 10, y + 10, 50, 255, 50);
+            if (!world_evac_physics(world)) {
+                SDL_SetRenderDrawColor(renderer, 50, 255, 50, 255);
+                HashCell *cell, *tmp;
+                HASH_ITER(hh, hashgrid->hashtable, cell, tmp) {
+                    int32_t cx = cell_key_cx(cell->key);
+                    int32_t cy = cell_key_cy(cell->key);
+                    int x = cx * hashgrid->cell_dim;
+                    int y = cy * hashgrid->cell_dim;
+                    char coord_text[32];
+                    snprintf(coord_text, sizeof(coord_text), "(%d, %d)", x, y);
+                    render_text_colored(renderer, screen_camera, glyphatlas, coord_text, x + 10, y + 10, 50, 255, 50);
+                }
             }
             #endif
             #if DEBUG_SWARM_COORD
@@ -834,20 +797,22 @@ int main(int argc, char **argv) {
             }
             #endif
             #if DEBUG_SWARM_NEIGHBOUR
-            SDL_SetRenderDrawColor(renderer, 255, 50, 50, 255);
-            for (size_t a = 0; a < swarm->count; ++a) {
-                float x = swarm->x[a];
-                float y = swarm->y[a];
-                int32_t cx = cell_coord(hashgrid->cell_dim, x);
-                int32_t cy = cell_coord(hashgrid->cell_dim, y);
-                for (int8_t i = -1; i <= 1; ++i) {
-                    for (int8_t j = -1; j <= 1; ++j) {
-                        HashCell *adj_cell = hashgrid_find(hashgrid, cx + i, cy + j);
-                        if (!adj_cell) continue;
-                        for (size_t n = 0; n < adj_cell->count; ++n) {
-                            size_t adj_a = adj_cell->indices[n];
-                            if (a == adj_a) continue;
-                            SDL_RenderDrawLine(renderer, x, y, swarm->x[adj_a], swarm->y[adj_a]);
+            if (!world_evac_physics(world)) {
+                SDL_SetRenderDrawColor(renderer, 255, 50, 50, 255);
+                for (size_t a = 0; a < swarm->count; ++a) {
+                    float x = swarm->x[a];
+                    float y = swarm->y[a];
+                    int32_t cx = cell_coord(hashgrid->cell_dim, x);
+                    int32_t cy = cell_coord(hashgrid->cell_dim, y);
+                    for (int8_t i = -1; i <= 1; ++i) {
+                        for (int8_t j = -1; j <= 1; ++j) {
+                            HashCell *adj_cell = hashgrid_find(hashgrid, cx + i, cy + j);
+                            if (!adj_cell) continue;
+                            for (size_t n = 0; n < adj_cell->count; ++n) {
+                                size_t adj_a = adj_cell->indices[n];
+                                if (a == adj_a) continue;
+                                SDL_RenderDrawLine(renderer, x, y, swarm->x[adj_a], swarm->y[adj_a]);
+                            }
                         }
                     }
                 }
@@ -947,6 +912,7 @@ cleanup:
     scenario_free(scenario);
     world_destroy(world);
     circleatlas_destroy(circleatlas);
+    if (bg_tex) SDL_DestroyTexture(bg_tex);
     if (disc_tex) SDL_DestroyTexture(disc_tex);
     glyphatlas_destroy(glyphatlas);
     camera_destroy(screen_camera);
