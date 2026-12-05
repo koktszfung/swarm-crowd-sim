@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "mob.h"
+#include "ai_general.h"
 
 static MobParams test_infantry(void) {
     MobParams p;
@@ -363,6 +364,86 @@ static void check_wego_queue(void) {
     world_destroy(w);
 }
 
+static uint64_t run_ai_vs_ai(uint32_t seed, int *out_blue, int *out_red) {
+    World *w = world_create(320, 32);
+    assert(w != NULL);
+    world_seed(w, seed);
+    world_enable_combat(w, 1);
+    world_set_evac_physics(w, 1, 2, 18.0f);
+
+    /* Blue (Tactician): 60 Inf + 30 Cav + 30 Archers */
+    MobId bi = mob_create(w, test_infantry());
+    MobId bc = mob_create(w, test_infantry());
+    MobId ba = mob_create(w, test_infantry());
+    mob_spawn_rect(w, bi, 60, region_rect(140.0f, 220.0f, 90.0f, 160.0f), seed + 1u);
+    mob_spawn_rect(w, bc, 30, region_rect(140.0f, 430.0f, 80.0f, 90.0f),  seed + 2u);
+    mob_spawn_rect(w, ba, 30, region_rect(110.0f,  90.0f, 80.0f, 90.0f),  seed + 3u);
+    mob_set_faction(w, bi, 1); mob_set_unit_type(w, bi, UNIT_INFANTRY);
+    mob_set_faction(w, bc, 1); mob_set_unit_type(w, bc, UNIT_CAVALRY);
+    mob_set_faction(w, ba, 1); mob_set_unit_type(w, ba, UNIT_ARCHER);
+
+    /* Red (Aggressive): 60 Inf + 30 Cav + 30 Archers */
+    MobId ri = mob_create(w, test_infantry());
+    MobId rc = mob_create(w, test_infantry());
+    MobId ra = mob_create(w, test_infantry());
+    mob_spawn_rect(w, ri, 60, region_rect(570.0f, 220.0f, 90.0f, 160.0f), seed + 11u);
+    mob_spawn_rect(w, rc, 30, region_rect(570.0f,  90.0f, 80.0f, 90.0f),  seed + 12u);
+    mob_spawn_rect(w, ra, 30, region_rect(610.0f, 430.0f, 80.0f, 90.0f),  seed + 13u);
+    mob_set_faction(w, ri, 2); mob_set_unit_type(w, ri, UNIT_INFANTRY);
+    mob_set_faction(w, rc, 2); mob_set_unit_type(w, rc, UNIT_CAVALRY);
+    mob_set_faction(w, ra, 2); mob_set_unit_type(w, ra, UNIT_ARCHER);
+
+    /* 3 Simultaneous WEGO turns: Blue Tactician vs Red Aggressive (0.35 randomness) */
+    for (int turn = 1; turn <= 3; ++turn) {
+        world_wego_clear_orders(w, 0);
+        world_wego_ai_plan(w, 1, GEN_TACTICIAN,  0.35f);
+        world_wego_ai_plan(w, 2, GEN_AGGRESSIVE, 0.35f);
+        assert(world_wego_order_count(w) >= 4);
+        world_wego_commit(w);
+        for (int s = 0; s < 300; ++s) world_step(w);
+    }
+
+    assert(world_nan_events(w) == 0);
+    assert(world_wall_crossings(w) == 0);
+    int b_act = 0, b_rt = 0, b_dead = 0, r_act = 0, r_rt = 0, r_dead = 0;
+    world_faction_stats(w, 1, &b_act, &b_rt, &b_dead);
+    world_faction_stats(w, 2, &r_act, &r_rt, &r_dead);
+    *out_blue = b_act;
+    *out_red = r_act;
+    uint64_t h = world_state_hash(w);
+    world_destroy(w);
+    return h;
+}
+
+static void check_ai_general(void) {
+    /* 1. Verify reactive rule: infantry forms anti-cavalry square when cavalry closes within 8 m */
+    World *w = world_create(128, 32);
+    assert(w != NULL);
+    world_seed(w, 55u);
+    world_enable_combat(w, 1);
+    world_set_evac_physics(w, 1, 2, 18.0f);
+    MobId inf = mob_create(w, test_infantry());
+    MobId cav = mob_create(w, test_infantry());
+    mob_spawn_rect(w, inf, 40, region_rect(300.0f, 250.0f, 60.0f, 100.0f), 55u);
+    mob_spawn_rect(w, cav, 25, region_rect(410.0f, 250.0f, 60.0f, 100.0f), 56u);
+    mob_set_faction(w, inf, 1); mob_set_unit_type(w, inf, UNIT_INFANTRY);
+    mob_set_faction(w, cav, 2); mob_set_unit_type(w, cav, UNIT_CAVALRY);
+    world_wego_ai_plan(w, 1, GEN_DEFENSIVE, 0.0f);
+    WegoOrder o;
+    assert(world_wego_order_count(w) == 1);
+    assert(world_wego_order_info(w, 0, &o));
+    assert(o.shape == FORM_SQUARE && o.doctrine == DRILL_BRACE);
+    world_destroy(w);
+
+    /* 2. Verify AI vs AI (Tactician vs Aggressive) with randomness=0.35 is bit-for-bit deterministic */
+    int b1 = 0, r1 = 0, b2 = 0, r2 = 0;
+    uint64_t h1 = run_ai_vs_ai(77u, &b1, &r1);
+    uint64_t h2 = run_ai_vs_ai(77u, &b2, &r2);
+    assert(h1 == h2 && b1 == b2 && r1 == r2);
+    printf("  OK AI General: anti-cav SQUARE+BRACE verified; AI-vs-AI (Tactician %d vs Aggressive %d) hash=%llu\n",
+           b1, r1, (unsigned long long)h1);
+}
+
 int main(void) {
     const int ns[] = {1, 7, 15, 50, 137, 250};
     const int shapes[] = {FORM_LINE, FORM_WEDGE, FORM_RING, FORM_SQUARE, FORM_SKIRMISH};
@@ -383,6 +464,8 @@ int main(void) {
     check_command_hierarchy();
     printf("=== Stage 4 WEGO Simultaneous Turn-Based Tests ===\n");
     check_wego_queue();
-    printf("ALL FORMATION, DOCTRINE, HIERARCHY & WEGO TESTS PASSED\n");
+    printf("=== Stage 5 Rule-Based AI General Tests ===\n");
+    check_ai_general();
+    printf("ALL FORMATION, DOCTRINE, HIERARCHY, WEGO & AI TESTS PASSED\n");
     return 0;
 }

@@ -68,12 +68,13 @@ Physics steps use a fixed `dt` of 0.01 s. The RNG (`xorshift32` in `common.h`) i
 | `common.h` | Shared constants, `xorshift32` PRNG, window/physics parameters |
 | `swarm.h` / `swarm.c` | Structure-of-Arrays (SoA) agent storage (75 kg metric default mass, kinematics, states, combat, morale, stamina, formations) |
 | `walls.h` / `walls.c` | Segment wall storage, swept anti-tunneling (`wall_block_tunnel`), and 2D LOS raycasting |
-| `mob.h` / `mob.c` | Unified metric Helbing + CSR spatial grid + OpenMP engine, Dijkstra flow fields, smoke, 2.5D terrain, combined-arms combat, tactical AI |
+| `mob.h` / `mob.c` | Unified metric Helbing + CSR spatial grid + OpenMP engine, Dijkstra flow fields, smoke, 2.5D terrain, combined-arms combat, tactical AI, WEGO orders |
+| `ai_general.h` / `ai_general.c` | Utility-scored rule-based AI General (`GEN_TACTICIAN`, `GEN_AGGRESSIVE`, `GEN_DEFENSIVE`) with controlled seeded randomness for 1P WEGO and AI-vs-AI |
 | `scenario.h` / `scenario.c` | 9 evacuation and medieval war scenarios, metrics, HUD state, and CSV/CLI reporting |
-| `scene_draw.h` / `scene_draw.c` | Canonical `DrawOps` world renderer (terrain, smoke, units, ballistic arrows, King halos, banners) |
+| `scene_draw.h` / `scene_draw.c` | Canonical `DrawOps` world renderer (terrain, smoke, units, ballistic arrows, King halos, banners, WEGO ghost orders) |
 | `render.h` / `render.c` | Interactive SDL2 backend + camera + glyph atlas |
 | `frames.c` | Headless software rasterizer + PPM/video frame composer backed by `scene_draw_world` |
-| `main.c` | CLI (`--headless`, `--shot`, `--record`, `--bench`) and interactive SDL2 loop |
+| `main.c` | CLI (`--headless`, `--shot`, `--record`, `--bench`, `--wego`) and interactive SDL2 loop |
 
 ### Highlights
 - **Unified Rendering (`scene_draw.c`):** Both interactive SDL2 (`render.c`) and headless PPM capture (`frames.c`) share `scene_draw_world`, guaranteeing full visual parity for 2.5D terrain contours, smoke plumes, fire cores, exits, group tethers, unit silhouettes (Infantry shields, Archer bows, Cavalry warhorses & lances), Leader pennants, King halos & capture arcs, 3D parabolic ballistic arrow volleys, and macro unit strength banners.
@@ -81,7 +82,7 @@ Physics steps use a fixed `dt` of 0.01 s. The RNG (`xorshift32` in `common.h`) i
 - **Arbitrary-$N$ Parametric Formations & File-Closing (`mob.c`, `swarm.c`):** `mob_set_formation_auto` scales `FORM_LINE`, `FORM_WEDGE`, `FORM_RING`, `FORM_SQUARE` (hollow anti-cavalry square), and `FORM_SKIRMISH` (loose 2.2× staggered order) smoothly for any soldier count $N \ge 1$. Persistent `(form_file, form_rank)` coordinates let rear ranks step straight forward into front-rank casualty gaps without lateral cross-streaming.
 - **Soldier Micro-AI & Unit Doctrines (`mob.c`):** `mob_set_doctrine` equips units with automatic drill: `DRILL_ROTATE_RANKS` (Roman rank relief — cyclic file swap when front ranks tire, with faster rear-rank stamina recovery and a brief swap vulnerability window), `DRILL_BRACE` (tight anti-cavalry shield wall that blunts frontal charges at 0.55× speed), `DRILL_PUSH` (aggressive shock assault with higher stamina burn), and `DRILL_SKIRMISH` (automatic kiting away from approaching melee).
 - **Player-Designed Command Hierarchies (`mob.c`):** `world_cmd_build_hierarchy` and `world_cmd_issue_order` let players compose *Kingdom*-style org charts (e.g., 5-man *Go* squads → Companies → Regiments → General) or flat instant-reaction strike units, with real trade-offs between per-hop order relay latency and decapitation panic resilience, automatic veteran succession, and senior commander rally auras.
-- **Simultaneous Turn-Based WEGO (`mob.c`, `scene_draw.c`, `main.c`):** Launch with `--wego` or press `V` in-game to plan blind turns (`PLAN BLUE` → optional `PLAN RED` hotseat → `4.0 s` simultaneous `RESOLVE`). Right-drag to place formation footprints & facing, cycle Formation (`Q`), Doctrine (`E`), and Delay (`X`), and hit `Enter` to commit. Ghost order arrows and footprints render identically in SDL2 and headless PPM/video via `scene_draw_world`.
+- **Simultaneous Turn-Based WEGO & Rule-Based AI General (`mob.c`, `ai_general.c`, `scene_draw.c`, `main.c`):** Launch with `--wego` or press `V` in-game to plan blind turns (`PLAN BLUE` → optional `PLAN RED` hotseat or automatic AI General response → `4.0 s` simultaneous `RESOLVE`). Right-drag to place formation footprints & facing, cycle Formation (`Q`), Doctrine (`E`), Delay (`X`), and AI General personality (`K`: `Tactician` / `Aggressive` / `Defensive`), and hit `Enter` to commit.
 - **Combined-Arms & Tactical AI (`mob.c`, `scenario.c`):** Elastic Push-of-War (`mob_set_formation_flex`), Reactive Generals (`AI_HOLD_COUNTER`, `AI_RESERVE`), Heavy Cavalry charge momentum & knockback (`UNIT_CAVALRY`), 2.5D LOS Archers (`UNIT_ARCHER`), frontline stamina recovery & fatigue cadence, and King encirclement surrender.
 
 ## Controls
@@ -89,7 +90,7 @@ Physics steps use a fixed `dt` of 0.01 s. The RNG (`xorshift32` in `common.h`) i
 | Key | Action |
 | --- | --- |
 | `1–9` | Switch scenarios (`evac_fis`, `evac_lanes`, `evac_react`, `evac_smoke`, `evac_terrain`, `war_ridge`, `war_king`, `war_cannae`, `war_shukai`) |
-| `V` / `H` | Toggle WEGO simultaneous turn-based mode / toggle 2P hotseat (`PLAN BLUE → PLAN RED → RESOLVE`) |
+| `V` / `H` / `K` | Toggle WEGO mode / toggle 2P hotseat / cycle 1P AI General personality (`Tactician`, `Aggressive`, `Defensive`) |
 | `Q` / `E` / `X` | (WEGO) Cycle Formation (`LINE`, `WEDGE`, `RING`, `SQUARE`, `SKIRMISH`), Doctrine (`NONE`, `ROTATE`, `BRACE`, `PUSH`, `SKIRMISH`), Delay (`0 / 1.5 / 3.0 s`) |
 | Right-drag / `Enter` | (WEGO) Deploy ghost formation order / commit simultaneous `4.0 s` turn |
 | `Space` / `.` | Pause / step one physics tick |
@@ -107,7 +108,7 @@ Physics steps use a fixed `dt` of 0.01 s. The RNG (`xorshift32` in `common.h`) i
 ## CI & Regression Tests
 
 GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs `make test`, which compiles with `-O2 -fopenmp -Wall -Wextra -Werror -std=c17` and executes:
-1. [tools/test_formations.c](tools/test_formations.c) — Arbitrary-$N$ formations ($N \in \{1, 7, 15, 50, 137, 250\}$ across all 5 shapes), file-closing, Roman rank rotation, Shield Wall vs. Cavalry, Skirmish kiting, *Kingdom*-style command hierarchy trade-offs, and WEGO simultaneous turn commits.
+1. [tools/test_formations.c](tools/test_formations.c) — Arbitrary-$N$ formations ($N \in \{1, 7, 15, 50, 137, 250\}$ across all 5 shapes), file-closing, Roman rank rotation, Shield Wall vs. Cavalry, Skirmish kiting, *Kingdom*-style command hierarchy trade-offs, WEGO simultaneous commits, and AI General anti-cavalry response + AI-vs-AI determinism.
 2. [tools/test_regression.sh](tools/test_regression.sh) — Bit-for-bit OpenMP determinism (`OMP_NUM_THREADS=1` vs `2` on `war_shukai`), `crossings=0 nan=0` across all 9 scenarios, and headless PPM render smoke test (`--shot war_shukai`).
 
 ## License

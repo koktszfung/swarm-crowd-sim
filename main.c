@@ -18,6 +18,7 @@
 #include "render.h"
 #include "mob.h"
 #include "scenario.h"
+#include "ai_general.h"
 
 int frame_write_ppm(const char *path, World *world, const Scenario *scenario, int step);
 int frame_fill(uint8_t *dst, int dw, int dh, World *world, const Scenario *scenario, int step, int moblist);
@@ -402,6 +403,7 @@ int main(int argc, char **argv) {
     int wego_shape = FORM_LINE;
     int wego_drill = DRILL_ROTATE_RANKS;
     int wego_delay_idx = 0;
+    GeneralStyle wego_ai_style = GEN_TACTICIAN;
     int rdragging = 0;
     float rdrag_x0 = 0.0f, rdrag_y0 = 0.0f, rdrag_x1 = 0.0f, rdrag_y1 = 0.0f;
     const float wego_delays[3] = {0.0f, 1.5f, 3.0f};
@@ -688,6 +690,9 @@ int main(int argc, char **argv) {
         }
         if (wego_mode) {
             if (curr_keys[SDL_SCANCODE_H] && !prev_keys[SDL_SCANCODE_H]) wego_hotseat = !wego_hotseat;
+            if (curr_keys[SDL_SCANCODE_K] && !prev_keys[SDL_SCANCODE_K]) {
+                wego_ai_style = (GeneralStyle)(((int)wego_ai_style + 1) % 3);
+            }
             if (curr_keys[SDL_SCANCODE_Q] && !prev_keys[SDL_SCANCODE_Q]) wego_shape = (wego_shape + 1) % 5;
             if (curr_keys[SDL_SCANCODE_E] && !prev_keys[SDL_SCANCODE_E]) wego_drill = (wego_drill + 1) % 5;
             if (curr_keys[SDL_SCANCODE_X] && !prev_keys[SDL_SCANCODE_X]) wego_delay_idx = (wego_delay_idx + 1) % 3;
@@ -696,6 +701,9 @@ int main(int argc, char **argv) {
                 if (wph == WEGO_PLAN_BLUE && wego_hotseat) {
                     world_wego_set_phase(world, WEGO_PLAN_RED, wego_turn, 0);
                 } else if (wph == WEGO_PLAN_BLUE || wph == WEGO_PLAN_RED) {
+                    if (!wego_hotseat && wph == WEGO_PLAN_BLUE) {
+                        world_wego_ai_plan(world, 2, wego_ai_style, 0.35f);
+                    }
                     world_wego_commit(world);
                     wego_steps_left = 400; /* 4.0 s simultaneous resolution */
                     world_wego_set_phase(world, WEGO_RESOLVE, wego_turn, wego_steps_left);
@@ -804,9 +812,10 @@ int main(int argc, char **argv) {
                 const char *ph_str = (wph == WEGO_PLAN_BLUE) ? "PLAN BLUE" :
                                      (wph == WEGO_PLAN_RED)  ? "PLAN RED"  : "RESOLVE";
                 snprintf(mobline, sizeof(mobline),
-                         "WEGO T%d [%s] %s  mob %d  Q:%s  E:%s  X:+%.1fs  RightDrag=order  Enter=commit",
+                         "WEGO T%d [%s] %s  mob %d  Q:%s  E:%s  X:+%.1fs  K:%s  RightDrag=order  Enter=commit",
                          wego_turn, ph_str, wego_hotseat ? "2P" : "1P", (int)selected,
-                         shapes[wego_shape], drills[wego_drill], wego_delays[wego_delay_idx]);
+                         shapes[wego_shape], drills[wego_drill], wego_delays[wego_delay_idx],
+                         ai_general_style_name(wego_ai_style));
             } else {
                 const char *fields[] = {"v0", "tau", "panic", "keep_right"};
                 MobParams sel = mob_alive(world, selected) ? mob_params(world, selected) : (MobParams){0};
