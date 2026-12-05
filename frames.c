@@ -480,21 +480,34 @@ int frame_write_ppm(const char *path, World *world, const Scenario *scenario, in
         }
     }
 
-    /* Stage 3C: Flying arrow volleys & Macro Tactical Unit Banners */
+    /* Stage 3C: True parabolic 3D ballistic arrow volleys & Macro Tactical Unit Banners */
     if (is_combat) {
         int an = world_arrow_count(world);
         for (int a = 0; a < an; ++a) {
-            float x0, y0, x1, y1;
+            float x0, y0, x1, y1, prog = 0.5f;
             uint8_t fac = 0;
-            if (!world_arrow_info(world, a, &x0, &y0, &x1, &y1, &fac)) continue;
-            /* Draw crisp tracer tail + bright arrowhead */
-            float mx = x0 + (x1 - x0) * 0.55f;
-            float my = y0 + (y1 - y0) * 0.55f;
-            uint8_t ar = (fac == 1) ? 185 : 255;
-            uint8_t ag = (fac == 1) ? 215 : 220;
-            uint8_t ab = (fac == 1) ? 255 : 140;
-            thick_line(rgb, w, h, mx, my, x1, y1, 1.3f, ar, ag, ab);
-            disk(rgb, w, h, x1, y1, 1.5f, 255, 250, 220);
+            if (!world_arrow_info(world, a, &x0, &y0, &x1, &y1, &prog, &fac)) continue;
+            float p1 = prog;
+            float p0 = prog - 0.18f;
+            if (p0 < 0.0f) p0 = 0.0f;
+            float dx = x1 - x0;
+            float dy = y1 - y0;
+            float dist = sqrtf(dx * dx + dy * dy);
+            float arc_h = fminf(34.0f, dist * 0.16f);
+            float gx0 = x0 + dx * p0;
+            float gy0 = y0 + dy * p0;
+            float gx1 = x0 + dx * p1;
+            float gy1 = y0 + dy * p1;
+            float lift0 = sinf(3.14159265f * p0) * arc_h;
+            float lift1 = sinf(3.14159265f * p1) * arc_h;
+            /* Subtle ground shadow underneath flying arrow */
+            thick_line(rgb, w, h, gx0, gy0, gx1, gy1, 1.0f, 115, 118, 108);
+            /* Elevated ballistic arrow shaft + bright fletched/tipped head */
+            uint8_t ar = (fac == 1) ? 175 : 255;
+            uint8_t ag = (fac == 1) ? 210 : 215;
+            uint8_t ab = (fac == 1) ? 255 : 130;
+            thick_line(rgb, w, h, gx0, gy0 - lift0, gx1, gy1 - lift1, 1.5f, ar, ag, ab);
+            disk(rgb, w, h, gx1, gy1 - lift1, 1.5f, 255, 250, 220);
         }
         if (swarm->count >= 350) {
             int bn = world_mob_banner_count(world);

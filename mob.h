@@ -225,7 +225,8 @@ int      world_king_captured(const World *world, uint8_t faction);
 int      world_leaders_alive(const World *world, uint8_t faction);
 void     world_faction_stats(const World *world, uint8_t faction, int *active, int *routing, int *dead);
 int      world_arrow_count(const World *world);
-int      world_arrow_info(const World *world, int idx, float *x0, float *y0, float *x1, float *y1, uint8_t *faction);
+int      world_arrow_info(const World *world, int idx, float *x0, float *y0, float *x1, float *y1,
+                          float *progress, uint8_t *faction);
 int      world_mob_banner_count(const World *world);
 int      world_mob_banner_info(const World *world, int idx, float *cx, float *cy, uint8_t *faction,
                                uint8_t *unit_type, int *alive_n, int *initial_n);

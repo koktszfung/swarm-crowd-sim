@@ -1,0 +1,32 @@
+CC      ?= gcc
+STD     ?= -std=c17
+WARN    ?= -Wall -Wextra -Werror
+OPT     ?= -O2
+OMP     ?= -fopenmp
+CFLAGS  := $(OPT) $(OMP) $(WARN) $(STD)
+LDFLAGS := -lSDL2 -lSDL2_ttf -lm
+
+SRCS := main.c swarm.c hashgrid.c mob.c walls.c scenario.c frames.c render.c
+HDRS := common.h utils.h swarm.h hashgrid.h walls.h mob.h scenario.h render.h
+TARGET := main
+
+.PHONY: all release debug asan test clean
+
+all: release
+
+release: $(TARGET)
+
+$(TARGET): $(SRCS) $(HDRS)
+	$(CC) $(CFLAGS) $(SRCS) -o $(TARGET) $(LDFLAGS)
+
+debug:
+	$(CC) -O0 -g $(OMP) $(WARN) $(STD) $(SRCS) -o $(TARGET) $(LDFLAGS)
+
+asan:
+	$(CC) -O1 -g -fsanitize=address,undefined $(OMP) $(WARN) $(STD) $(SRCS) -o $(TARGET) $(LDFLAGS)
+
+test: $(TARGET)
+	bash tools/test_regression.sh
+
+clean:
+	rm -f $(TARGET)

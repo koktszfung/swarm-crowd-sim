@@ -127,6 +127,7 @@ typedef struct {
 typedef struct {
     float x0, y0, x1, y1;
     float ttl;
+    float duration;
     uint8_t faction;
 } ArrowTrace;
 
@@ -2412,10 +2413,14 @@ static void tick_pre_evac(World *w) {
     float S = w->px_per_meter > 0.1f ? w->px_per_meter : 1.0f;
     float sp_r = w->sp_radius_m * S;
     float sp_r2 = sp_r * sp_r;
-    int rings = (int)ceilf(sp_r / w->hashgrid->cell_dim);
+    int cw = w->csr_w;
+    int ch = w->csr_h;
+    float inv_cell = 1.0f / (w->csr_cell > 1.0f ? w->csr_cell : 20.0f);
+    int rings = (int)ceilf(sp_r * inv_cell);
     if (rings < 1) rings = 1;
-    if (rings > 5) rings = 5;
+    if (rings > 6) rings = 6;
     float active_spd2 = (0.25f * S) * (0.25f * S);
+    int has_walls = (w->walls && w->walls->count > 0);
 
     for (size_t a = 0; a < s->count; ++a) {
         if (s->state[a] != AGENT_PRE_EVAC) continue;
@@ -2423,24 +2428,33 @@ static void tick_pre_evac(World *w) {
         if (w->social_proof) {
             int vis_total = 0;
             int vis_evac = 0;
-            int32_t cx = cell_coord(w->hashgrid->cell_dim, s->x[a]);
-            int32_t cy = cell_coord(w->hashgrid->cell_dim, s->y[a]);
-            for (int oy = -rings; oy <= rings; ++oy) {
-                for (int ox = -rings; ox <= rings; ++ox) {
-                    HashCell *cell = hashgrid_find(w->hashgrid, cx + ox, cy + oy);
-                    if (!cell) continue;
-                    for (size_t k = 0; k < cell->count; ++k) {
-                        size_t b = cell->indices[k];
+            float axp = s->x[a];
+            float ayp = s->y[a];
+            int cx = (int)(axp * inv_cell);
+            int cy = (int)(ayp * inv_cell);
+            if (cx < 0) cx = 0; else if (cx >= cw) cx = cw - 1;
+            if (cy < 0) cy = 0; else if (cy >= ch) cy = ch - 1;
+            int y0 = cy - rings; if (y0 < 0) y0 = 0;
+            int y1 = cy + rings; if (y1 >= ch) y1 = ch - 1;
+            int x0 = cx - rings; if (x0 < 0) x0 = 0;
+            int x1 = cx + rings; if (x1 >= cw) x1 = cw - 1;
+            for (int gy = y0; gy <= y1; ++gy) {
+                int row = gy * cw;
+                for (int gx = x0; gx <= x1; ++gx) {
+                    int end = w->csr_start[row + gx + 1];
+                    for (int k = w->csr_start[row + gx]; k < end; ++k) {
+                        size_t b = (size_t)w->csr_agents[k];
                         if (b == a) continue;
-                        float dx = s->x[b] - s->x[a];
-                        float dy = s->y[b] - s->y[a];
+                        float dx = w->csr_x[k] - axp;
+                        float dy = w->csr_y[k] - ayp;
                         if (dx * dx + dy * dy > sp_r2) continue;
-                        if (w->fov_occlusion && !walls_los_clear(w->walls, s->x[a], s->y[a], s->x[b], s->y[b])) {
+                        if (w->fov_occlusion && has_walls &&
+                            !walls_los_clear(w->walls, axp, ayp, w->csr_x[k], w->csr_y[k])) {
                             continue;
                         }
                         vis_total++;
                         if (s->state[b] == AGENT_ACTIVE) {
-                            float v2 = s->vx[b] * s->vx[b] + s->vy[b] * s->vy[b];
+                            float v2 = w->csr_vx[k] * w->csr_vx[k] + w->csr_vy[k] * w->csr_vy[k];
                             if (v2 >= active_spd2) vis_evac++;
                         }
                     }
@@ -3600,13 +3614,21 @@ int world_arrow_count(const World *w) {
     return w ? w->arrow_count : 0;
 }
 
-int world_arrow_info(const World *w, int idx, float *x0, float *y0, float *x1, float *y1, uint8_t *faction) {
+int world_arrow_info(const World *w, int idx, float *x0, float *y0, float *x1, float *y1,
+                     float *progress, uint8_t *faction) {
     if (!w || idx < 0 || idx >= w->arrow_count) return 0;
     const ArrowTrace *at = &w->arrows[idx];
     if (x0) *x0 = at->x0;
     if (y0) *y0 = at->y0;
     if (x1) *x1 = at->x1;
     if (y1) *y1 = at->y1;
+    if (progress) {
+        float dur = at->duration > 1e-4f ? at->duration : 0.35f;
+        float p = 1.0f - (at->ttl / dur);
+        if (p < 0.0f) p = 0.0f;
+        if (p > 1.0f) p = 1.0f;
+        *progress = p;
+    }
     if (faction) *faction = at->faction;
     return 1;
 }
@@ -3800,9 +3822,13 @@ static void tick_combat(World *w) {
     Swarm *s = w->swarm;
     float S = w->px_per_meter > 0.1f ? w->px_per_meter : 25.0f;
 
-    /* Tick attack cooldowns every step */
+    /* Tick attack cooldowns & passive stamina recovery when not actively swinging */
     for (size_t a = 0; a < s->count; ++a) {
-        if (s->attack_cd[a] > 0.0f) s->attack_cd[a] = fmaxf(0.0f, s->attack_cd[a] - PHYSICS_DT);
+        if (s->attack_cd[a] > 0.0f) {
+            s->attack_cd[a] = fmaxf(0.0f, s->attack_cd[a] - PHYSICS_DT);
+        } else if (s->state[a] == AGENT_ACTIVE && s->stamina[a] < 1.0f) {
+            s->stamina[a] = fminf(1.0f, s->stamina[a] + 0.035f * PHYSICS_DT);
+        }
     }
     if ((w->step_count % 10) != 0) return; /* 10 Hz melee resolution */
 
@@ -3913,7 +3939,8 @@ static void tick_combat(World *w) {
             s->hp[b] -= dmg;
         }
         s->stamina[a] = fmaxf(0.15f, s->stamina[a] - 0.025f);
-        s->attack_cd[a] = (is_cav ? 0.45f : 0.50f) + world_randf(w) * 0.20f;
+        float fatigue_cd = (s->stamina[a] < 0.35f) ? 1.35f : 1.0f;
+        s->attack_cd[a] = ((is_cav ? 0.45f : 0.50f) + world_randf(w) * 0.20f) * fatigue_cd;
 
         /* Physical knockback impulse (cavalry charge cracks infantry ranks) */
         float kb_base = is_cav ? (0.35f + 0.65f * (charge_bonus / 46.0f)) : (0.15f + 0.20f * (charge_bonus / 18.0f));
@@ -4326,15 +4353,17 @@ static void tick_ranged(World *w) {
         s->theta[a] = atan2f(ny, nx);
         s->attack_cd[a] = 1.45f + world_randf(w) * 0.45f;
 
-        /* Record visual arrow tracer */
+        /* Record visual arrow tracer with distance-scaled ballistic flight time */
         shot_seq++;
         if ((shot_seq % trace_stride) == 0 && w->arrow_count < ARROW_MAX) {
             ArrowTrace *at = &w->arrows[w->arrow_count++];
+            float dur = fmaxf(0.24f, fminf(0.80f, (d / S) / 28.0f));
             at->x0 = axp;
             at->y0 = ayp;
             at->x1 = s->x[target];
             at->y1 = s->y[target];
-            at->ttl = 0.26f;
+            at->duration = dur;
+            at->ttl = dur;
             at->faction = s->faction[a];
         }
 
@@ -4485,7 +4514,7 @@ void world_step(World *w) {
         }
         w->spd[a] = speed;
     }
-    if (!w->evac_physics || w->social_proof) {
+    if (!w->evac_physics) {
         rebuild_hash(w);
     }
     if (w->evac_physics) {
@@ -4508,7 +4537,6 @@ void world_step(World *w) {
 
     if (w->evac_physics) {
         step_evac_physics(w);
-        if (!w->combat_enabled) rebuild_hash(w);
         if (!w->skip_metrics) measure_overlap(w);
         w->last_step_ms = 1000.0 * (double)(clock() - t0) / (double)CLOCKS_PER_SEC;
         return;
