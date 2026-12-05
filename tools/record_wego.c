@@ -6,10 +6,32 @@
 #include <string.h>
 #include "common.h"
 #include "mob.h"
+#include "ai_general.h"
 #include "scenario.h"
 #include "scene_draw.h"
 
 int frame_fill(uint8_t *dst, int dw, int dh, World *world, const Scenario *scenario, int step, int moblist);
+
+static const char *shape_str(int s) {
+    switch (s) {
+        case FORM_LINE: return "LINE";
+        case FORM_WEDGE: return "WEDGE";
+        case FORM_RING: return "RING";
+        case FORM_SQUARE: return "SQUARE";
+        case FORM_SKIRMISH: return "SKIRMISH";
+        default: return "FREE";
+    }
+}
+
+static const char *drill_str(int d) {
+    switch (d) {
+        case DRILL_ROTATE_RANKS: return "ROTATE";
+        case DRILL_BRACE: return "BRACE";
+        case DRILL_PUSH: return "PUSH";
+        case DRILL_SKIRMISH: return "SKIRMISH";
+        default: return "NONE";
+    }
+}
 
 static MobParams unit_params(float v0, float r, uint32_t col) {
     MobParams p;
@@ -52,13 +74,18 @@ static void emit_frame(FILE *ff, uint8_t *buf, int dw, int dh, World *w, int ste
 }
 
 int main(int argc, char **argv) {
-    const char *out_mp4 = (argc > 1) ? argv[1] : "/tmp/wego_battle_demo.mp4";
+    int ai_mode = 0;
+    const char *out_mp4 = "/tmp/wego_battle_demo.mp4";
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--ai") == 0) ai_mode = 1;
+        else out_mp4 = argv[i];
+    }
     const int dw = 1280, dh = 800;
     const int skip = 8; /* 8x step skip (every 8th physics step) */
 
     World *w = world_create(1024, 64);
     if (!w) return 1;
-    world_seed(w, 7u);
+    world_seed(w, ai_mode ? 42u : 7u);
     world_enable_combat(w, 1);
     world_set_evac_physics(w, 1, 2, 18.0f);
 
@@ -117,10 +144,24 @@ int main(int argc, char **argv) {
     int step = 0;
     const float PI = 3.14159265f;
 
-    /* 4 Simultaneous WEGO Turns */
-    for (int turn = 1; turn <= 4; ++turn) {
+    const int total_turns = ai_mode ? 5 : 4;
+    for (int turn = 1; turn <= total_turns; ++turn) {
         world_wego_clear_orders(w, 0);
-        if (turn == 1) {
+        if (ai_mode) {
+            world_wego_ai_plan(w, 1, GEN_TACTICIAN, 0.25f);
+            world_wego_ai_plan(w, 2, GEN_AGGRESSIVE, 0.30f);
+            printf("=== TURN %d (Blue: %s vs Red: %s) ===\n",
+                   turn, ai_general_style_name(GEN_TACTICIAN), ai_general_style_name(GEN_AGGRESSIVE));
+            int n_ord = world_wego_order_count(w);
+            for (int oi = 0; oi < n_ord; ++oi) {
+                WegoOrder o;
+                if (!world_wego_order_info(w, oi, &o) || !o.active) continue;
+                printf("  %s mob=%d -> %s + %s @ (%.0f, %.0f) delay=%.1fs\n",
+                       o.faction == 1 ? "BLUE" : "RED ",
+                       o.mob_id, shape_str(o.shape), drill_str(o.doctrine),
+                       o.anchor.x, o.anchor.y, o.delay_s);
+            }
+        } else if (turn == 1) {
             /* BLUE Turn 1: Center Roman Rotate onto hill, North Hollow Square Brace, South Cav delayed flank */
             WegoOrder b1 = make_order(1, CMD_NONE, b_center, vec2(375.0f, 300.0f), 0.0f, FORM_LINE, 12.0f, 4, DRILL_ROTATE_RANKS, 0.0f);
             WegoOrder b2 = make_order(1, CMD_NONE, b_north,  vec2(290.0f, 145.0f), 0.0f, FORM_SQUARE, 0.0f, 3, DRILL_BRACE, 0.0f);
@@ -197,12 +238,20 @@ int main(int argc, char **argv) {
                 emit_frame(ff, buf, dw, dh, w, step, 1);
             }
         }
+        if (ai_mode) {
+            int ba = 0, br = 0, bd = 0, ra = 0, rr = 0, rd = 0;
+            world_faction_stats(w, 1, &ba, &br, &bd);
+            world_faction_stats(w, 2, &ra, &rr, &rd);
+            printf("  End Turn %d: Blue %d active/%d rout/%d dead (rots=%u) | Red %d active/%d rout/%d dead\n",
+                   turn, ba, br, bd, mob_rotation_count(w, b_center), ra, rr, rd);
+        }
     }
 
     int ba = 0, br = 0, bd = 0, ra = 0, rr = 0, rd = 0;
     world_faction_stats(w, 1, &ba, &br, &bd);
     world_faction_stats(w, 2, &ra, &rr, &rd);
-    printf("WEGO 4-TURN DEMO DONE (8x skip): Blue %d active/%d routing/%d dead (rots=%u) | Red %d active/%d routing/%d dead | crossings=%u nan=%u\n",
+    printf("WEGO %d-TURN %s DONE (8x skip): Blue %d active/%d routing/%d dead (rots=%u) | Red %d active/%d routing/%d dead | crossings=%u nan=%u\n",
+           total_turns, ai_mode ? "AI-VS-AI" : "DEMO",
            ba, br, bd, mob_rotation_count(w, b_center), ra, rr, rd,
            world_wall_crossings(w), world_nan_events(w));
 
