@@ -327,6 +327,42 @@ static void check_command_hierarchy(void) {
     world_destroy(wd);
 }
 
+static void check_wego_queue(void) {
+    World *w = world_create(160, 32);
+    assert(w != NULL);
+    world_seed(w, 41u);
+    world_enable_combat(w, 1);
+    world_set_evac_physics(w, 1, 2, 18.0f);
+
+    MobId b = mob_create(w, test_infantry());
+    MobId r = mob_create(w, test_infantry());
+    mob_spawn_rect(w, b, 30, region_rect(140.0f, 220.0f, 80.0f, 160.0f), 41u);
+    mob_spawn_rect(w, r, 30, region_rect(580.0f, 220.0f, 80.0f, 160.0f), 42u);
+    mob_set_faction(w, b, 1);
+    mob_set_faction(w, r, 2);
+
+    world_wego_set_phase(w, WEGO_PLAN_BLUE, 1, 0);
+    WegoOrder ob = {1, 1, CMD_NONE, b, vec2(320.0f, 300.0f), 0.0f, FORM_SQUARE, 0.0f, 2, 0.85f, DRILL_BRACE, 0.0f};
+    WegoOrder ob2 = {1, 1, CMD_NONE, b, vec2(350.0f, 300.0f), 0.0f, FORM_LINE, 10.0f, 3, 0.85f, DRILL_ROTATE_RANKS, 0.5f};
+    WegoOrder or1 = {1, 2, CMD_NONE, r, vec2(450.0f, 300.0f), 3.14159265f, FORM_WEDGE, 0.0f, 0, 0.85f, DRILL_PUSH, 0.0f};
+    world_wego_queue_order(w, &ob);
+    world_wego_queue_order(w, &ob2); /* replaces ob in-place for same mob */
+    world_wego_queue_order(w, &or1);
+    assert(world_wego_order_count(w) == 2);
+
+    world_wego_commit(w);
+    world_wego_set_phase(w, WEGO_RESOLVE, 1, 100);
+    /* Red executes immediately (0.0s delay), Blue executes after 0.5s delay */
+    for (int s = 0; s < 10; ++s) world_step(w);
+    assert(mob_doctrine(w, r) == DRILL_PUSH);
+    assert(mob_doctrine(w, b) == DRILL_NONE); /* still waiting on 0.5s delay */
+    for (int s = 0; s < 55; ++s) world_step(w);
+    assert(mob_doctrine(w, b) == DRILL_ROTATE_RANKS);
+    assert(world_nan_events(w) == 0);
+    printf("  OK WEGO simultaneous commit: replacement=1, immediate_red=PUSH, delayed_blue(+0.5s)=ROTATE\n");
+    world_destroy(w);
+}
+
 int main(void) {
     const int ns[] = {1, 7, 15, 50, 137, 250};
     const int shapes[] = {FORM_LINE, FORM_WEDGE, FORM_RING, FORM_SQUARE, FORM_SKIRMISH};
@@ -345,6 +381,8 @@ int main(void) {
     check_skirmish_kite();
     printf("=== Stage 3 Kingdom Command Hierarchy Tests ===\n");
     check_command_hierarchy();
-    printf("ALL FORMATION, DOCTRINE & HIERARCHY TESTS PASSED\n");
+    printf("=== Stage 4 WEGO Simultaneous Turn-Based Tests ===\n");
+    check_wego_queue();
+    printf("ALL FORMATION, DOCTRINE, HIERARCHY & WEGO TESTS PASSED\n");
     return 0;
 }

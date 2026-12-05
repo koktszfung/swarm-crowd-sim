@@ -257,3 +257,34 @@ int      world_cmd_leader(const World *world, int node_id);
 int      world_cmd_pending(const World *world, int node_id);
 uint32_t world_cmd_orders_executed(const World *world, int node_id);
 uint32_t world_cmd_leader_losses(const World *world, int node_id);
+
+/* Stage 4: Simultaneous Turn-Based (WEGO) order queue & phase state */
+#define WEGO_OFF       0
+#define WEGO_PLAN_BLUE 1
+#define WEGO_PLAN_RED  2
+#define WEGO_RESOLVE   3
+
+typedef struct {
+    int active;
+    uint8_t faction;
+    int cmd_node;       /* CMD_NONE -> direct mob_id */
+    MobId mob_id;
+    Vec2 anchor;
+    float facing_rad;
+    int shape;          /* FORM_LINE .. FORM_SKIRMISH */
+    float frontage_m;
+    int target_ranks;
+    float spacing_m;
+    int doctrine;       /* DRILL_NONE .. DRILL_SKIRMISH */
+    float delay_s;      /* optional timing delay (s) */
+} WegoOrder;
+
+void world_wego_set_phase(World *world, int phase, int turn_number, int steps_left);
+int  world_wego_phase(const World *world);
+int  world_wego_turn(const World *world);
+int  world_wego_steps_left(const World *world);
+void world_wego_clear_orders(World *world, uint8_t faction);
+int  world_wego_queue_order(World *world, const WegoOrder *order);
+void world_wego_commit(World *world);
+int  world_wego_order_count(const World *world);
+int  world_wego_order_info(const World *world, int idx, WegoOrder *out);

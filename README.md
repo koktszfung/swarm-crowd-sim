@@ -81,6 +81,7 @@ Physics steps use a fixed `dt` of 0.01 s. The RNG (`xorshift32` in `common.h`) i
 - **Arbitrary-$N$ Parametric Formations & File-Closing (`mob.c`, `swarm.c`):** `mob_set_formation_auto` scales `FORM_LINE`, `FORM_WEDGE`, `FORM_RING`, `FORM_SQUARE` (hollow anti-cavalry square), and `FORM_SKIRMISH` (loose 2.2× staggered order) smoothly for any soldier count $N \ge 1$. Persistent `(form_file, form_rank)` coordinates let rear ranks step straight forward into front-rank casualty gaps without lateral cross-streaming.
 - **Soldier Micro-AI & Unit Doctrines (`mob.c`):** `mob_set_doctrine` equips units with automatic drill: `DRILL_ROTATE_RANKS` (Roman rank relief — cyclic file swap when front ranks tire, with faster rear-rank stamina recovery and a brief swap vulnerability window), `DRILL_BRACE` (tight anti-cavalry shield wall that blunts frontal charges at 0.55× speed), `DRILL_PUSH` (aggressive shock assault with higher stamina burn), and `DRILL_SKIRMISH` (automatic kiting away from approaching melee).
 - **Player-Designed Command Hierarchies (`mob.c`):** `world_cmd_build_hierarchy` and `world_cmd_issue_order` let players compose *Kingdom*-style org charts (e.g., 5-man *Go* squads → Companies → Regiments → General) or flat instant-reaction strike units, with real trade-offs between per-hop order relay latency and decapitation panic resilience, automatic veteran succession, and senior commander rally auras.
+- **Simultaneous Turn-Based WEGO (`mob.c`, `scene_draw.c`, `main.c`):** Launch with `--wego` or press `V` in-game to plan blind turns (`PLAN BLUE` → optional `PLAN RED` hotseat → `4.0 s` simultaneous `RESOLVE`). Right-drag to place formation footprints & facing, cycle Formation (`Q`), Doctrine (`E`), and Delay (`X`), and hit `Enter` to commit. Ghost order arrows and footprints render identically in SDL2 and headless PPM/video via `scene_draw_world`.
 - **Combined-Arms & Tactical AI (`mob.c`, `scenario.c`):** Elastic Push-of-War (`mob_set_formation_flex`), Reactive Generals (`AI_HOLD_COUNTER`, `AI_RESERVE`), Heavy Cavalry charge momentum & knockback (`UNIT_CAVALRY`), 2.5D LOS Archers (`UNIT_ARCHER`), frontline stamina recovery & fatigue cadence, and King encirclement surrender.
 
 ## Controls
@@ -88,27 +89,25 @@ Physics steps use a fixed `dt` of 0.01 s. The RNG (`xorshift32` in `common.h`) i
 | Key | Action |
 | --- | --- |
 | `1–9` | Switch scenarios (`evac_fis`, `evac_lanes`, `evac_react`, `evac_smoke`, `evac_terrain`, `war_ridge`, `war_king`, `war_cannae`, `war_shukai`) |
-| `Space` | Pause / resume |
-| `.` | Step one physics tick |
+| `V` / `H` | Toggle WEGO simultaneous turn-based mode / toggle 2P hotseat (`PLAN BLUE → PLAN RED → RESOLVE`) |
+| `Q` / `E` / `X` | (WEGO) Cycle Formation (`LINE`, `WEDGE`, `RING`, `SQUARE`, `SKIRMISH`), Doctrine (`NONE`, `ROTATE`, `BRACE`, `PUSH`, `SKIRMISH`), Delay (`0 / 1.5 / 3.0 s`) |
+| Right-drag / `Enter` | (WEGO) Deploy ghost formation order / commit simultaneous `4.0 s` turn |
+| `Space` / `.` | Pause / step one physics tick |
 | `[` `]` | Decrease / increase simulation speed |
 | `Tab` | Cycle the selected mob |
 | `Up` / `Down` | Select mob parameter to edit (`v0`, `tau`, `panic`, `keep_right`) |
 | `Left` / `Right` | Adjust selected mob parameter |
-| Left-drag | Select agents |
-| `G` | Group selection into a new mob |
-| Right-click | Set selected mob's goal |
-| `F` / `T` | Flee from / attract toward mouse |
-| `Y` | Disperse for 2 s |
-| `P` | Toggle panic |
-| `U` | Follow first selected agent |
-| `C` | Cycle colour mode (mob / speed / pressure) |
+| Left-drag / `G` | Select agents / group selection into a new mob |
+| Right-click | Set selected mob's goal (real-time mode) |
+| `F` / `T` / `Y` | Flee from / attract toward / disperse from mouse |
+| `P` / `U` / `C` | Toggle panic / follow first selected agent / cycle colour mode |
 | `F1` | Toggle debug overlay |
 | `WASD`, `-` `=`, `R` | Pan, zoom, reset camera |
 
 ## CI & Regression Tests
 
 GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs `make test`, which compiles with `-O2 -fopenmp -Wall -Wextra -Werror -std=c17` and executes:
-1. [tools/test_formations.c](tools/test_formations.c) — Arbitrary-$N$ formations ($N \in \{1, 7, 15, 50, 137, 250\}$ across all 5 shapes), file-closing, Roman rank rotation, Shield Wall vs. Cavalry, Skirmish kiting, and *Kingdom*-style command hierarchy latency vs. decapitation trade-offs.
+1. [tools/test_formations.c](tools/test_formations.c) — Arbitrary-$N$ formations ($N \in \{1, 7, 15, 50, 137, 250\}$ across all 5 shapes), file-closing, Roman rank rotation, Shield Wall vs. Cavalry, Skirmish kiting, *Kingdom*-style command hierarchy trade-offs, and WEGO simultaneous turn commits.
 2. [tools/test_regression.sh](tools/test_regression.sh) — Bit-for-bit OpenMP determinism (`OMP_NUM_THREADS=1` vs `2` on `war_shukai`), `crossings=0 nan=0` across all 9 scenarios, and headless PPM render smoke test (`--shot war_shukai`).
 
 ## License

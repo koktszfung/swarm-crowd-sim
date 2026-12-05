@@ -277,6 +277,12 @@ struct World {
     /* Stage 3: Player-designed hierarchical command tree */
     CommandNode cmd_nodes[CMD_MAX];
     int cmd_count;
+    /* Stage 4: Simultaneous Turn-Based (WEGO) state & queued orders */
+    int wego_phase;
+    int wego_turn;
+    int wego_steps_left;
+    WegoOrder wego_orders[64];
+    int wego_order_count;
 };
 
 static int mob_ok(const World *w, MobId id) {
@@ -4942,6 +4948,117 @@ static void tick_command_hierarchy(World *w) {
             }
         }
     }
+}
+
+void world_wego_set_phase(World *w, int phase, int turn_number, int steps_left) {
+    if (!w) return;
+    w->wego_phase = phase;
+    w->wego_turn = turn_number;
+    w->wego_steps_left = steps_left;
+}
+
+int world_wego_phase(const World *w) {
+    return w ? w->wego_phase : WEGO_OFF;
+}
+
+int world_wego_turn(const World *w) {
+    return w ? w->wego_turn : 0;
+}
+
+int world_wego_steps_left(const World *w) {
+    return w ? w->wego_steps_left : 0;
+}
+
+void world_wego_clear_orders(World *w, uint8_t faction) {
+    if (!w) return;
+    if (faction == 0) {
+        w->wego_order_count = 0;
+        return;
+    }
+    int dst = 0;
+    for (int i = 0; i < w->wego_order_count; ++i) {
+        if (w->wego_orders[i].faction != faction) {
+            w->wego_orders[dst++] = w->wego_orders[i];
+        }
+    }
+    w->wego_order_count = dst;
+}
+
+int world_wego_queue_order(World *w, const WegoOrder *order) {
+    if (!w || !order) return -1;
+    /* Replace existing queued order for the same unit/node */
+    for (int i = 0; i < w->wego_order_count; ++i) {
+        WegoOrder *e = &w->wego_orders[i];
+        if (e->faction == order->faction &&
+            ((order->cmd_node != CMD_NONE && e->cmd_node == order->cmd_node) ||
+             (order->cmd_node == CMD_NONE && e->cmd_node == CMD_NONE && e->mob_id == order->mob_id))) {
+            *e = *order;
+            e->active = 1;
+            return i;
+        }
+    }
+    if (w->wego_order_count >= 64) return -1;
+    int idx = w->wego_order_count++;
+    w->wego_orders[idx] = *order;
+    w->wego_orders[idx].active = 1;
+    return idx;
+}
+
+void world_wego_commit(World *w) {
+    if (!w) return;
+    for (int i = 0; i < w->wego_order_count; ++i) {
+        const WegoOrder *o = &w->wego_orders[i];
+        if (!o->active) continue;
+        float sp = o->spacing_m > 0.35f ? o->spacing_m : 0.85f;
+        int node = o->cmd_node;
+        if (node == CMD_NONE && o->mob_id != MOB_NONE) {
+            if (o->delay_s <= 1.0e-4f) {
+                mob_set_formation_auto(w, o->mob_id, o->anchor, o->facing_rad,
+                                       o->shape, o->frontage_m, o->target_ranks, sp);
+                mob_set_doctrine(w, o->mob_id, o->doctrine);
+                continue;
+            }
+            /* Reuse or attach a 0-hop CommandNode for delayed direct-mob WEGO orders */
+            for (int c = 0; c < w->cmd_count; ++c) {
+                if (w->cmd_nodes[c].alive && w->cmd_nodes[c].mob_id == o->mob_id) {
+                    node = c;
+                    break;
+                }
+            }
+            if (node == CMD_NONE) {
+                node = world_cmd_create(w, CMD_NONE, TIER_COMPANY, o->faction, o->mob_id, -1, 0.0f);
+            }
+        }
+        if (node != CMD_NONE) {
+            world_cmd_issue_order(w, node, o->anchor, o->facing_rad,
+                                  o->shape, o->frontage_m, o->target_ranks, sp, o->doctrine);
+            /* Add player-specified timing delay on top of hierarchy relay delay */
+            if (o->delay_s > 1.0e-4f) {
+                for (int c = 0; c < w->cmd_count; ++c) {
+                    CommandNode *cn = &w->cmd_nodes[c];
+                    if (!cn->alive || !cn->has_pending || cn->mob_id == MOB_NONE) continue;
+                    int cur = c;
+                    while (cur != CMD_NONE) {
+                        if (cur == node) {
+                            cn->pending_timer += o->delay_s;
+                            break;
+                        }
+                        cur = w->cmd_nodes[cur].parent_id;
+                    }
+                }
+            }
+        }
+    }
+}
+
+int world_wego_order_count(const World *w) {
+    return w ? w->wego_order_count : 0;
+}
+
+int world_wego_order_info(const World *w, int idx, WegoOrder *out) {
+    if (!w || !out || idx < 0 || idx >= w->wego_order_count) return 0;
+    *out = w->wego_orders[idx];
+    return 1;
 }
 
 void world_step(World *w) {

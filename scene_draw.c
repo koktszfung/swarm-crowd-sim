@@ -397,4 +397,112 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
             }
         }
     }
+
+    /* 9. Stage 4 WEGO Ghost Order Arrows & Formation Footprints (Fog-of-Intent aware) */
+    int wego_ph = world_wego_phase(world);
+    if (wego_ph != WEGO_OFF) {
+        int oc = world_wego_order_count(world);
+        float S = world_px_per_meter(world);
+        if (S < 1.0f) S = 18.0f;
+        for (int k = 0; k < oc; ++k) {
+            WegoOrder o;
+            if (!world_wego_order_info(world, k, &o) || !o.active) continue;
+            if (wego_ph == WEGO_PLAN_BLUE && o.faction != 1) continue;
+            if (wego_ph == WEGO_PLAN_RED && o.faction != 2) continue;
+
+            /* Find unit origin centroid */
+            float ox = 0.0f, oy = 0.0f;
+            int on = 0;
+            if (o.mob_id != MOB_NONE) {
+                for (size_t a = 0; a < swarm->count; ++a) {
+                    if (world_agent_mob(world, a) == o.mob_id && swarm->state[a] == AGENT_ACTIVE) {
+                        ox += swarm->x[a];
+                        oy += swarm->y[a];
+                        on++;
+                    }
+                }
+            } else if (o.cmd_node != CMD_NONE) {
+                int la = world_cmd_leader(world, o.cmd_node);
+                if (la >= 0 && (size_t)la < swarm->count) {
+                    ox = swarm->x[(size_t)la];
+                    oy = swarm->y[(size_t)la];
+                    on = 1;
+                }
+            }
+            uint8_t gr = (o.faction == 1) ? 45 : 225;
+            uint8_t gg = (o.faction == 1) ? 130 : 68;
+            uint8_t gb = (o.faction == 1) ? 245 : 62;
+            float lw = (wego_ph == WEGO_RESOLVE) ? 1.4f : 2.4f;
+
+            /* Dashed movement arrow from current centroid to planned anchor */
+            if (on > 0) {
+                ox /= (float)on;
+                oy /= (float)on;
+                float dx = o.anchor.x - ox;
+                float dy = o.anchor.y - oy;
+                float dist = sqrtf(dx * dx + dy * dy);
+                if (dist > 6.0f) {
+                    float ux = dx / dist;
+                    float uy = dy / dist;
+                    float seg = 10.0f;
+                    for (float t = 0.0f; t < dist - 8.0f; t += seg * 1.8f) {
+                        float t1 = t + seg;
+                        if (t1 > dist - 6.0f) t1 = dist - 6.0f;
+                        ops->thick_line(ops->ctx, ox + ux * t, oy + uy * t,
+                                        ox + ux * t1, oy + uy * t1, lw, gr, gg, gb);
+                    }
+                    /* Arrowhead */
+                    float ax = o.anchor.x;
+                    float ay = o.anchor.y;
+                    float px = -uy;
+                    float py = ux;
+                    ops->thick_line(ops->ctx, ax, ay, ax - ux * 10.0f + px * 5.0f, ay - uy * 10.0f + py * 5.0f, lw, gr, gg, gb);
+                    ops->thick_line(ops->ctx, ax, ay, ax - ux * 10.0f - px * 5.0f, ay - uy * 10.0f - py * 5.0f, lw, gr, gg, gb);
+                }
+            }
+
+            /* Ghost formation footprint at anchor oriented along facing_rad */
+            float fx = cosf(o.facing_rad);
+            float fy = sinf(o.facing_rad);
+            float rx = -fy;
+            float ry = fx;
+            float hw = (o.frontage_m > 1.0f ? 0.5f * o.frontage_m : 3.5f) * S;
+            float hd = (o.target_ranks > 0 ? (float)o.target_ranks * 0.65f : 2.2f) * S;
+            if (o.shape == FORM_WEDGE) {
+                float tipx = o.anchor.x + fx * 6.0f;
+                float tipy = o.anchor.y + fy * 6.0f;
+                float lx = o.anchor.x - fx * hd - rx * hw * 0.7f;
+                float ly = o.anchor.y - fy * hd - ry * hw * 0.7f;
+                float rpx = o.anchor.x - fx * hd + rx * hw * 0.7f;
+                float rpy = o.anchor.y - fy * hd + ry * hw * 0.7f;
+                ops->thick_line(ops->ctx, tipx, tipy, lx, ly, lw, gr, gg, gb);
+                ops->thick_line(ops->ctx, tipx, tipy, rpx, rpy, lw, gr, gg, gb);
+                ops->thick_line(ops->ctx, lx, ly, rpx, rpy, lw * 0.7f, gr, gg, gb);
+            } else if (o.shape == FORM_RING) {
+                ops->ring_arc(ops->ctx, o.anchor.x, o.anchor.y, fmaxf(18.0f, hw * 0.6f), 1.0f, lw, gr, gg, gb);
+            } else if (o.shape == FORM_SQUARE) {
+                float srad = fmaxf(18.0f, hw * 0.55f);
+                float c0x = o.anchor.x + fx * srad - rx * srad, c0y = o.anchor.y + fy * srad - ry * srad;
+                float c1x = o.anchor.x + fx * srad + rx * srad, c1y = o.anchor.y + fy * srad + ry * srad;
+                float c2x = o.anchor.x - fx * srad + rx * srad, c2y = o.anchor.y - fy * srad + ry * srad;
+                float c3x = o.anchor.x - fx * srad - rx * srad, c3y = o.anchor.y - fy * srad - ry * srad;
+                ops->thick_line(ops->ctx, c0x, c0y, c1x, c1y, lw, gr, gg, gb);
+                ops->thick_line(ops->ctx, c1x, c1y, c2x, c2y, lw, gr, gg, gb);
+                ops->thick_line(ops->ctx, c2x, c2y, c3x, c3y, lw, gr, gg, gb);
+                ops->thick_line(ops->ctx, c3x, c3y, c0x, c0y, lw, gr, gg, gb);
+            } else {
+                /* FORM_LINE / FORM_SKIRMISH */
+                float lx = o.anchor.x - rx * hw, ly = o.anchor.y - ry * hw;
+                float rpx = o.anchor.x + rx * hw, rpy = o.anchor.y + ry * hw;
+                ops->thick_line(ops->ctx, lx, ly, rpx, rpy, lw + 0.6f, gr, gg, gb);
+                ops->thick_line(ops->ctx, lx, ly, lx - fx * hd, ly - fy * hd, lw * 0.7f, gr, gg, gb);
+                ops->thick_line(ops->ctx, rpx, rpy, rpx - fx * hd, rpy - fy * hd, lw * 0.7f, gr, gg, gb);
+                ops->thick_line(ops->ctx, o.anchor.x, o.anchor.y,
+                                o.anchor.x + fx * 12.0f, o.anchor.y + fy * 12.0f, lw, 250, 215, 70);
+            }
+            if (o.delay_s > 0.1f) {
+                ops->ring_arc(ops->ctx, o.anchor.x, o.anchor.y, 10.0f, 1.0f, 1.8f, 250, 200, 40);
+            }
+        }
+    }
 }

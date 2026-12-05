@@ -71,6 +71,7 @@ typedef struct {
     int bench;
     int record;
     int shot;
+    int wego;
     const char *out;
 } Cli;
 
@@ -81,6 +82,7 @@ static int parse_cli(int argc, char **argv, Cli *cli) {
     int seed_set = 0;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--headless") == 0) cli->headless = 1;
+        else if (strcmp(argv[i], "--wego") == 0) cli->wego = 1;
         else if (strcmp(argv[i], "--scenario") == 0 && i + 1 < argc) cli->scenario = argv[++i];
         else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
             cli->seed = (uint32_t)strtoul(argv[++i], NULL, 10);
@@ -393,6 +395,16 @@ int main(int argc, char **argv) {
     float sim_mul = 1.0f;
     int tune = 0;
     int colour_mode = 0;
+    int wego_mode = cli.wego;
+    int wego_hotseat = 0;
+    int wego_turn = 1;
+    int wego_steps_left = 0;
+    int wego_shape = FORM_LINE;
+    int wego_drill = DRILL_ROTATE_RANKS;
+    int wego_delay_idx = 0;
+    int rdragging = 0;
+    float rdrag_x0 = 0.0f, rdrag_y0 = 0.0f, rdrag_x1 = 0.0f, rdrag_y1 = 0.0f;
+    const float wego_delays[3] = {0.0f, 1.5f, 3.0f};
 
     snprintf(scenario_name, sizeof(scenario_name), "%s", default_scenario(&cli));
 
@@ -448,6 +460,10 @@ int main(int argc, char **argv) {
             break;
         }
     }
+    if (wego_mode) {
+        paused = 1;
+        world_wego_set_phase(world, WEGO_PLAN_BLUE, wego_turn, 0);
+    }
 
     const char *log_path = getenv("SWARM_LOG");
     if (log_path && log_path[0]) {
@@ -478,9 +494,16 @@ int main(int argc, char **argv) {
                     break;
                 case SDL_MOUSEBUTTONDOWN:
                     if (event.button.button == SDL_BUTTON_RIGHT) {
-                        float wx = screen_to_world_x(world_camera, (float)event.button.x);
-                        float wy = screen_to_world_y(world_camera, (float)event.button.y);
-                        if (mob_alive(world, selected)) mob_set_goal(world, selected, vec2(wx, wy));
+                        int wph = world_wego_phase(world);
+                        if (wego_mode && (wph == WEGO_PLAN_BLUE || wph == WEGO_PLAN_RED)) {
+                            rdragging = 1;
+                            rdrag_x0 = rdrag_x1 = (float)event.button.x;
+                            rdrag_y0 = rdrag_y1 = (float)event.button.y;
+                        } else {
+                            float wx = screen_to_world_x(world_camera, (float)event.button.x);
+                            float wy = screen_to_world_y(world_camera, (float)event.button.y);
+                            if (mob_alive(world, selected)) mob_set_goal(world, selected, vec2(wx, wy));
+                        }
                     } else if (event.button.button == SDL_BUTTON_LEFT) {
                         dragging = 1;
                         drag_x0 = drag_x1 = (float)event.button.x;
@@ -492,9 +515,44 @@ int main(int argc, char **argv) {
                         drag_x1 = (float)event.motion.x;
                         drag_y1 = (float)event.motion.y;
                     }
+                    if (rdragging) {
+                        rdrag_x1 = (float)event.motion.x;
+                        rdrag_y1 = (float)event.motion.y;
+                    }
                     break;
                 case SDL_MOUSEBUTTONUP:
-                    if (event.button.button == SDL_BUTTON_LEFT && dragging) {
+                    if (event.button.button == SDL_BUTTON_RIGHT && rdragging) {
+                        rdragging = 0;
+                        rdrag_x1 = (float)event.button.x;
+                        rdrag_y1 = (float)event.button.y;
+                        int wph = world_wego_phase(world);
+                        if (mob_alive(world, selected) && (wph == WEGO_PLAN_BLUE || wph == WEGO_PLAN_RED)) {
+                            float x0 = screen_to_world_x(world_camera, rdrag_x0);
+                            float y0 = screen_to_world_y(world_camera, rdrag_y0);
+                            float x1 = screen_to_world_x(world_camera, rdrag_x1);
+                            float y1 = screen_to_world_y(world_camera, rdrag_y1);
+                            float dx = x1 - x0;
+                            float dy = y1 - y0;
+                            float d = sqrtf(dx * dx + dy * dy);
+                            float S = world_px_per_meter(world);
+                            if (S < 1.0f) S = 18.0f;
+                            WegoOrder o;
+                            memset(&o, 0, sizeof(o));
+                            o.active = 1;
+                            o.faction = (wph == WEGO_PLAN_BLUE) ? 1 : 2;
+                            o.cmd_node = CMD_NONE;
+                            o.mob_id = selected;
+                            o.anchor = vec2(x0, y0);
+                            o.facing_rad = (d > 6.0f) ? atan2f(dy, dx) : (o.faction == 1 ? 0.0f : 3.14159265f);
+                            o.frontage_m = (d > 14.0f) ? fminf(24.0f, d / S) : 0.0f;
+                            o.target_ranks = 4;
+                            o.spacing_m = 0.85f;
+                            o.shape = wego_shape;
+                            o.doctrine = wego_drill;
+                            o.delay_s = wego_delays[wego_delay_idx];
+                            world_wego_queue_order(world, &o);
+                        }
+                    } else if (event.button.button == SDL_BUTTON_LEFT && dragging) {
                         dragging = 0;
                         drag_x1 = (float)event.button.x;
                         drag_y1 = (float)event.button.y;
@@ -613,6 +671,39 @@ int main(int argc, char **argv) {
                 mob_follow(world, selected, (int)selection.agents[0]);
             }
         }
+        /* Stage 4: WEGO simultaneous turn-based controls */
+        if (curr_keys[SDL_SCANCODE_V] && !prev_keys[SDL_SCANCODE_V]) {
+            wego_mode = !wego_mode;
+            if (wego_mode) {
+                paused = 1;
+                wego_turn = 1;
+                wego_steps_left = 0;
+                world_wego_clear_orders(world, 0);
+                world_wego_set_phase(world, WEGO_PLAN_BLUE, wego_turn, 0);
+            } else {
+                world_wego_clear_orders(world, 0);
+                world_wego_set_phase(world, WEGO_OFF, 0, 0);
+                paused = 0;
+            }
+        }
+        if (wego_mode) {
+            if (curr_keys[SDL_SCANCODE_H] && !prev_keys[SDL_SCANCODE_H]) wego_hotseat = !wego_hotseat;
+            if (curr_keys[SDL_SCANCODE_Q] && !prev_keys[SDL_SCANCODE_Q]) wego_shape = (wego_shape + 1) % 5;
+            if (curr_keys[SDL_SCANCODE_E] && !prev_keys[SDL_SCANCODE_E]) wego_drill = (wego_drill + 1) % 5;
+            if (curr_keys[SDL_SCANCODE_X] && !prev_keys[SDL_SCANCODE_X]) wego_delay_idx = (wego_delay_idx + 1) % 3;
+            if (curr_keys[SDL_SCANCODE_RETURN] && !prev_keys[SDL_SCANCODE_RETURN]) {
+                int wph = world_wego_phase(world);
+                if (wph == WEGO_PLAN_BLUE && wego_hotseat) {
+                    world_wego_set_phase(world, WEGO_PLAN_RED, wego_turn, 0);
+                } else if (wph == WEGO_PLAN_BLUE || wph == WEGO_PLAN_RED) {
+                    world_wego_commit(world);
+                    wego_steps_left = 400; /* 4.0 s simultaneous resolution */
+                    world_wego_set_phase(world, WEGO_RESOLVE, wego_turn, wego_steps_left);
+                    paused = 0;
+                    accumulator = 0.0f;
+                }
+            }
+        }
 
         uint32_t this_tick = SDL_GetTicks();
         uint32_t frame_tick = this_tick - last_tick;
@@ -640,6 +731,20 @@ int main(int argc, char **argv) {
             scenario_after_step(scenario, world, sim_step++);
             substeps++;
             swarm = world_swarm(world);
+            if (wego_mode && world_wego_phase(world) == WEGO_RESOLVE) {
+                wego_steps_left--;
+                if (wego_steps_left <= 0) {
+                    wego_steps_left = 0;
+                    wego_turn++;
+                    world_wego_clear_orders(world, 0);
+                    world_wego_set_phase(world, WEGO_PLAN_BLUE, wego_turn, 0);
+                    paused = 1;
+                    accumulator = 0.0f;
+                    break;
+                } else {
+                    world_wego_set_phase(world, WEGO_RESOLVE, wego_turn, wego_steps_left);
+                }
+            }
         }
         if (step_once) {
             world_step(world);
@@ -661,6 +766,10 @@ int main(int argc, char **argv) {
             SDL_SetRenderDrawColor(renderer, 255, 255, 255, 255);
             render_segment(renderer, world_camera, goal.x - 10.0f, goal.y, goal.x + 10.0f, goal.y);
             render_segment(renderer, world_camera, goal.x, goal.y - 10.0f, goal.x, goal.y + 10.0f);
+        }
+        if (rdragging) {
+            SDL_SetRenderDrawColor(renderer, 250, 215, 70, 255);
+            SDL_RenderDrawLine(renderer, (int)rdrag_x0, (int)rdrag_y0, (int)rdrag_x1, (int)rdrag_y1);
         }
         if (dragging) {
             int x0 = (int)drag_x0;
@@ -687,16 +796,28 @@ int main(int argc, char **argv) {
             snprintf(line, sizeof(line), "%s %.1f   %s %.1f", view.a_label, view.a, view.b_label, view.b);
             render_text_colored(renderer, screen_camera, glyphatlas, line, WIN_WIDTH - 280, 18, 27, 36, 68);
             render_text_colored(renderer, screen_camera, glyphatlas, view.caption, 48, WIN_HEIGHT - 36, 27, 36, 68);
-            char mobline[160];
-            const char *fields[] = {"v0", "tau", "panic", "keep_right"};
-            MobParams sel = mob_alive(world, selected) ? mob_params(world, selected) : (MobParams){0};
-            snprintf(mobline, sizeof(mobline),
-                     "N %zu  t %.1fs  x%.2g  %s  phys %.2fms  mob %d %s  v0 %.0f tau %.2f panic %.2f right %.2f  colour %s",
-                     swarm->count, sim_step * 0.01f, sim_mul, paused ? "pause" : "run",
-                     world_last_step_ms(world), (int)selected, fields[tune],
-                     sel.v0, sel.tau, sel.panic,
-                     mob_alive(world, selected) ? mob_keep_right(world, selected) : 0.0f,
-                     colour_mode == 0 ? "mob" : (colour_mode == 1 ? "speed" : "pressure"));
+            char mobline[180];
+            if (wego_mode) {
+                const char *shapes[] = {"LINE", "WEDGE", "RING", "SQUARE", "SKIRMISH"};
+                const char *drills[] = {"NONE", "ROTATE", "BRACE", "PUSH", "SKIRMISH"};
+                int wph = world_wego_phase(world);
+                const char *ph_str = (wph == WEGO_PLAN_BLUE) ? "PLAN BLUE" :
+                                     (wph == WEGO_PLAN_RED)  ? "PLAN RED"  : "RESOLVE";
+                snprintf(mobline, sizeof(mobline),
+                         "WEGO T%d [%s] %s  mob %d  Q:%s  E:%s  X:+%.1fs  RightDrag=order  Enter=commit",
+                         wego_turn, ph_str, wego_hotseat ? "2P" : "1P", (int)selected,
+                         shapes[wego_shape], drills[wego_drill], wego_delays[wego_delay_idx]);
+            } else {
+                const char *fields[] = {"v0", "tau", "panic", "keep_right"};
+                MobParams sel = mob_alive(world, selected) ? mob_params(world, selected) : (MobParams){0};
+                snprintf(mobline, sizeof(mobline),
+                         "N %zu  t %.1fs  x%.2g  %s  phys %.2fms  mob %d %s  v0 %.0f tau %.2f panic %.2f right %.2f  colour %s",
+                         swarm->count, sim_step * 0.01f, sim_mul, paused ? "pause" : "run",
+                         world_last_step_ms(world), (int)selected, fields[tune],
+                         sel.v0, sel.tau, sel.panic,
+                         mob_alive(world, selected) ? mob_keep_right(world, selected) : 0.0f,
+                         colour_mode == 0 ? "mob" : (colour_mode == 1 ? "speed" : "pressure"));
+            }
             render_text_colored(renderer, screen_camera, glyphatlas, mobline, 24, 42, 27, 36, 68);
         }
 
