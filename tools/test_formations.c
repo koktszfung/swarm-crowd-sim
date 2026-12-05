@@ -251,6 +251,82 @@ static void check_skirmish_kite(void) {
     world_destroy(w);
 }
 
+static void check_command_hierarchy(void) {
+    /* A) Flat 100-man elite strike unit: instant order execution, high decapitation shock */
+    World *wf = world_create(160, 32);
+    assert(wf != NULL);
+    world_seed(wf, 31u);
+    world_enable_combat(wf, 1);
+    world_set_evac_physics(wf, 1, 2, 18.0f);
+    MobId fm = mob_create(wf, test_infantry());
+    mob_spawn_rect(wf, fm, 80, region_rect(200.0f, 200.0f, 120.0f, 200.0f), 31u);
+    mob_set_faction(wf, fm, 1);
+    int flat_root = world_cmd_build_hierarchy(wf, 1, &fm, 1, 0, 0, 0.0f);
+    assert(flat_root >= 0);
+    int flat_gen = world_cmd_leader(wf, flat_root);
+    assert(flat_gen >= 0);
+
+    world_cmd_issue_order(wf, flat_root, vec2(400.0f, 300.0f), 0.0f, FORM_WEDGE, 0.0f, 0, 0.85f, DRILL_PUSH);
+    world_step(wf);
+    assert(world_cmd_orders_executed(wf, flat_root) == 1u); /* instant 0-hop execution */
+
+    /* Snipe General in flat army -> full decapitation panic */
+    world_swarm(wf)->state[(size_t)flat_gen] = AGENT_DEAD;
+    world_step(wf);
+    float flat_panic = world_mean_panic(wf);
+    assert(world_cmd_leader_losses(wf, flat_root) == 1u);
+    assert(world_cmd_leader(wf, flat_root) == -1);
+    /* Wait 3.6s -> veteran automatically succeeds slain General */
+    for (int i = 0; i < 360; ++i) world_step(wf);
+    int flat_new_gen = world_cmd_leader(wf, flat_root);
+    assert(flat_new_gen >= 0 && flat_new_gen != flat_gen);
+    world_destroy(wf);
+
+    /* B) Deep Kingdom 3-tier army: General -> 2 Regiments -> 4 Companies -> 5-man Go squads */
+    World *wd = world_create(240, 32);
+    assert(wd != NULL);
+    world_seed(wd, 31u);
+    world_enable_combat(wd, 1);
+    world_set_evac_physics(wd, 1, 2, 18.0f);
+    MobId comps[4];
+    for (int i = 0; i < 4; ++i) {
+        comps[i] = mob_create(wd, test_infantry());
+        mob_spawn_rect(wd, comps[i], 30, region_rect(140.0f, 120.0f + (float)i * 95.0f, 100.0f, 75.0f), 31u + (uint32_t)i);
+        mob_set_faction(wd, comps[i], 1);
+    }
+    int deep_root = world_cmd_build_hierarchy(wd, 1, comps, 4, 2, 5, 0.50f);
+    assert(deep_root >= 0);
+    assert(world_cmd_count(wd) == 7); /* 1 General + 2 Regiments + 4 Companies */
+    int deep_gen = world_cmd_leader(wd, deep_root);
+    assert(deep_gen >= 0);
+
+    /* Verify 5-man Go squad assignment via Swarm.group_id */
+    Swarm *ds = world_swarm(wd);
+    for (size_t a = 0; a < ds->count; ++a) assert(ds->group_id[a] >= 0);
+
+    /* Issue macro order to General -> 2 hops * 0.50s = 1.0s relay delay */
+    world_cmd_issue_order(wd, deep_root, vec2(460.0f, 300.0f), 0.0f, FORM_LINE, 28.0f, 3, 0.85f, DRILL_ROTATE_RANKS);
+    for (int i = 0; i < 50; ++i) world_step(wd);
+    int pending_at_half = 0;
+    for (int n = 0; n < world_cmd_count(wd); ++n) pending_at_half += world_cmd_pending(wd, n);
+    assert(pending_at_half == 4); /* still relaying at 0.50s */
+
+    for (int i = 0; i < 65; ++i) world_step(wd);
+    uint32_t exec_tot = 0;
+    for (int n = 0; n < world_cmd_count(wd); ++n) exec_tot += world_cmd_orders_executed(wd, n);
+    assert(exec_tot == 4u); /* all 4 companies executed by 1.15s */
+
+    /* Snipe General in deep army -> intermediate officers + Go squads absorb shock */
+    ds->state[(size_t)deep_gen] = AGENT_DEAD;
+    world_step(wd);
+    float deep_panic = world_mean_panic(wd);
+    printf("  OK Hierarchy trade-off: flat_panic=%.3f (0.0s lag) vs deep_panic=%.3f (1.0s lag, 7 nodes, 5-man Go)\n",
+           flat_panic, deep_panic);
+    assert(flat_panic > 0.35f);
+    assert(deep_panic < flat_panic * 0.25f);
+    world_destroy(wd);
+}
+
 int main(void) {
     const int ns[] = {1, 7, 15, 50, 137, 250};
     const int shapes[] = {FORM_LINE, FORM_WEDGE, FORM_RING, FORM_SQUARE, FORM_SKIRMISH};
@@ -267,6 +343,8 @@ int main(void) {
     check_roman_rotation();
     check_brace_vs_cavalry();
     check_skirmish_kite();
-    printf("ALL FORMATION & DOCTRINE TESTS PASSED\n");
+    printf("=== Stage 3 Kingdom Command Hierarchy Tests ===\n");
+    check_command_hierarchy();
+    printf("ALL FORMATION, DOCTRINE & HIERARCHY TESTS PASSED\n");
     return 0;
 }

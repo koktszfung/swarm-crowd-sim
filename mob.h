@@ -237,3 +237,23 @@ int      world_arrow_info(const World *world, int idx, float *x0, float *y0, flo
 int      world_mob_banner_count(const World *world);
 int      world_mob_banner_info(const World *world, int idx, float *cx, float *cy, uint8_t *faction,
                                uint8_t *unit_type, int *alive_n, int *initial_n);
+
+/* Stage 3: Player-designed Kingdom-style command hierarchies (e.g. 5 -> 100 -> 1000 -> General) */
+#define CMD_NONE      (-1)
+#define TIER_SQUAD    0
+#define TIER_COMPANY  1
+#define TIER_REGIMENT 2
+#define TIER_ARMY     3
+
+int      world_cmd_create(World *world, int parent_id, int tier, uint8_t faction,
+                          MobId mob_id, int leader_agent, float relay_delay_s);
+int      world_cmd_build_hierarchy(World *world, uint8_t faction, const MobId *mobs, int mob_count,
+                                   int group_by, int squad_size, float hop_delay_s);
+void     world_cmd_issue_order(World *world, int node_id, Vec2 anchor, float facing_rad,
+                               int shape, float frontage_m, int target_ranks,
+                               float spacing_m, int doctrine);
+int      world_cmd_count(const World *world);
+int      world_cmd_leader(const World *world, int node_id);
+int      world_cmd_pending(const World *world, int node_id);
+uint32_t world_cmd_orders_executed(const World *world, int node_id);
+uint32_t world_cmd_leader_losses(const World *world, int node_id);

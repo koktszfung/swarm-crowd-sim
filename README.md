@@ -80,6 +80,7 @@ Physics steps use a fixed `dt` of 0.01 s. The RNG (`xorshift32` in `common.h`) i
 - **CPU Engine (`mob.c`):** Flat counting-sort CSR spatial grid with contiguous packed hot arrays (`csr_x/y/vx/vy/r/mass/agg/faction`), 2-tier slow/fast force splitting, Clash-Zone Substep LOD (`in_contact`), and lock-free OpenMP parallel steering & Helbing contacts (`~2.9 µs/agent` at 4,000+ soldiers, bit-for-bit deterministic across thread counts).
 - **Arbitrary-$N$ Parametric Formations & File-Closing (`mob.c`, `swarm.c`):** `mob_set_formation_auto` scales `FORM_LINE`, `FORM_WEDGE`, `FORM_RING`, `FORM_SQUARE` (hollow anti-cavalry square), and `FORM_SKIRMISH` (loose 2.2× staggered order) smoothly for any soldier count $N \ge 1$. Persistent `(form_file, form_rank)` coordinates let rear ranks step straight forward into front-rank casualty gaps without lateral cross-streaming.
 - **Soldier Micro-AI & Unit Doctrines (`mob.c`):** `mob_set_doctrine` equips units with automatic drill: `DRILL_ROTATE_RANKS` (Roman rank relief — cyclic file swap when front ranks tire, with faster rear-rank stamina recovery and a brief swap vulnerability window), `DRILL_BRACE` (tight anti-cavalry shield wall that blunts frontal charges at 0.55× speed), `DRILL_PUSH` (aggressive shock assault with higher stamina burn), and `DRILL_SKIRMISH` (automatic kiting away from approaching melee).
+- **Player-Designed Command Hierarchies (`mob.c`):** `world_cmd_build_hierarchy` and `world_cmd_issue_order` let players compose *Kingdom*-style org charts (e.g., 5-man *Go* squads → Companies → Regiments → General) or flat instant-reaction strike units, with real trade-offs between per-hop order relay latency and decapitation panic resilience, automatic veteran succession, and senior commander rally auras.
 - **Combined-Arms & Tactical AI (`mob.c`, `scenario.c`):** Elastic Push-of-War (`mob_set_formation_flex`), Reactive Generals (`AI_HOLD_COUNTER`, `AI_RESERVE`), Heavy Cavalry charge momentum & knockback (`UNIT_CAVALRY`), 2.5D LOS Archers (`UNIT_ARCHER`), frontline stamina recovery & fatigue cadence, and King encirclement surrender.
 
 ## Controls
@@ -107,7 +108,7 @@ Physics steps use a fixed `dt` of 0.01 s. The RNG (`xorshift32` in `common.h`) i
 ## CI & Regression Tests
 
 GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs `make test`, which compiles with `-O2 -fopenmp -Wall -Wextra -Werror -std=c17` and executes:
-1. [tools/test_formations.c](tools/test_formations.c) — Arbitrary-$N$ formation convergence ($N \in \{1, 7, 15, 50, 137, 250\}$ across all 5 shapes), file-closing / empty-file compaction, Roman rank rotation, Shield Wall vs. Cavalry, and Skirmish kiting.
+1. [tools/test_formations.c](tools/test_formations.c) — Arbitrary-$N$ formations ($N \in \{1, 7, 15, 50, 137, 250\}$ across all 5 shapes), file-closing, Roman rank rotation, Shield Wall vs. Cavalry, Skirmish kiting, and *Kingdom*-style command hierarchy latency vs. decapitation trade-offs.
 2. [tools/test_regression.sh](tools/test_regression.sh) — Bit-for-bit OpenMP determinism (`OMP_NUM_THREADS=1` vs `2` on `war_shukai`), `crossings=0 nan=0` across all 9 scenarios, and headless PPM render smoke test (`--shot war_shukai`).
 
 ## License

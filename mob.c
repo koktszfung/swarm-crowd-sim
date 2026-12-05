@@ -119,6 +119,7 @@ typedef struct {
 #define FIRE_MAX 8
 #define GROUP_MAX 128
 #define ARROW_MAX 160
+#define CMD_MAX   128
 
 typedef struct {
     float x0, y0, x1, y1;
@@ -126,6 +127,29 @@ typedef struct {
     float duration;
     uint8_t faction;
 } ArrowTrace;
+
+typedef struct {
+    int alive;
+    int parent_id;
+    int tier;
+    uint8_t faction;
+    MobId mob_id;
+    int leader_agent;
+    int squad_size;
+    float relay_delay_s;
+    float succession_timer;
+    int has_pending;
+    float pending_timer;
+    Vec2 pending_anchor;
+    float pending_facing;
+    int pending_shape;
+    float pending_frontage_m;
+    int pending_ranks;
+    float pending_spacing_m;
+    int pending_doctrine;
+    uint32_t orders_executed;
+    uint32_t leader_losses;
+} CommandNode;
 
 typedef struct {
     float x, y;
@@ -250,6 +274,9 @@ struct World {
     uint8_t *in_contact;
     float *slow_ax;
     float *slow_ay;
+    /* Stage 3: Player-designed hierarchical command tree */
+    CommandNode cmd_nodes[CMD_MAX];
+    int cmd_count;
 };
 
 static int mob_ok(const World *w, MobId id) {
@@ -4617,6 +4644,306 @@ static void tick_ranged(World *w) {
     }
 }
 
+static int cmd_agent_claimed(const World *w, int agent) {
+    for (int i = 0; i < w->cmd_count; ++i) {
+        if (w->cmd_nodes[i].alive && w->cmd_nodes[i].leader_agent == agent) return 1;
+    }
+    return 0;
+}
+
+static int cmd_node_owns_mob(const World *w, int anc_id, MobId mob_id) {
+    if (mob_id == MOB_NONE) return 0;
+    for (int i = 0; i < w->cmd_count; ++i) {
+        const CommandNode *n = &w->cmd_nodes[i];
+        if (!n->alive || n->mob_id != mob_id) continue;
+        int cur = i;
+        while (cur != CMD_NONE) {
+            if (cur == anc_id) return 1;
+            cur = w->cmd_nodes[cur].parent_id;
+        }
+    }
+    return 0;
+}
+
+static int cmd_pick_leader(World *w, int node_id) {
+    if (node_id < 0 || node_id >= w->cmd_count) return -1;
+    CommandNode *cn = &w->cmd_nodes[node_id];
+    Swarm *s = w->swarm;
+    int best = -1;
+    float best_score = -1.0f;
+    for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+        if (s->state[a] != AGENT_ACTIVE) continue;
+        MobId mid = w->agent_mob[a];
+        if (cn->mob_id != MOB_NONE) {
+            if (mid != cn->mob_id) continue;
+        } else {
+            if (!cmd_node_owns_mob(w, node_id, mid)) continue;
+        }
+        if (cmd_agent_claimed(w, (int)a)) continue;
+        float score = s->hp[a] + (s->role[a] == ROLE_LEADER ? 500.0f : 0.0f);
+        if (score > best_score) {
+            best_score = score;
+            best = (int)a;
+        }
+    }
+    if (best >= 0) {
+        s->role[(size_t)best] = ROLE_LEADER;
+        if (s->hp[(size_t)best] < 160.0f) s->hp[(size_t)best] = 160.0f;
+    }
+    return best;
+}
+
+int world_cmd_create(World *w, int parent_id, int tier, uint8_t faction,
+                     MobId mob_id, int leader_agent, float relay_delay_s) {
+    if (!w || w->cmd_count >= CMD_MAX) return CMD_NONE;
+    int id = w->cmd_count++;
+    CommandNode *cn = &w->cmd_nodes[id];
+    memset(cn, 0, sizeof(*cn));
+    cn->alive = 1;
+    cn->parent_id = (parent_id >= 0 && parent_id < id) ? parent_id : CMD_NONE;
+    cn->tier = tier;
+    cn->faction = faction;
+    cn->mob_id = mob_id;
+    cn->leader_agent = leader_agent;
+    cn->relay_delay_s = relay_delay_s > 0.0f ? relay_delay_s : 0.0f;
+    if (cn->leader_agent < 0 && mob_id != MOB_NONE) {
+        cn->leader_agent = cmd_pick_leader(w, id);
+    }
+    return id;
+}
+
+int world_cmd_build_hierarchy(World *w, uint8_t faction, const MobId *mobs, int mob_count,
+                              int group_by, int squad_size, float hop_delay_s) {
+    if (!w || !mobs || mob_count <= 0) return CMD_NONE;
+    Swarm *s = w->swarm;
+    int next_gid = 0;
+    for (size_t a = 0; a < s->count; ++a) {
+        if (s->group_id[a] >= next_gid) next_gid = s->group_id[a] + 1;
+    }
+
+    int root_id;
+    if (mob_count == 1) {
+        root_id = world_cmd_create(w, CMD_NONE, TIER_ARMY, faction, mobs[0], -1, 0.0f);
+        if (root_id != CMD_NONE) w->cmd_nodes[root_id].squad_size = squad_size;
+    } else if (group_by <= 1 || group_by >= mob_count) {
+        /* 2-tier flat army: General -> Companies directly */
+        root_id = world_cmd_create(w, CMD_NONE, TIER_ARMY, faction, MOB_NONE, -1, 0.0f);
+        for (int i = 0; i < mob_count; ++i) {
+            int cid = world_cmd_create(w, root_id, TIER_COMPANY, faction, mobs[i], -1, hop_delay_s);
+            if (cid != CMD_NONE) w->cmd_nodes[cid].squad_size = squad_size;
+        }
+        if (root_id != CMD_NONE && w->cmd_nodes[root_id].leader_agent < 0) {
+            w->cmd_nodes[root_id].leader_agent = cmd_pick_leader(w, root_id);
+        }
+    } else {
+        /* 3-tier Kingdom hierarchy: General -> Regiments (group_by) -> Companies */
+        root_id = world_cmd_create(w, CMD_NONE, TIER_ARMY, faction, MOB_NONE, -1, 0.0f);
+        for (int g = 0; g < mob_count; g += group_by) {
+            int rid = world_cmd_create(w, root_id, TIER_REGIMENT, faction, MOB_NONE, -1, hop_delay_s);
+            int end = g + group_by;
+            if (end > mob_count) end = mob_count;
+            for (int i = g; i < end; ++i) {
+                int cid = world_cmd_create(w, rid, TIER_COMPANY, faction, mobs[i], -1, hop_delay_s);
+                if (cid != CMD_NONE) w->cmd_nodes[cid].squad_size = squad_size;
+            }
+            if (rid != CMD_NONE && w->cmd_nodes[rid].leader_agent < 0) {
+                w->cmd_nodes[rid].leader_agent = cmd_pick_leader(w, rid);
+            }
+        }
+        if (root_id != CMD_NONE && w->cmd_nodes[root_id].leader_agent < 0) {
+            w->cmd_nodes[root_id].leader_agent = cmd_pick_leader(w, root_id);
+        }
+    }
+
+    /* Partition leaf company soldiers into micro-squads (e.g. 5-man Go) via Swarm.group_id */
+    if (squad_size >= 2) {
+        for (int i = 0; i < mob_count; ++i) {
+            int in_sq = 0;
+            for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+                if (w->agent_mob[a] != mobs[i] || s->state[a] != AGENT_ACTIVE) continue;
+                s->group_id[a] = next_gid % GROUP_MAX;
+                in_sq++;
+                if (in_sq >= squad_size) {
+                    in_sq = 0;
+                    next_gid++;
+                }
+            }
+            if (in_sq > 0) next_gid++;
+        }
+    }
+    return root_id;
+}
+
+void world_cmd_issue_order(World *w, int node_id, Vec2 anchor, float facing_rad,
+                           int shape, float frontage_m, int target_ranks,
+                           float spacing_m, int doctrine) {
+    if (!w || node_id < 0 || node_id >= w->cmd_count || !w->cmd_nodes[node_id].alive) return;
+    int leaves[CMD_MAX];
+    float delays[CMD_MAX];
+    int leaf_n = 0;
+
+    for (int i = 0; i < w->cmd_count; ++i) {
+        CommandNode *cn = &w->cmd_nodes[i];
+        if (!cn->alive || cn->mob_id == MOB_NONE) continue;
+        /* Walk up to see if node_id is an ancestor (or self), accumulating relay hops */
+        int cur = i;
+        float delay = 0.0f;
+        int match = 0;
+        while (cur != CMD_NONE) {
+            if (cur == node_id) {
+                match = 1;
+                break;
+            }
+            CommandNode *hop = &w->cmd_nodes[cur];
+            float mult = (hop->leader_agent < 0 || hop->succession_timer > 0.0f) ? 2.5f : 1.0f;
+            delay += hop->relay_delay_s * mult;
+            cur = hop->parent_id;
+        }
+        if (match && leaf_n < CMD_MAX) {
+            leaves[leaf_n] = i;
+            delays[leaf_n] = delay;
+            leaf_n++;
+        }
+    }
+    if (leaf_n == 0) return;
+
+    float S = w->px_per_meter > 0.1f ? w->px_per_meter : 25.0f;
+    float fx = cosf(facing_rad);
+    float fy = sinf(facing_rad);
+    float rx = -fy;
+    float ry = fx;
+    float per_front = (frontage_m > 0.1f) ? (frontage_m / (float)leaf_n) : 0.0f;
+    float lat_step_m = (per_front > 0.1f) ? (per_front + 1.2f) : fmaxf(4.5f, spacing_m * 6.0f);
+
+    for (int k = 0; k < leaf_n; ++k) {
+        CommandNode *cn = &w->cmd_nodes[leaves[k]];
+        float lat_px = ((float)k - 0.5f * (float)(leaf_n - 1)) * lat_step_m * S;
+        cn->has_pending = 1;
+        cn->pending_timer = delays[k];
+        cn->pending_anchor = vec2(anchor.x + rx * lat_px, anchor.y + ry * lat_px);
+        cn->pending_facing = facing_rad;
+        cn->pending_shape = shape;
+        cn->pending_frontage_m = per_front;
+        cn->pending_ranks = target_ranks;
+        cn->pending_spacing_m = spacing_m;
+        cn->pending_doctrine = doctrine;
+    }
+}
+
+int world_cmd_count(const World *w) {
+    return w ? w->cmd_count : 0;
+}
+
+int world_cmd_leader(const World *w, int node_id) {
+    if (!w || node_id < 0 || node_id >= w->cmd_count || !w->cmd_nodes[node_id].alive) return -1;
+    return w->cmd_nodes[node_id].leader_agent;
+}
+
+int world_cmd_pending(const World *w, int node_id) {
+    if (!w || node_id < 0 || node_id >= w->cmd_count || !w->cmd_nodes[node_id].alive) return 0;
+    return w->cmd_nodes[node_id].has_pending;
+}
+
+uint32_t world_cmd_orders_executed(const World *w, int node_id) {
+    if (!w || node_id < 0 || node_id >= w->cmd_count || !w->cmd_nodes[node_id].alive) return 0u;
+    return w->cmd_nodes[node_id].orders_executed;
+}
+
+uint32_t world_cmd_leader_losses(const World *w, int node_id) {
+    if (!w || node_id < 0 || node_id >= w->cmd_count || !w->cmd_nodes[node_id].alive) return 0u;
+    return w->cmd_nodes[node_id].leader_losses;
+}
+
+static void tick_command_hierarchy(World *w) {
+    if (!w || w->cmd_count <= 0) return;
+    Swarm *s = w->swarm;
+    float S = w->px_per_meter > 0.1f ? w->px_per_meter : 25.0f;
+
+    /* 1. Detect leader deaths -> decapitation shock (attenuated by living intermediate officers & Go squads) */
+    for (int i = 0; i < w->cmd_count; ++i) {
+        CommandNode *cn = &w->cmd_nodes[i];
+        if (!cn->alive) continue;
+        if (cn->leader_agent >= 0) {
+            size_t la = (size_t)cn->leader_agent;
+            if (la >= s->count || s->state[la] != AGENT_ACTIVE) {
+                cn->leader_agent = -1;
+                cn->leader_losses++;
+                cn->succession_timer = 3.5f;
+                /* Apply decapitation shock to all subordinate leaf companies in subtree */
+                float base_shock = (cn->tier >= TIER_ARMY) ? 0.48f : (cn->tier == TIER_REGIMENT ? 0.30f : 0.20f);
+                for (int j = 0; j < w->cmd_count; ++j) {
+                    CommandNode *leaf = &w->cmd_nodes[j];
+                    if (!leaf->alive || leaf->mob_id == MOB_NONE) continue;
+                    int cur = j;
+                    int living_buffers = 0;
+                    int under = 0;
+                    while (cur != CMD_NONE) {
+                        if (cur == i) { under = 1; break; }
+                        if (w->cmd_nodes[cur].leader_agent >= 0) living_buffers++;
+                        cur = w->cmd_nodes[cur].parent_id;
+                    }
+                    if (!under) continue;
+                    float shock = base_shock;
+                    for (int b = 0; b < living_buffers; ++b) shock *= 0.38f;
+                    if (leaf->squad_size >= 2) shock *= 0.72f; /* 5-man Go squad local cohesion buffer */
+                    for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+                        if (w->agent_mob[a] != leaf->mob_id || s->state[a] != AGENT_ACTIVE) continue;
+                        s->panic[a] = fminf(1.0f, s->panic[a] + shock);
+                    }
+                }
+            }
+        } else if (cn->succession_timer > 0.0f) {
+            cn->succession_timer -= PHYSICS_DT;
+            if (cn->succession_timer <= 0.0f) {
+                cn->succession_timer = 0.0f;
+                cn->leader_agent = cmd_pick_leader(w, i);
+            }
+        }
+    }
+
+    /* 2. Tick & execute delayed cascading orders */
+    for (int i = 0; i < w->cmd_count; ++i) {
+        CommandNode *cn = &w->cmd_nodes[i];
+        if (!cn->alive || !cn->has_pending || cn->mob_id == MOB_NONE) continue;
+        cn->pending_timer -= PHYSICS_DT;
+        if (cn->pending_timer <= 0.0f) {
+            cn->has_pending = 0;
+            cn->pending_timer = 0.0f;
+            mob_set_formation_auto(w, cn->mob_id, cn->pending_anchor, cn->pending_facing,
+                                   cn->pending_shape, cn->pending_frontage_m,
+                                   cn->pending_ranks, cn->pending_spacing_m);
+            mob_set_doctrine(w, cn->mob_id, cn->pending_doctrine);
+            cn->orders_executed++;
+        }
+    }
+
+    /* 3. Commander morale aura & rallying (5 Hz) */
+    if ((w->step_count % 20) == 0) {
+        float aura_r2 = (6.0f * S) * (6.0f * S);
+        for (int i = 0; i < w->cmd_count; ++i) {
+            CommandNode *cn = &w->cmd_nodes[i];
+            if (!cn->alive || cn->leader_agent < 0) continue;
+            size_t la = (size_t)cn->leader_agent;
+            if (la >= s->count || s->state[la] != AGENT_ACTIVE) continue;
+            float lx = s->x[la];
+            float ly = s->y[la];
+            float calm = (cn->tier >= TIER_REGIMENT) ? 0.020f : 0.012f;
+            for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+                if (s->faction[a] != cn->faction) continue;
+                if (s->state[a] != AGENT_ACTIVE && s->state[a] != AGENT_ROUTING) continue;
+                float dx = s->x[a] - lx;
+                float dy = s->y[a] - ly;
+                if (dx * dx + dy * dy <= aura_r2) {
+                    s->panic[a] = fmaxf(0.0f, s->panic[a] - calm);
+                    if (cn->tier >= TIER_REGIMENT && s->state[a] == AGENT_ROUTING && s->panic[a] < 0.40f) {
+                        s->state[a] = AGENT_ACTIVE; /* rallied by living senior commander */
+                    }
+                }
+            }
+        }
+    }
+}
+
 void world_step(World *w) {
     if (!w || !ensure_maps(w)) return;
     clock_t t0 = clock();
@@ -4628,6 +4955,7 @@ void world_step(World *w) {
     tick_smoke(w);
     refresh_groups(w);
     tick_tactical_ai(w);
+    tick_command_hierarchy(w);
     refresh_formations(w);
     tick_exits_and_routing(w);
     Swarm *s = w->swarm;
