@@ -1490,7 +1490,7 @@ int main(int argc, char **argv) {
 
         render_world_sdl(renderer, world_camera, disc_tex, &bg_tex, world, scenario, colour_mode);
 
-        /* Clean selected-unit ground rings & banner highlight brackets */
+        /* Clean selected-unit ground rings + crisp floating unit count badges */
         SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
         for (int si = 0; si < sel.count; ++si) {
             MobId mid = sel.ids[si];
@@ -1500,18 +1500,50 @@ int main(int argc, char **argv) {
             uint8_t sg = (active_fac == 2) ? 140 : 210;
             uint8_t sb = (active_fac == 2) ? 130 : 255;
             render_ring_sdl(renderer, world_camera, cx, cy, rad, 1.8f, sr, sg, sb);
-            /* Subtle highlight bracket around the unit's floating banner */
-            int bsx = (int)world_to_screen_x(world_camera, cx);
-            int bsy = (int)world_to_screen_y(world_camera, cy - 16.0f);
-            SDL_Rect b_hi = {bsx - 18, bsy - 8, 36, 16};
-            SDL_SetRenderDrawColor(renderer, 255, 226, 98, 235);
-            SDL_RenderDrawRect(renderer, &b_hi);
             Vec2 goal;
             if (!wego_mode && mob_goal_point(world, mid, &goal)) {
                 SDL_SetRenderDrawColor(renderer, 180, 225, 255, 190);
                 render_segment(renderer, world_camera, cx, cy, goal.x, goal.y);
                 render_segment(renderer, world_camera, goal.x - 8.0f, goal.y, goal.x + 8.0f, goal.y);
                 render_segment(renderer, world_camera, goal.x, goal.y - 8.0f, goal.x, goal.y + 8.0f);
+            }
+        }
+        /* Crisp floating soldier-count tags paired with each NATO unit banner */
+        for (int m = 0; m < 64; ++m) {
+            float cx = 0.0f, cy = 0.0f;
+            uint8_t fac = 0;
+            int alive_n = mob_centroid_info(world, m, &cx, &cy, NULL, &fac);
+            if (alive_n < 10) continue;
+            int bsx = (int)world_to_screen_x(world_camera, cx);
+            int bsy = (int)world_to_screen_y(world_camera, cy - 16.0f);
+            if (bsx < 10 || bsx > win_w - 40 || bsy < UI_TOP_H + 10 || bsy > win_h - UI_BOT_H - 14) continue;
+            int is_sel = mobsel_has(&sel, m);
+            int has_ord = wego_mode && (fac == active_fac) && mob_has_wego_order(world, m);
+            int plate_hw = (int)(13.0f * world_camera->scale);
+            int plate_hh = (int)(7.0f * world_camera->scale);
+            if (is_sel) {
+                SDL_Rect hi = {bsx - plate_hw - 3, bsy - plate_hh - 3,
+                               plate_hw * 2 + 6, plate_hh * 2 + 8};
+                SDL_SetRenderDrawColor(renderer, 255, 226, 98, 245);
+                SDL_RenderDrawRect(renderer, &hi);
+            }
+            char cnt_s[16];
+            snprintf(cnt_s, sizeof(cnt_s), "%d", alive_n);
+            int tw = glyphatlas_measure_text(atlas_sm, cnt_s);
+            int px = bsx + plate_hw + 3;
+            int py = bsy - atlas_sm->glyph_height / 2;
+            SDL_Rect tag = {px - 3, py - 1, tw + 6 + (has_ord ? 7 : 0), atlas_sm->glyph_height + 2};
+            SDL_SetRenderDrawColor(renderer, 16, 20, 30, 210);
+            SDL_RenderFillRect(renderer, &tag);
+            if (is_sel)        SDL_SetRenderDrawColor(renderer, 255, 224, 96, 240);
+            else if (fac == 2) SDL_SetRenderDrawColor(renderer, 215, 78, 76, 195);
+            else               SDL_SetRenderDrawColor(renderer, 74, 148, 240, 195);
+            SDL_RenderDrawRect(renderer, &tag);
+            render_text_ui(renderer, atlas_sm, cnt_s, px, py, 238, 244, 255);
+            if (has_ord) {
+                SDL_Rect dot = {px + tw + 2, py + atlas_sm->glyph_height / 2 - 2, 4, 4};
+                SDL_SetRenderDrawColor(renderer, 96, 232, 148, 255);
+                SDL_RenderFillRect(renderer, &dot);
             }
         }
 
@@ -1729,6 +1761,37 @@ int main(int argc, char **argv) {
                 render_text_ui(renderer, atlas_md, b_lbl, sx, ty_m, 120, 188, 255);
                 render_text_ui(renderer, atlas_sm, vs_lbl, sx + bw, ty_s, 148, 160, 184);
                 render_text_ui(renderer, atlas_md, r_lbl, sx + bw + vw, ty_m, 255, 128, 122);
+            }
+            /* Tug-of-War Army Strength Bar along the bottom edge of the Top Bar */
+            int tot = ba + br + ra + rr;
+            if (tot > 0) {
+                int bar_y = UI_TOP_H - 3;
+                int w_ba = (int)((float)win_w * (float)ba / (float)tot);
+                int w_br = (int)((float)win_w * (float)br / (float)tot);
+                int w_rr = (int)((float)win_w * (float)rr / (float)tot);
+                int w_ra = win_w - w_ba - w_br - w_rr;
+                if (w_ba > 0) {
+                    SDL_Rect rc_ba = {0, bar_y, w_ba, 3};
+                    SDL_SetRenderDrawColor(renderer, 66, 148, 248, 240);
+                    SDL_RenderFillRect(renderer, &rc_ba);
+                }
+                if (w_br > 0) {
+                    SDL_Rect rc_br = {w_ba, bar_y, w_br, 3};
+                    SDL_SetRenderDrawColor(renderer, 118, 152, 198, 210);
+                    SDL_RenderFillRect(renderer, &rc_br);
+                }
+                if (w_rr > 0) {
+                    SDL_Rect rc_rr = {w_ba + w_br, bar_y, w_rr, 3};
+                    SDL_SetRenderDrawColor(renderer, 198, 116, 118, 210);
+                    SDL_RenderFillRect(renderer, &rc_rr);
+                }
+                if (w_ra > 0) {
+                    SDL_Rect rc_ra = {w_ba + w_br + w_rr, bar_y, w_ra, 3};
+                    SDL_SetRenderDrawColor(renderer, 232, 74, 72, 240);
+                    SDL_RenderFillRect(renderer, &rc_ra);
+                }
+                SDL_SetRenderDrawColor(renderer, 255, 255, 255, 190);
+                SDL_RenderDrawLine(renderer, win_w / 2, bar_y - 1, win_w / 2, bar_y + 2);
             }
         }
 

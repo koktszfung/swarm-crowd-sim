@@ -5,6 +5,13 @@
 #include <string.h>
 #include "common.h"
 
+static inline float terrain_hash_noise(int x, int y) {
+    uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 668265263u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    h ^= (h >> 16);
+    return (float)(h & 255u) * (1.0f / 255.0f) - 0.5f;
+}
+
 /* Shared cached 2.5D terrain RGB baker (reused across frames and across both backends). */
 static const uint8_t *baked_terrain_rgb(World *world, int w, int h,
                                         uint8_t bg_r, uint8_t bg_g, uint8_t bg_b) {
@@ -12,6 +19,7 @@ static const uint8_t *baked_terrain_rgb(World *world, int w, int h,
     static int t_w = 0, t_h = 0;
     static const World *t_world = NULL;
     static float t_sig = -1.0f;
+    UNUSED(bg_r); UNUSED(bg_g); UNUSED(bg_b);
 
     float z0 = 0.0f, z1 = 0.0f, z2 = 0.0f;
     world_sample_terrain(world, 200.0f, 300.0f, &z0, NULL, NULL);
@@ -24,37 +32,83 @@ static const uint8_t *baked_terrain_rgb(World *world, int w, int h,
         if (!nb) return NULL;
         t_cache = nb;
         t_w = w; t_h = h; t_world = world; t_sig = sig;
-        for (int i = 0; i < w * h; ++i) {
-            t_cache[(size_t)i * 3u]     = bg_r;
-            t_cache[(size_t)i * 3u + 1] = bg_g;
-            t_cache[(size_t)i * 3u + 2] = bg_b;
-        }
-        for (int y = 14; y < h - 14; ++y) {
-            for (int x = 14; x < w - 14; ++x) {
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
                 float z = 0.0f, gx = 0.0f, gy = 0.0f;
                 world_sample_terrain(world, (float)x, (float)y, &z, &gx, &gy);
-                float t = z / 4.5f;
+                float t = z / 3.2f;
                 if (t < 0.0f) t = 0.0f;
                 if (t > 1.0f) t = 1.0f;
-                float br = 212.0f + t * 28.0f;
-                float bg = 224.0f - t * 14.0f;
-                float bb = 204.0f - t * 34.0f;
-                float shade = 1.0f + (-gx * 0.55f - gy * 0.55f) * 0.35f;
-                if (shade < 0.65f) shade = 0.65f;
+
+                /* Rich tactical meadow -> sun-baked highland parchment palette */
+                float br = 194.0f + t * 30.0f;
+                float bg = 204.0f + t * 4.0f - t * t * 10.0f;
+                float bb = 172.0f - t * 18.0f;
+
+                /* Gentle low-frequency grass/earth variation + fine paper grain */
+                float patch = sinf((float)x * 0.017f) * cosf((float)y * 0.019f) * 4.5f;
+                float grain = terrain_hash_noise(x, y) * 5.5f;
+                br += patch + grain;
+                bg += patch * 1.1f + grain;
+                bb += patch * 0.6f + grain;
+
+                /* Directional NW hillshading for crisp 2.5D relief */
+                float dot_sun = -gx * 0.68f - gy * 0.73f;
+                float shade = 1.0f + dot_sun * 0.42f;
+                if (shade < 0.68f) shade = 0.68f;
                 if (shade > 1.18f) shade = 1.18f;
                 br *= shade; bg *= shade; bb *= shade;
+
                 float gmag = sqrtf(gx * gx + gy * gy);
                 if (gmag > 0.72f) {
-                    br = 88.0f; bg = 78.0f; bb = 72.0f;
-                } else {
-                    float fz = z - floorf(z);
-                    if (z > 0.2f && (fz < 0.06f || fz > 0.94f)) {
-                        br *= 0.86f; bg *= 0.86f; bb *= 0.86f;
+                    /* Steep rock escarpment */
+                    br = 104.0f + grain * 1.5f;
+                    bg = 96.0f + grain * 1.5f;
+                    bb = 88.0f + grain * 1.5f;
+                } else if (z > 0.18f) {
+                    /* Soft anti-aliased topographic contours (0.5m minor, 1.0m major) */
+                    float f1 = fabsf(z - roundf(z));
+                    float band_major = 0.038f + gmag * 0.06f;
+                    if (f1 < band_major) {
+                        float a = 1.0f - (f1 / band_major);
+                        float dark = 1.0f - a * 0.14f;
+                        br *= dark; bg *= dark; bb *= dark;
+                    } else {
+                        float z2x = z * 2.0f;
+                        float f2 = fabsf(z2x - roundf(z2x));
+                        float band_minor = 0.055f + gmag * 0.08f;
+                        if (f2 < band_minor) {
+                            float a = 1.0f - (f2 / band_minor);
+                            float dark = 1.0f - a * 0.06f;
+                            br *= dark; bg *= dark; bb *= dark;
+                        }
                     }
                 }
-                if (br > 255.0f) br = 255.0f;
-                if (bg > 255.0f) bg = 255.0f;
-                if (bb > 255.0f) bb = 255.0f;
+
+                /* Subtle tactical map grid lines (every 100px) */
+                if ((x > 8 && x < w - 8 && (x % 100) == 0) ||
+                    (y > 8 && y < h - 8 && (y % 100) == 0)) {
+                    br = br * 0.94f + 6.0f;
+                    bg = bg * 0.94f + 6.0f;
+                    bb = bb * 0.94f + 5.0f;
+                }
+
+                /* Soft vignette & tactical map border frame */
+                int edge = x < y ? x : y;
+                if (w - 1 - x < edge) edge = w - 1 - x;
+                if (h - 1 - y < edge) edge = h - 1 - y;
+                if (edge < 24) {
+                    float vf = (float)edge / 24.0f;
+                    float vig = 0.88f + 0.12f * vf;
+                    br *= vig; bg *= vig; bb *= vig;
+                }
+                if (edge == 6 || edge == 7) {
+                    br *= 0.82f; bg *= 0.82f; bb *= 0.82f;
+                }
+
+                if (br < 0.0f) br = 0.0f; else if (br > 255.0f) br = 255.0f;
+                if (bg < 0.0f) bg = 0.0f; else if (bg > 255.0f) bg = 255.0f;
+                if (bb < 0.0f) bb = 0.0f; else if (bb > 255.0f) bb = 255.0f;
                 size_t idx = ((size_t)y * (size_t)w + (size_t)x) * 3u;
                 t_cache[idx]     = (uint8_t)br;
                 t_cache[idx + 1] = (uint8_t)bg;
@@ -191,14 +245,14 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
         }
     }
 
-    /* 6. Dead soldiers underneath live fighters */
+    /* 6. Dead soldiers softly blended underneath live fighters */
     if (is_combat) {
         for (size_t i = 0; i < swarm->count; ++i) {
             if (swarm->state[i] != AGENT_DEAD) continue;
-            uint8_t dr = (swarm->faction[i] == 1) ? 115 : 145;
-            uint8_t dg = 108;
-            uint8_t db = (swarm->faction[i] == 1) ? 140 : 108;
-            ops->disk(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] * 0.72f, dr, dg, db);
+            uint8_t dr = (swarm->faction[i] == 1) ? 148 : 164;
+            uint8_t dg = 148;
+            uint8_t db = (swarm->faction[i] == 1) ? 156 : 136;
+            ops->disk(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] * 0.62f, dr, dg, db);
         }
     }
 
@@ -236,10 +290,13 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
             } else if (swarm->state[i] == AGENT_PRE_EVAC) {
                 r = 158; g = 166; b = 184;
             } else if (is_combat) {
+                /* Keep routing units clearly in their own faction hue, slightly desaturated */
                 if (swarm->state[i] == AGENT_ROUTING) {
-                    r = (uint8_t)(r * 0.45f + 135.0f);
-                    g = (uint8_t)(g * 0.45f + 135.0f);
-                    b = (uint8_t)(b * 0.45f + 135.0f);
+                    if (swarm->faction[i] == 1) {
+                        r = 112; g = 148; b = 198;
+                    } else {
+                        r = 196; g = 112; b = 116;
+                    }
                 }
             } else if (!is_lanes) {
                 float t = is_smoke ? swarm->panic[i] : (world_agent_pressure(world, i) / 1600.0f);
@@ -262,74 +319,98 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
         float th = swarm->theta[i];
         float ct = cosf(th);
         float st = sinf(th);
+
+        /* Subtle 2.5D ground contact shadow */
+        if (is_combat) {
+            ops->disk(ops->ctx, swarm->x[i] + 0.85f, swarm->y[i] + 1.05f,
+                      swarm->r[i] * 0.92f, 118, 122, 106);
+        }
+
         if (is_combat && swarm->unit_type[i] == UNIT_CAVALRY) {
-            float ext = swarm->r[i] * 0.72f;
-            float mrad = swarm->r[i] * 0.72f;
-            uint8_t mr = (uint8_t)(r * 0.55f + 52.0f);
-            uint8_t mg = (uint8_t)(g * 0.45f + 40.0f);
-            uint8_t mb = (uint8_t)(b * 0.40f + 30.0f);
+            float ext = swarm->r[i] * 0.78f;
+            float mrad = swarm->r[i] * 0.74f;
+            /* Charging dust trail behind fast cavalry */
+            if (swarm->state[i] == AGENT_ACTIVE && world_agent_speed(world, i) > 36.0f) {
+                ops->disk(ops->ctx, swarm->x[i] - ct * swarm->r[i] * 1.9f,
+                          swarm->y[i] - st * swarm->r[i] * 1.9f,
+                          swarm->r[i] * 0.65f, 186, 178, 154);
+            }
+            /* Warm chestnut/bay mount */
+            uint8_t mr = 104, mg = 68, mb = 44;
             ops->disk(ops->ctx, swarm->x[i] - ct * ext, swarm->y[i] - st * ext, mrad, mr, mg, mb);
-            ops->disk(ops->ctx, swarm->x[i] + ct * ext, swarm->y[i] + st * ext, mrad * 0.92f, mr, mg, mb);
+            ops->disk(ops->ctx, swarm->x[i] + ct * ext, swarm->y[i] + st * ext, mrad * 0.90f, mr, mg, mb);
             if (swarm->state[i] == AGENT_ACTIVE) {
                 ops->thick_line(ops->ctx,
-                                swarm->x[i] + ct * swarm->r[i] * 0.5f,
-                                swarm->y[i] + st * swarm->r[i] * 0.5f,
-                                swarm->x[i] + ct * swarm->r[i] * 2.1f,
-                                swarm->y[i] + st * swarm->r[i] * 2.1f,
-                                1.6f, 240, 228, 180);
+                                swarm->x[i] + ct * swarm->r[i] * 0.4f,
+                                swarm->y[i] + st * swarm->r[i] * 0.4f,
+                                swarm->x[i] + ct * swarm->r[i] * 2.3f,
+                                swarm->y[i] + st * swarm->r[i] * 2.3f,
+                                1.6f, 242, 236, 206);
             }
         } else {
-            float sh = swarm->r[i] * 0.55f;
+            float sh = swarm->r[i] * 0.56f;
             float rad_sh = swarm->r[i] * 0.62f;
             ops->disk(ops->ctx, swarm->x[i] - st * sh, swarm->y[i] + ct * sh, rad_sh, r, g, b);
             ops->disk(ops->ctx, swarm->x[i] + st * sh, swarm->y[i] - ct * sh, rad_sh, r, g, b);
             if (is_combat && swarm->state[i] == AGENT_ACTIVE) {
-                float fx = swarm->x[i] + ct * swarm->r[i] * 0.90f;
-                float fy = swarm->y[i] + st * swarm->r[i] * 0.90f;
-                float sw_len = swarm->r[i] * 0.85f;
+                float fx = swarm->x[i] + ct * swarm->r[i] * 0.92f;
+                float fy = swarm->y[i] + st * swarm->r[i] * 0.92f;
+                float sw_len = swarm->r[i] * 0.88f;
                 if (swarm->unit_type[i] == UNIT_ARCHER) {
                     ops->thick_line(ops->ctx, fx - st * sw_len, fy + ct * sw_len,
-                                    fx + st * sw_len, fy - ct * sw_len, 1.8f, 170, 128, 62);
+                                    fx + st * sw_len, fy - ct * sw_len, 1.8f, 150, 108, 48);
                 } else {
                     ops->thick_line(ops->ctx, fx - st * sw_len, fy + ct * sw_len,
-                                    fx + st * sw_len, fy - ct * sw_len, 2.2f, 245, 240, 220);
+                                    fx + st * sw_len, fy - ct * sw_len, 2.2f, 238, 234, 218);
                 }
             }
         }
-        uint8_t hr = (uint8_t)(r * 0.72f);
-        uint8_t hg = (uint8_t)(g * 0.72f);
-        uint8_t hb = (uint8_t)(b * 0.72f);
+
+        /* Head / helmet / role crown */
+        uint8_t hr = (uint8_t)(r * 0.68f);
+        uint8_t hg = (uint8_t)(g * 0.68f);
+        uint8_t hb = (uint8_t)(b * 0.68f);
         if (is_combat && swarm->state[i] == AGENT_ROUTING) {
-            hr = 250; hg = 212; hb = 62;
+            /* Crisp white retreat marker on top of faction-colored routing soldier */
+            hr = 248; hg = 248; hb = 245;
         } else if (is_combat && swarm->role[i] == ROLE_KING) {
-            hr = 250; hg = 204; hb = 21;
+            hr = 255; hg = 212; hb = 36;
         } else if (is_combat && swarm->role[i] == ROLE_LEADER) {
-            hr = 255; hg = 248; hb = 220;
+            hr = 255; hg = 248; hb = 218;
         } else if (is_combat && swarm->unit_type[i] == UNIT_CAVALRY) {
             hr = r; hg = g; hb = b;
         }
         ops->disk(ops->ctx, swarm->x[i] + ct * swarm->r[i] * 0.12f,
-                  swarm->y[i] + st * swarm->r[i] * 0.12f, swarm->r[i] * 0.52f, hr, hg, hb);
+                  swarm->y[i] + st * swarm->r[i] * 0.12f, swarm->r[i] * 0.54f, hr, hg, hb);
+
+        /* Subtle melee clash sparks at high-pressure combat fronts */
+        if (is_combat && swarm->state[i] == AGENT_ACTIVE &&
+            world_agent_pressure(world, i) > 260.0f && ((i * 37u) & 7u) == 0u) {
+            float spx = swarm->x[i] + ct * swarm->r[i] * 1.15f;
+            float spy = swarm->y[i] + st * swarm->r[i] * 1.15f;
+            ops->disk(ops->ctx, spx, spy, 1.4f, 255, 224, 128);
+        }
 
         if (is_combat && swarm->role[i] == ROLE_LEADER && swarm->state[i] == AGENT_ACTIVE) {
-            ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 3.5f, 1.0f, 1.6f, 250, 215, 90);
+            ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 4.0f, 1.0f, 1.8f, 252, 218, 86);
             float px = swarm->x[i];
             float py = swarm->y[i] - swarm->r[i] * 0.4f;
-            ops->thick_line(ops->ctx, px, py, px, py - 18.0f, 1.8f, 60, 45, 30);
-            ops->thick_line(ops->ctx, px + 1.0f, py - 17.0f, px + 11.0f, py - 14.0f, 3.2f, r, g, b);
-            ops->thick_line(ops->ctx, px + 1.0f, py - 17.0f, px + 11.0f, py - 14.0f, 1.2f, 250, 215, 90);
+            ops->thick_line(ops->ctx, px, py, px, py - 19.0f, 1.8f, 52, 40, 28);
+            ops->thick_line(ops->ctx, px + 1.0f, py - 18.0f, px + 12.0f, py - 14.5f, 3.6f, r, g, b);
+            ops->thick_line(ops->ctx, px + 1.0f, py - 18.0f, px + 12.0f, py - 14.5f, 1.3f, 255, 220, 92);
         } else if (is_combat && swarm->role[i] == ROLE_KING) {
-            ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 4.5f, 1.0f, 2.2f, 245, 190, 25);
+            ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 5.5f, 1.0f, 2.4f, 255, 204, 38);
+            ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 8.5f, 1.0f, 1.1f, 255, 238, 145);
             if (swarm->capture[i] > 0.01f) {
-                ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 9.0f,
-                              swarm->capture[i], 3.2f, 220, 38, 38);
+                ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 11.5f,
+                              swarm->capture[i], 3.4f, 232, 42, 42);
             }
             if (swarm->state[i] == AGENT_CAPTURED) {
-                float d = swarm->r[i] * 1.1f;
+                float d = swarm->r[i] * 1.2f;
                 ops->thick_line(ops->ctx, swarm->x[i] - d, swarm->y[i] - d,
-                                swarm->x[i] + d, swarm->y[i] + d, 2.5f, 220, 38, 38);
+                                swarm->x[i] + d, swarm->y[i] + d, 2.6f, 224, 38, 38);
                 ops->thick_line(ops->ctx, swarm->x[i] - d, swarm->y[i] + d,
-                                swarm->x[i] + d, swarm->y[i] - d, 2.5f, 220, 38, 38);
+                                swarm->x[i] + d, swarm->y[i] - d, 2.6f, 224, 38, 38);
             }
         }
         if (swarm->state[i] == AGENT_FALLEN) {
@@ -341,7 +422,7 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
         }
     }
 
-    /* 8. True parabolic 3D ballistic arrow volleys & Macro Tactical Unit Banners */
+    /* 8. Parabolic 3D ballistic arrow volleys & NATO-style Tactical Unit Banners */
     if (is_combat) {
         int an = world_arrow_count(world);
         for (int a = 0; a < an; ++a) {
@@ -362,11 +443,11 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
             float lift0 = sinf(3.14159265f * p0) * arc_h;
             float lift1 = sinf(3.14159265f * p1) * arc_h;
             ops->thick_line(ops->ctx, gx0, gy0, gx1, gy1, 1.0f, 115, 118, 108);
-            uint8_t ar = (fac == 1) ? 175 : 255;
-            uint8_t ag = (fac == 1) ? 210 : 215;
-            uint8_t ab = (fac == 1) ? 255 : 130;
-            ops->thick_line(ops->ctx, gx0, gy0 - lift0, gx1, gy1 - lift1, 1.5f, ar, ag, ab);
-            ops->disk(ops->ctx, gx1, gy1 - lift1, 1.5f, 255, 250, 220);
+            uint8_t ar = (fac == 1) ? 165 : 255;
+            uint8_t ag = (fac == 1) ? 215 : 210;
+            uint8_t ab = (fac == 1) ? 255 : 120;
+            ops->thick_line(ops->ctx, gx0, gy0 - lift0, gx1, gy1 - lift1, 1.6f, ar, ag, ab);
+            ops->disk(ops->ctx, gx1, gy1 - lift1, 1.6f, 255, 250, 220);
         }
         if (swarm->count >= 350) {
             int bn = world_mob_banner_count(world);
@@ -377,22 +458,40 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
                 if (!world_mob_banner_info(world, b, &cx, &cy, &fac, &ut, &alive_n, &init_n)) continue;
                 float frac = init_n > 0 ? (float)alive_n / (float)init_n : 1.0f;
                 if (frac > 1.0f) frac = 1.0f;
-                uint8_t br = (fac == 1) ? 40 : 210;
-                uint8_t bg = (fac == 1) ? 95 : 52;
-                uint8_t bb = (fac == 1) ? 215 : 58;
+                uint8_t br = (fac == 1) ? 56  : 220;
+                uint8_t bg = (fac == 1) ? 132 : 64;
+                uint8_t bb = (fac == 1) ? 236 : 64;
                 float bx = cx;
                 float by = cy - 16.0f;
-                ops->thick_line(ops->ctx, bx - 13.0f, by, bx + 13.0f, by, 4.6f, 22, 24, 32);
-                float fill_x = (bx - 12.0f) + 24.0f * frac;
-                if (fill_x > bx - 11.5f) {
-                    ops->thick_line(ops->ctx, bx - 12.0f, by, fill_x, by, 3.0f, br, bg, bb);
-                }
+
+                /* Dark slate NATO banner plate (24x12) + faction border */
+                ops->thick_line(ops->ctx, bx - 12.0f, by, bx + 12.0f, by, 12.0f, 18, 22, 32);
+                ops->thick_line(ops->ctx, bx - 12.5f, by - 6.0f, bx + 12.5f, by - 6.0f, 1.4f, br, bg, bb);
+                ops->thick_line(ops->ctx, bx - 12.5f, by + 6.0f, bx + 12.5f, by + 6.0f, 1.4f, br, bg, bb);
+                ops->thick_line(ops->ctx, bx - 12.0f, by - 6.0f, bx - 12.0f, by + 6.0f, 2.2f, br, bg, bb);
+                ops->thick_line(ops->ctx, bx + 12.0f, by - 6.0f, bx + 12.0f, by + 6.0f, 1.4f, br, bg, bb);
+
+                /* Crisp NATO unit-type emblem inside the plate */
                 if (ut == UNIT_CAVALRY) {
-                    ops->thick_line(ops->ctx, bx - 5.0f, by - 5.0f, bx, by - 9.0f, 1.8f, 250, 210, 60);
-                    ops->thick_line(ops->ctx, bx + 5.0f, by - 5.0f, bx, by - 9.0f, 1.8f, 250, 210, 60);
+                    /* Cavalry diagonal slash */
+                    ops->thick_line(ops->ctx, bx - 7.0f, by + 4.0f, bx + 7.0f, by - 4.0f, 1.6f, 245, 222, 118);
                 } else if (ut == UNIT_ARCHER) {
-                    ops->thick_line(ops->ctx, bx - 5.0f, by - 6.0f, bx + 5.0f, by - 6.0f, 1.8f, 240, 190, 95);
-                    ops->disk(ops->ctx, bx, by - 6.0f, 2.0f, 255, 245, 200);
+                    /* Archer chevron + dot */
+                    ops->thick_line(ops->ctx, bx - 6.5f, by + 2.5f, bx, by - 3.5f, 1.6f, 240, 212, 132);
+                    ops->thick_line(ops->ctx, bx + 6.5f, by + 2.5f, bx, by - 3.5f, 1.6f, 240, 212, 132);
+                    ops->disk(ops->ctx, bx, by + 2.5f, 1.4f, 245, 232, 175);
+                } else {
+                    /* Infantry cross X */
+                    ops->thick_line(ops->ctx, bx - 6.5f, by - 3.8f, bx + 6.5f, by + 3.8f, 1.4f, 228, 236, 248);
+                    ops->thick_line(ops->ctx, bx - 6.5f, by + 3.8f, bx + 6.5f, by - 3.8f, 1.4f, 228, 236, 248);
+                }
+
+                /* Strength fill bar immediately below the plate */
+                float sy = by + 8.8f;
+                ops->thick_line(ops->ctx, bx - 12.0f, sy, bx + 12.0f, sy, 3.4f, 14, 16, 22);
+                float fill_x = (bx - 11.5f) + 23.0f * frac;
+                if (fill_x > bx - 11.0f) {
+                    ops->thick_line(ops->ctx, bx - 11.5f, sy, fill_x, sy, 2.2f, br, bg, bb);
                 }
             }
         }
