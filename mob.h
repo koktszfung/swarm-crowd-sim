@@ -284,6 +284,7 @@ int  world_wego_phase(const World *world);
 int  world_wego_turn(const World *world);
 int  world_wego_steps_left(const World *world);
 void world_wego_clear_orders(World *world, uint8_t faction);
+void world_wego_cancel_mob(World *world, MobId mob_id);
 int  world_wego_queue_order(World *world, const WegoOrder *order);
 void world_wego_commit(World *world);
 int  world_wego_order_count(const World *world);

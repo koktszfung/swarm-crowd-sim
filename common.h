@@ -12,17 +12,25 @@
 
 #define PHYSICS_DT       0.01f
 #define PHYSICS_SPEEDUP  2.0f
-#define WIN_WIDTH        800
-#define WIN_HEIGHT       600
-#define AGENT_RADIUS_MAX 15.0f
-#define CELL_DIM         (AGENT_RADIUS_MAX * 2.0f)
+#define WIN_WIDTH          800
+#define WIN_HEIGHT         600
+#define WORLD_WIDTH        WIN_WIDTH
+#define WORLD_HEIGHT       WIN_HEIGHT
+#define DEFAULT_WIN_WIDTH  1280
+#define DEFAULT_WIN_HEIGHT 800
+#define MIN_WIN_WIDTH      800
+#define MIN_WIN_HEIGHT     560
+#define AGENT_RADIUS_MAX   15.0f
+#define CELL_DIM           (AGENT_RADIUS_MAX * 2.0f)
 
 #define CAMERA_SPEED 200.0f
 #define ZOOM_SCALE   2.0f
 #define MIN_SCALE    0.125f
 #define MAX_SCALE    8.0f
 
-#define FONT_SIZE 18
+#define FONT_SIZE    16
+#define FONT_SIZE_SM 13
+#define FONT_SIZE_MD 16
 #define DEBUG 1
 #define DEBUG_DELTATIME 1
 #define DEBUG_CAMERA_POS 1

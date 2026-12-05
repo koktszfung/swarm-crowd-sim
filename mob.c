@@ -4987,6 +4987,17 @@ void world_wego_clear_orders(World *w, uint8_t faction) {
     w->wego_order_count = dst;
 }
 
+void world_wego_cancel_mob(World *w, MobId mob_id) {
+    if (!w || mob_id == MOB_NONE) return;
+    int dst = 0;
+    for (int i = 0; i < w->wego_order_count; ++i) {
+        if (w->wego_orders[i].mob_id != mob_id) {
+            w->wego_orders[dst++] = w->wego_orders[i];
+        }
+    }
+    w->wego_order_count = dst;
+}
+
 int world_wego_queue_order(World *w, const WegoOrder *order) {
     if (!w || !order) return -1;
     /* Replace existing queued order for the same unit/node */

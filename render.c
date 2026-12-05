@@ -13,11 +13,38 @@ Camera* camera_create(float x, float y, float speed, float scale) {
     camera->y = y;
     camera->speed = speed;
     camera->scale = scale;
+    camera->view_w = WORLD_WIDTH;
+    camera->view_h = WORLD_HEIGHT;
     return camera;
 }
 
 void camera_destroy(Camera* camera) {
     free(camera);
+}
+
+void camera_set_viewport(Camera* camera, int view_w, int view_h) {
+    if (!camera) return;
+    camera->view_w = view_w > 0 ? view_w : 1;
+    camera->view_h = view_h > 0 ? view_h : 1;
+}
+
+void camera_fit_world(Camera* camera, int view_w, int view_h, int top_pad, int bot_pad) {
+    if (!camera) return;
+    camera_set_viewport(camera, view_w, view_h);
+    const float margin = 14.0f;
+    float play_w = (float)view_w - margin * 2.0f;
+    float play_h = (float)(view_h - top_pad - bot_pad) - margin * 2.0f;
+    if (play_w < 64.0f) play_w = 64.0f;
+    if (play_h < 64.0f) play_h = 64.0f;
+    float sx = play_w / (float)WORLD_WIDTH;
+    float sy = play_h / (float)WORLD_HEIGHT;
+    float scale = sx < sy ? sx : sy;
+    if (scale < MIN_SCALE) scale = MIN_SCALE;
+    if (scale > MAX_SCALE) scale = MAX_SCALE;
+    float play_cy = (float)top_pad + (float)(view_h - top_pad - bot_pad) * 0.5f;
+    camera->scale = scale;
+    camera->x = (float)WORLD_WIDTH * 0.5f;
+    camera->y = (float)WORLD_HEIGHT * 0.5f - (play_cy - (float)view_h * 0.5f) / scale;
 }
 
 GlyphAtlas* glyphatlas_create(SDL_Renderer* renderer, TTF_Font* font, uint16_t first, uint16_t last) {
@@ -27,7 +54,8 @@ GlyphAtlas* glyphatlas_create(SDL_Renderer* renderer, TTF_Font* font, uint16_t f
         return NULL;
     }
 
-    glyphatlas->rects = malloc(sizeof(*glyphatlas->rects) * (last - first + 1));
+    size_t count = (size_t)(last - first + 1);
+    glyphatlas->rects = calloc(count, sizeof(*glyphatlas->rects));
     if (!glyphatlas->rects) {
         fprintf(stderr, "Failed to allocate memory for GlyphAtlas->rects\n");
         glyphatlas_destroy(glyphatlas);
@@ -37,23 +65,48 @@ GlyphAtlas* glyphatlas_create(SDL_Renderer* renderer, TTF_Font* font, uint16_t f
     glyphatlas->first = first;
     glyphatlas->last = last;
     glyphatlas->glyph_height = TTF_FontHeight(font);
-    glyphatlas->glyph_width  = glyphatlas->glyph_height / 3;
-
-    int total_width = 0;
-    for (uint16_t c = first; c <= last; ++c) {
-        if (!TTF_GlyphIsProvided(font, c)) continue;
-        int xmin, xmax, ymin, ymax, advance;
-        TTF_GlyphMetrics(font, c, &xmin, &xmax, &ymin, &ymax, &advance);
-        total_width += advance;
+    int sp_adv = 0;
+    if (TTF_GlyphIsProvided(font, ' ') &&
+        TTF_GlyphMetrics(font, ' ', NULL, NULL, NULL, NULL, &sp_adv) == 0 &&
+        sp_adv > 0) {
+        glyphatlas->glyph_width = sp_adv;
+    } else {
+        glyphatlas->glyph_width = glyphatlas->glyph_height / 3;
     }
-    glyphatlas->total_height = glyphatlas->glyph_height;
+
+    SDL_Surface **glyphs = calloc(count, sizeof(*glyphs));
+    if (!glyphs) {
+        glyphatlas_destroy(glyphatlas);
+        return NULL;
+    }
+
+    SDL_Color white = {255, 255, 255, 255};
+    int total_width = 1;
+    int max_height = glyphatlas->glyph_height;
+    for (uint16_t c = first; c <= last; ++c) {
+        size_t idx = (size_t)(c - first);
+        if (!TTF_GlyphIsProvided(font, c)) {
+            glyphatlas->rects[idx].w = glyphatlas->glyph_width;
+            glyphatlas->rects[idx].h = 0;
+            continue;
+        }
+        SDL_Surface *gs = TTF_RenderGlyph_Blended(font, c, white);
+        if (gs) {
+            glyphs[idx] = gs;
+            total_width += gs->w + 1;
+            if (gs->h > max_height) max_height = gs->h;
+        }
+    }
+    glyphatlas->total_height = max_height;
     glyphatlas->total_width = total_width;
 
     SDL_Surface* surf = SDL_CreateRGBSurfaceWithFormat(
-        0, total_width, glyphatlas->glyph_height, 32, SDL_PIXELFORMAT_RGBA32
+        0, total_width, max_height, 32, SDL_PIXELFORMAT_RGBA32
     );
     if (!surf) {
         fprintf(stderr, "Failed to create GlyphAtlas surface: %s\n", SDL_GetError());
+        for (size_t i = 0; i < count; ++i) if (glyphs[i]) SDL_FreeSurface(glyphs[i]);
+        free(glyphs);
         glyphatlas_destroy(glyphatlas);
         return NULL;
     }
@@ -61,22 +114,17 @@ GlyphAtlas* glyphatlas_create(SDL_Renderer* renderer, TTF_Font* font, uint16_t f
     SDL_FillRect(surf, NULL, 0x00000000);
 
     int x = 0;
-    SDL_Color white = {255, 255, 255, 255};
-    for (uint16_t c = first; c <= last; ++c) {
-        if (!TTF_GlyphIsProvided(font, c)) {
-            glyphatlas->rects[c - first].w = glyphatlas->glyph_width;
-            glyphatlas->rects[c - first].h = 0;
-            continue;
-        }
-        SDL_Surface* glyph_surf = TTF_RenderGlyph_Solid(font, c, white);
-        if (glyph_surf) {
-            SDL_Rect dst = {x, 0, glyph_surf->w, glyph_surf->h};
-            SDL_BlitSurface(glyph_surf, NULL, surf, &dst);
-            glyphatlas->rects[c - first] = (SDL_Rect){x, 0, glyph_surf->w, glyph_surf->h};
-            x += glyph_surf->w;
-            SDL_FreeSurface(glyph_surf);
-        }
+    for (size_t idx = 0; idx < count; ++idx) {
+        SDL_Surface *gs = glyphs[idx];
+        if (!gs) continue;
+        SDL_SetSurfaceBlendMode(gs, SDL_BLENDMODE_NONE);
+        SDL_Rect dst = {x, 0, gs->w, gs->h};
+        SDL_BlitSurface(gs, NULL, surf, &dst);
+        glyphatlas->rects[idx] = (SDL_Rect){x, 0, gs->w, gs->h};
+        x += gs->w + 1;
+        SDL_FreeSurface(gs);
     }
+    free(glyphs);
 
     glyphatlas->texture = SDL_CreateTextureFromSurface(renderer, surf);
     SDL_FreeSurface(surf);
@@ -96,22 +144,43 @@ void glyphatlas_destroy(GlyphAtlas* glyphatlas) {
     free(glyphatlas);
 }
 
+int glyphatlas_measure_text(const GlyphAtlas* glyphatlas, const char* text) {
+    if (!glyphatlas || !text) return 0;
+    int w = 0;
+    while (*text) {
+        unsigned char c = (unsigned char)*text++;
+        if (c == ' ') {
+            w += glyphatlas->glyph_width;
+            continue;
+        }
+        if (c < glyphatlas->first || c > glyphatlas->last) continue;
+        SDL_Rect src = glyphatlas->rects[c - glyphatlas->first];
+        if (src.h == 0) continue;
+        w += src.w;
+    }
+    return w;
+}
+
 void render_text(SDL_Renderer* renderer, Camera* camera, GlyphAtlas* glyphatlas,
                  const char* text, int x, int y) {
+    if (!glyphatlas || !text) return;
     int pen_x = x;
+    float half_w = (float)camera->view_w * 0.5f;
+    float half_h = (float)camera->view_h * 0.5f;
     while (*text) {
-        unsigned char c = *text++;
+        unsigned char c = (unsigned char)*text++;
         if (c == ' ') {
             pen_x += glyphatlas->glyph_width;
             continue;
         }
+        if (c < glyphatlas->first || c > glyphatlas->last) continue;
         SDL_Rect src = glyphatlas->rects[c - glyphatlas->first];
         if (src.h == 0) continue;
-        SDL_Rect dst = {pen_x - (int)camera->x, y - (int)camera->y, src.w, src.h};
-        dst.x = (int)((dst.x - WIN_WIDTH / 2) * camera->scale + WIN_WIDTH / 2);
-        dst.y = (int)((dst.y - WIN_HEIGHT / 2) * camera->scale + WIN_HEIGHT / 2);
-        dst.w = (int)(dst.w * camera->scale);
-        dst.h = (int)(dst.h * camera->scale);
+        SDL_Rect dst;
+        dst.x = (int)(((float)pen_x - camera->x) * camera->scale + half_w);
+        dst.y = (int)(((float)y - camera->y) * camera->scale + half_h);
+        dst.w = (int)((float)src.w * camera->scale);
+        dst.h = (int)((float)src.h * camera->scale);
         SDL_RenderCopy(renderer, glyphatlas->texture, &src, &dst);
         pen_x += src.w;
     }
@@ -119,8 +188,30 @@ void render_text(SDL_Renderer* renderer, Camera* camera, GlyphAtlas* glyphatlas,
 
 void render_text_colored(SDL_Renderer* renderer, Camera* camera, GlyphAtlas* glyphatlas,
                          const char* text, int x, int y, uint8_t r, uint8_t g, uint8_t b) {
+    if (!glyphatlas || !text) return;
     SDL_SetTextureColorMod(glyphatlas->texture, r, g, b);
     render_text(renderer, camera, glyphatlas, text, x, y);
+    SDL_SetTextureColorMod(glyphatlas->texture, 255, 255, 255);
+}
+
+void render_text_ui(SDL_Renderer* renderer, GlyphAtlas* glyphatlas,
+                    const char* text, int x, int y, uint8_t r, uint8_t g, uint8_t b) {
+    if (!glyphatlas || !text) return;
+    SDL_SetTextureColorMod(glyphatlas->texture, r, g, b);
+    int pen_x = x;
+    while (*text) {
+        unsigned char c = (unsigned char)*text++;
+        if (c == ' ') {
+            pen_x += glyphatlas->glyph_width;
+            continue;
+        }
+        if (c < glyphatlas->first || c > glyphatlas->last) continue;
+        SDL_Rect src = glyphatlas->rects[c - glyphatlas->first];
+        if (src.h == 0) continue;
+        SDL_Rect dst = {pen_x, y, src.w, src.h};
+        SDL_RenderCopy(renderer, glyphatlas->texture, &src, &dst);
+        pen_x += src.w;
+    }
     SDL_SetTextureColorMod(glyphatlas->texture, 255, 255, 255);
 }
 
@@ -156,10 +247,12 @@ SDL_Texture *disc_texture_create(SDL_Renderer *renderer) {
 }
 
 void render_segment(SDL_Renderer* renderer, Camera* camera, float x1, float y1, float x2, float y2) {
-    float sx1 = (x1 - camera->x - (float)WIN_WIDTH / 2.0f) * camera->scale + (float)WIN_WIDTH / 2.0f;
-    float sy1 = (y1 - camera->y - (float)WIN_HEIGHT / 2.0f) * camera->scale + (float)WIN_HEIGHT / 2.0f;
-    float sx2 = (x2 - camera->x - (float)WIN_WIDTH / 2.0f) * camera->scale + (float)WIN_WIDTH / 2.0f;
-    float sy2 = (y2 - camera->y - (float)WIN_HEIGHT / 2.0f) * camera->scale + (float)WIN_HEIGHT / 2.0f;
+    float half_w = (float)camera->view_w * 0.5f;
+    float half_h = (float)camera->view_h * 0.5f;
+    float sx1 = (x1 - camera->x) * camera->scale + half_w;
+    float sy1 = (y1 - camera->y) * camera->scale + half_h;
+    float sx2 = (x2 - camera->x) * camera->scale + half_w;
+    float sy2 = (y2 - camera->y) * camera->scale + half_h;
     SDL_RenderDrawLineF(renderer, sx1, sy1, sx2, sy2);
 }
 
@@ -171,17 +264,29 @@ typedef struct {
 } SdlDrawCtx;
 
 static inline float sdl_sx(const Camera *cam, float wx) {
-    return (wx - cam->x - (float)WIN_WIDTH * 0.5f) * cam->scale + (float)WIN_WIDTH * 0.5f;
+    return (wx - cam->x) * cam->scale + (float)cam->view_w * 0.5f;
 }
 
 static inline float sdl_sy(const Camera *cam, float wy) {
-    return (wy - cam->y - (float)WIN_HEIGHT * 0.5f) * cam->scale + (float)WIN_HEIGHT * 0.5f;
+    return (wy - cam->y) * cam->scale + (float)cam->view_h * 0.5f;
 }
 
 static void sdl_fill_bg(void *v, uint8_t r, uint8_t g, uint8_t b) {
     SdlDrawCtx *c = (SdlDrawCtx *)v;
-    SDL_SetRenderDrawColor(c->renderer, r, g, b, 255);
+    /* Dark slate surround outside the playable world bounds */
+    SDL_SetRenderDrawColor(c->renderer, 20, 24, 34, 255);
     SDL_RenderClear(c->renderer);
+    /* Framed battlefield canvas */
+    SDL_FRect world_rc = {
+        sdl_sx(c->camera, 0.0f),
+        sdl_sy(c->camera, 0.0f),
+        (float)WORLD_WIDTH * c->camera->scale,
+        (float)WORLD_HEIGHT * c->camera->scale
+    };
+    SDL_SetRenderDrawColor(c->renderer, r, g, b, 255);
+    SDL_RenderFillRectF(c->renderer, &world_rc);
+    SDL_SetRenderDrawColor(c->renderer, 64, 74, 94, 255);
+    SDL_RenderDrawRectF(c->renderer, &world_rc);
 }
 
 static void sdl_blit_rgb(void *v, const uint8_t *rgb, int w, int h) {
@@ -200,6 +305,8 @@ static void sdl_blit_rgb(void *v, const uint8_t *rgb, int w, int h) {
         (float)h * c->camera->scale
     };
     SDL_RenderCopyF(c->renderer, *c->bg_tex, NULL, &dst);
+    SDL_SetRenderDrawColor(c->renderer, 64, 74, 94, 255);
+    SDL_RenderDrawRectF(c->renderer, &dst);
 }
 
 static void sdl_disk(void *v, float x, float y, float r, uint8_t R, uint8_t G, uint8_t B) {
@@ -208,7 +315,8 @@ static void sdl_disk(void *v, float x, float y, float r, uint8_t R, uint8_t G, u
     float sx = sdl_sx(c->camera, x);
     float sy = sdl_sy(c->camera, y);
     float sr = r * c->camera->scale;
-    if (sx + sr < 0.0f || sx - sr > (float)WIN_WIDTH || sy + sr < 0.0f || sy - sr > (float)WIN_HEIGHT) return;
+    if (sx + sr < 0.0f || sx - sr > (float)c->camera->view_w ||
+        sy + sr < 0.0f || sy - sr > (float)c->camera->view_h) return;
     SDL_SetTextureColorMod(c->disc, R, G, B);
     SDL_FRect dst = { sx - sr, sy - sr, sr * 2.0f, sr * 2.0f };
     SDL_RenderCopyF(c->renderer, c->disc, NULL, &dst);

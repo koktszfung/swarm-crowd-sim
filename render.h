@@ -11,10 +11,13 @@ typedef struct {
     float x, y;
     float speed;
     float scale;
+    int view_w, view_h;
 } Camera;
 
 Camera* camera_create(float x, float y, float speed, float scale);
 void    camera_destroy(Camera* camera);
+void    camera_set_viewport(Camera* camera, int view_w, int view_h);
+void    camera_fit_world(Camera* camera, int view_w, int view_h, int top_pad, int bot_pad);
 
 typedef struct {
     SDL_Texture *texture;
@@ -26,11 +29,14 @@ typedef struct {
 
 GlyphAtlas* glyphatlas_create(SDL_Renderer* renderer, TTF_Font* font, uint16_t first, uint16_t last);
 void        glyphatlas_destroy(GlyphAtlas* glyphatlas);
+int         glyphatlas_measure_text(const GlyphAtlas* glyphatlas, const char* text);
 
 void render_text(SDL_Renderer* renderer, Camera* camera, GlyphAtlas* glyphatlas,
                  const char* text, int x, int y);
 void render_text_colored(SDL_Renderer* renderer, Camera* camera, GlyphAtlas* glyphatlas,
                          const char* text, int x, int y, uint8_t r, uint8_t g, uint8_t b);
+void render_text_ui(SDL_Renderer* renderer, GlyphAtlas* glyphatlas,
+                    const char* text, int x, int y, uint8_t r, uint8_t g, uint8_t b);
 
 SDL_Texture *disc_texture_create(SDL_Renderer *renderer);
 

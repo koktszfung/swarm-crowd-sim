@@ -18,13 +18,9 @@ if [[ -z "$h1" || "$h1" != "$h2" ]]; then
   exit 1
 fi
 
-echo "=== 2. All 9 Modern Scenarios Health & Zero-Crossing Check ==="
-for sc in evac_fis evac_lanes evac_react evac_smoke evac_terrain war_ridge war_king war_cannae war_shukai; do
-  out="$($BIN --headless --scenario "$sc" --seed 1 --steps 200 --csv "$CSV")"
-  echo "$out"
-  echo "$out" | grep -q "crossings=0" || { echo "FAIL: $sc had crossings"; exit 1; }
-  echo "$out" | grep -q "nan=0"       || { echo "FAIL: $sc had NaNs"; exit 1; }
-done
+echo "=== 2. Shukai Plains Health & Zero-Crossing Check ==="
+echo "$out1" | grep -q "crossings=0" || { echo "FAIL: war_shukai had crossings"; exit 1; }
+echo "$out1" | grep -q "nan=0"       || { echo "FAIL: war_shukai had NaNs"; exit 1; }
 
 echo "=== 3. Headless Frame Render Smoke Test ==="
 $BIN --shot war_shukai --seed 1 --out "$SHOT"
