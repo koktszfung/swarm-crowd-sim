@@ -351,6 +351,74 @@ static int run_shot(const Cli *cli) {
     return ok ? 0 : 1;
 }
 
+static int ui_in_rect(int mx, int my, int x, int y, int w, int h) {
+    return mx >= x && mx < x + w && my >= y && my < y + h;
+}
+
+static void ui_button(SDL_Renderer *r, Camera *cam, GlyphAtlas *atlas,
+                      int x, int y, int w, int h, const char *label,
+                      int active, int primary, int hovered) {
+    SDL_Rect rc_box = {x, y, w, h};
+    if (primary) {
+        SDL_SetRenderDrawColor(r, hovered ? 48 : 34, hovered ? 148 : 122, hovered ? 92 : 74, 240);
+    } else if (active) {
+        SDL_SetRenderDrawColor(r, hovered ? 64 : 46, hovered ? 104 : 82, hovered ? 168 : 138, 235);
+    } else {
+        SDL_SetRenderDrawColor(r, hovered ? 48 : 28, hovered ? 54 : 34, hovered ? 68 : 46, 225);
+    }
+    SDL_RenderFillRect(r, &rc_box);
+    if (active || primary || hovered) {
+        SDL_SetRenderDrawColor(r, primary ? 110 : 120, primary ? 235 : 175, primary ? 160 : 255, 255);
+    } else {
+        SDL_SetRenderDrawColor(r, 78, 90, 114, 200);
+    }
+    SDL_RenderDrawRect(r, &rc_box);
+    int tw = (int)strlen(label) * 7;
+    int tx = x + (w - tw) / 2;
+    if (tx < x + 6) tx = x + 6;
+    int ty = y + (h - 14) / 2;
+    render_text_colored(r, cam, atlas, label, tx, ty, 238, 244, 255);
+}
+
+typedef struct {
+    MobId id;
+    int count;
+    uint8_t faction;
+    uint8_t unit_type;
+    float mean_stamina;
+} UiRosterCard;
+
+static int ui_collect_roster(World *w, uint8_t filter_faction, UiRosterCard *out, int max_cards) {
+    int n = 0;
+    const Swarm *sw = world_swarm(w);
+    if (!sw) return 0;
+    for (int m = 0; m < 64 && n < max_cards; ++m) {
+        if (!mob_alive(w, m)) continue;
+        int cnt = 0;
+        uint8_t fac = 0, ut = 0;
+        float stam = 0.0f;
+        for (size_t i = 0; i < sw->count; ++i) {
+            if (world_agent_mob(w, i) == m && sw->state[i] != AGENT_DEAD) {
+                if (cnt == 0) {
+                    fac = sw->faction[i];
+                    ut = sw->unit_type[i];
+                }
+                stam += sw->stamina[i];
+                cnt++;
+            }
+        }
+        if (cnt == 0) continue;
+        if (filter_faction != 0 && fac != filter_faction) continue;
+        out[n].id = m;
+        out[n].count = cnt;
+        out[n].faction = fac;
+        out[n].unit_type = ut;
+        out[n].mean_stamina = stam / (float)cnt;
+        n++;
+    }
+    return n;
+}
+
 int main(int argc, char **argv) {
     Cli cli;
     if (!parse_cli(argc, argv, &cli)) return argc > 1 ? 1 : 0;
@@ -509,9 +577,77 @@ int main(int argc, char **argv) {
                             if (mob_alive(world, selected)) mob_set_goal(world, selected, vec2(wx, wy));
                         }
                     } else if (event.button.button == SDL_BUTTON_LEFT) {
-                        dragging = 1;
-                        drag_x0 = drag_x1 = (float)event.button.x;
-                        drag_y0 = drag_y1 = (float)event.button.y;
+                        int mx = event.button.x, my = event.button.y;
+                        if (my >= WIN_HEIGHT - 84) {
+                            /* Roster cards (x=12..516, 6 cards of 80x68) */
+                            UiRosterCard cards[6];
+                            int wph = world_wego_phase(world);
+                            uint8_t fac_filter = (wego_mode && wph == WEGO_PLAN_RED) ? 2 : (wego_mode ? 1 : 0);
+                            int ncards = ui_collect_roster(world, fac_filter, cards, 6);
+                            for (int ci = 0; ci < ncards; ++ci) {
+                                int cx = 12 + ci * 84;
+                                if (ui_in_rect(mx, my, cx, WIN_HEIGHT - 76, 78, 68)) {
+                                    selected = cards[ci].id;
+                                }
+                            }
+                            /* Formation / Doctrine / Delay buttons (WEGO 1P/2P) */
+                            if (wego_mode && !wego_ai_vs_ai) {
+                                if (ui_in_rect(mx, my, 524, WIN_HEIGHT - 76, 126, 30)) wego_shape = (wego_shape + 1) % 5;
+                                if (ui_in_rect(mx, my, 524, WIN_HEIGHT - 40, 126, 30)) wego_drill = (wego_drill + 1) % 5;
+                                if (ui_in_rect(mx, my, 658, WIN_HEIGHT - 76, 92, 30))  wego_delay_idx = (wego_delay_idx + 1) % 3;
+                                if (ui_in_rect(mx, my, 658, WIN_HEIGHT - 40, 92, 30))  {
+                                    wego_ai_style = (GeneralStyle)(((int)wego_ai_style + 1) % 3);
+                                }
+                            } else if (wego_mode && wego_ai_vs_ai) {
+                                if (ui_in_rect(mx, my, 524, WIN_HEIGHT - 76, 136, 30)) wego_auto_advance = !wego_auto_advance;
+                                if (ui_in_rect(mx, my, 524, WIN_HEIGHT - 40, 136, 30)) {
+                                    wego_ai_style = (GeneralStyle)(((int)wego_ai_style + 1) % 3);
+                                }
+                            }
+                            /* Mode & Commit buttons */
+                            if (ui_in_rect(mx, my, 924, WIN_HEIGHT - 76, 96, 30)) {
+                                wego_mode = !wego_mode;
+                                if (wego_mode) {
+                                    paused = 1; wego_turn = 1; wego_steps_left = 0;
+                                    world_wego_clear_orders(world, 0);
+                                    world_wego_set_phase(world, WEGO_PLAN_BLUE, wego_turn, 0);
+                                } else {
+                                    world_wego_clear_orders(world, 0);
+                                    world_wego_set_phase(world, WEGO_OFF, 0, 0);
+                                    paused = 0;
+                                }
+                            }
+                            if (wego_mode && ui_in_rect(mx, my, 924, WIN_HEIGHT - 40, 96, 30)) {
+                                wego_ai_vs_ai = !wego_ai_vs_ai;
+                                if (wego_ai_vs_ai) wego_hotseat = 0;
+                            }
+                            if (wego_mode && ui_in_rect(mx, my, 1028, WIN_HEIGHT - 76, 236, 66)) {
+                                int wph2 = world_wego_phase(world);
+                                if (wego_ai_vs_ai && (wph2 == WEGO_PLAN_BLUE || wph2 == WEGO_PLAN_RED)) {
+                                    world_wego_clear_orders(world, 0);
+                                    world_wego_ai_plan(world, 1, GEN_TACTICIAN, 0.25f);
+                                    world_wego_ai_plan(world, 2, wego_ai_style, 0.30f);
+                                    world_wego_commit(world);
+                                    wego_steps_left = 400;
+                                    world_wego_set_phase(world, WEGO_RESOLVE, wego_turn, wego_steps_left);
+                                    paused = 0; accumulator = 0.0f;
+                                } else if (wph2 == WEGO_PLAN_BLUE && wego_hotseat) {
+                                    world_wego_set_phase(world, WEGO_PLAN_RED, wego_turn, 0);
+                                } else if (wph2 == WEGO_PLAN_BLUE || wph2 == WEGO_PLAN_RED) {
+                                    if (!wego_hotseat && wph2 == WEGO_PLAN_BLUE) {
+                                        world_wego_ai_plan(world, 2, wego_ai_style, 0.35f);
+                                    }
+                                    world_wego_commit(world);
+                                    wego_steps_left = 400;
+                                    world_wego_set_phase(world, WEGO_RESOLVE, wego_turn, wego_steps_left);
+                                    paused = 0; accumulator = 0.0f;
+                                }
+                            }
+                        } else {
+                            dragging = 1;
+                            drag_x0 = drag_x1 = (float)mx;
+                            drag_y0 = drag_y1 = (float)my;
+                        }
                     }
                     break;
                 case SDL_MOUSEMOTION:
@@ -804,22 +940,32 @@ int main(int argc, char **argv) {
             render_segment(renderer, world_camera, goal.x - 10.0f, goal.y, goal.x + 10.0f, goal.y);
             render_segment(renderer, world_camera, goal.x, goal.y - 10.0f, goal.x, goal.y + 10.0f);
         }
+        const char *shapes[] = {"LINE", "WEDGE", "RING", "SQUARE", "SKIRMISH"};
+        const char *drills[] = {"NONE", "ROTATE", "BRACE", "PUSH", "SKIRMISH"};
         if (rdragging) {
             SDL_SetRenderDrawColor(renderer, 250, 215, 70, 255);
             SDL_RenderDrawLine(renderer, (int)rdrag_x0, (int)rdrag_y0, (int)rdrag_x1, (int)rdrag_y1);
+            float dx = rdrag_x1 - rdrag_x0, dy = rdrag_y1 - rdrag_y0;
+            float len = sqrtf(dx * dx + dy * dy);
+            if (len > 8.0f) {
+                float ux = dx / len, uy = dy / len;
+                float px = -uy, py = ux;
+                SDL_RenderDrawLine(renderer, (int)rdrag_x1, (int)rdrag_y1,
+                                   (int)(rdrag_x1 - ux * 12.0f + px * 6.0f), (int)(rdrag_y1 - uy * 12.0f + py * 6.0f));
+                SDL_RenderDrawLine(renderer, (int)rdrag_x1, (int)rdrag_y1,
+                                   (int)(rdrag_x1 - ux * 12.0f - px * 6.0f), (int)(rdrag_y1 - uy * 12.0f - py * 6.0f));
+            }
+            char drag_lbl[64];
+            snprintf(drag_lbl, sizeof(drag_lbl), "%s | %s | +%.1fs",
+                     shapes[wego_shape], drills[wego_drill], wego_delays[wego_delay_idx]);
+            render_text_colored(renderer, screen_camera, glyphatlas, drag_lbl,
+                                (int)rdrag_x1 + 12, (int)rdrag_y1 - 18, 250, 225, 110);
         }
         if (dragging) {
-            int x0 = (int)drag_x0;
-            int y0 = (int)drag_y0;
-            int x1 = (int)drag_x1;
-            int y1 = (int)drag_y1;
+            int x0 = (int)drag_x0, y0 = (int)drag_y0, x1 = (int)drag_x1, y1 = (int)drag_y1;
             if (x1 < x0) { int t = x0; x0 = x1; x1 = t; }
             if (y1 < y0) { int t = y0; y0 = y1; y1 = t; }
-            SDL_Rect box;
-            box.x = x0;
-            box.y = y0;
-            box.w = x1 - x0;
-            box.h = y1 - y0;
+            SDL_Rect box = {x0, y0, x1 - x0, y1 - y0};
             SDL_SetRenderDrawColor(renderer, 255, 255, 255, 255);
             SDL_RenderDrawRect(renderer, &box);
         }
@@ -827,44 +973,116 @@ int main(int argc, char **argv) {
         float fps = frame_tick > 0 ? 1000.0f / (float)frame_tick : 0.0f;
         SceneHud view;
         scenario_hud(scenario, &view);
+
+        int mx_now = 0, my_now = 0;
+        SDL_GetMouseState(&mx_now, &my_now);
+        SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+
+        /* Top Bar (40px) */
+        SDL_Rect top_bar = {0, 0, WIN_WIDTH, 40};
+        SDL_SetRenderDrawColor(renderer, 16, 20, 30, 215);
+        SDL_RenderFillRect(renderer, &top_bar);
+        SDL_SetRenderDrawColor(renderer, 58, 70, 94, 220);
+        SDL_RenderDrawLine(renderer, 0, 40, WIN_WIDTH, 40);
+
         if (view.title[0]) {
-            render_text_colored(renderer, screen_camera, glyphatlas, view.title, 24, 18, 27, 36, 68);
-            char line[96];
-            snprintf(line, sizeof(line), "%s %.1f   %s %.1f", view.a_label, view.a, view.b_label, view.b);
-            render_text_colored(renderer, screen_camera, glyphatlas, line, WIN_WIDTH - 280, 18, 27, 36, 68);
-            render_text_colored(renderer, screen_camera, glyphatlas, view.caption, 48, WIN_HEIGHT - 36, 27, 36, 68);
-            char mobline[180];
-            if (wego_mode) {
-                const char *shapes[] = {"LINE", "WEDGE", "RING", "SQUARE", "SKIRMISH"};
-                const char *drills[] = {"NONE", "ROTATE", "BRACE", "PUSH", "SKIRMISH"};
-                int wph = world_wego_phase(world);
-                const char *ph_str = (wph == WEGO_PLAN_BLUE) ? "PLAN BLUE" :
-                                     (wph == WEGO_PLAN_RED)  ? "PLAN RED"  : "RESOLVE";
-                if (wego_ai_vs_ai) {
-                    snprintf(mobline, sizeof(mobline),
-                             "WEGO T%d [%s] AIvAI  B:ExitAI  N:Auto=%s  K:Red=%s  Enter=NextTurn",
-                             wego_turn, ph_str, wego_auto_advance ? "ON" : "OFF",
-                             ai_general_style_name(wego_ai_style));
-                } else {
-                    snprintf(mobline, sizeof(mobline),
-                             "WEGO T%d [%s] %s  mob %d  Q:%s  E:%s  X:+%.1fs  K:%s  B:AIvAI  Enter=commit",
-                             wego_turn, ph_str, wego_hotseat ? "2P" : "1P", (int)selected,
-                             shapes[wego_shape], drills[wego_drill], wego_delays[wego_delay_idx],
-                             ai_general_style_name(wego_ai_style));
-                }
-            } else {
-                const char *fields[] = {"v0", "tau", "panic", "keep_right"};
-                MobParams sel = mob_alive(world, selected) ? mob_params(world, selected) : (MobParams){0};
-                snprintf(mobline, sizeof(mobline),
-                         "N %zu  t %.1fs  x%.2g  %s  phys %.2fms  mob %d %s  v0 %.0f tau %.2f panic %.2f right %.2f  colour %s",
-                         swarm->count, sim_step * 0.01f, sim_mul, paused ? "pause" : "run",
-                         world_last_step_ms(world), (int)selected, fields[tune],
-                         sel.v0, sel.tau, sel.panic,
-                         mob_alive(world, selected) ? mob_keep_right(world, selected) : 0.0f,
-                         colour_mode == 0 ? "mob" : (colour_mode == 1 ? "speed" : "pressure"));
-            }
-            render_text_colored(renderer, screen_camera, glyphatlas, mobline, 24, 42, 27, 36, 68);
+            render_text_colored(renderer, screen_camera, glyphatlas, view.title, 16, 12, 232, 238, 248);
         }
+        if (wego_mode) {
+            int wph = world_wego_phase(world);
+            char ph_badge[64];
+            if (wph == WEGO_RESOLVE) {
+                snprintf(ph_badge, sizeof(ph_badge), "TURN %d  RESOLVING %.1fs", wego_turn, wego_steps_left * 0.01f);
+            } else {
+                snprintf(ph_badge, sizeof(ph_badge), "TURN %d  %s",
+                         wego_turn, (wph == WEGO_PLAN_RED) ? "PLAN RED" : (wego_ai_vs_ai ? "AI VS AI" : "PLAN BLUE"));
+            }
+            render_text_colored(renderer, screen_camera, glyphatlas, ph_badge, WIN_WIDTH / 2 - 90, 12, 250, 215, 95);
+        }
+        int ba = 0, br = 0, bd = 0, ra = 0, rr = 0, rd = 0;
+        world_faction_stats(world, 1, &ba, &br, &bd);
+        world_faction_stats(world, 2, &ra, &rr, &rd);
+        if (ba + ra > 0) {
+            char army_lbl[64];
+            snprintf(army_lbl, sizeof(army_lbl), "BLUE %d  vs  RED %d", ba, ra);
+            render_text_colored(renderer, screen_camera, glyphatlas, army_lbl, WIN_WIDTH - 240, 12, 210, 222, 242);
+        } else {
+            char stat_lbl[64];
+            snprintf(stat_lbl, sizeof(stat_lbl), "N %zu  t %.1fs  %.0f fps", swarm->count, sim_step * 0.01f, fps);
+            render_text_colored(renderer, screen_camera, glyphatlas, stat_lbl, WIN_WIDTH - 220, 12, 210, 222, 242);
+        }
+
+        /* Bottom Command Bar (84px) */
+        SDL_Rect bot_bar = {0, WIN_HEIGHT - 84, WIN_WIDTH, 84};
+        SDL_SetRenderDrawColor(renderer, 16, 20, 30, 232);
+        SDL_RenderFillRect(renderer, &bot_bar);
+        SDL_SetRenderDrawColor(renderer, 62, 74, 98, 235);
+        SDL_RenderDrawLine(renderer, 0, WIN_HEIGHT - 84, WIN_WIDTH, WIN_HEIGHT - 84);
+
+        /* Unit Roster Cards (up to 6) */
+        UiRosterCard cards[6];
+        int wph_ui = world_wego_phase(world);
+        uint8_t fac_filter = (wego_mode && wph_ui == WEGO_PLAN_RED) ? 2 : (wego_mode ? 1 : 0);
+        int ncards = ui_collect_roster(world, fac_filter, cards, 6);
+        for (int ci = 0; ci < ncards; ++ci) {
+            int cx = 12 + ci * 84;
+            int cy = WIN_HEIGHT - 76;
+            int is_sel = (cards[ci].id == selected);
+            int hov = ui_in_rect(mx_now, my_now, cx, cy, 78, 68);
+            SDL_Rect card_rc = {cx, cy, 78, 68};
+            SDL_SetRenderDrawColor(renderer, is_sel ? 42 : (hov ? 36 : 24), is_sel ? 68 : (hov ? 44 : 30), is_sel ? 112 : (hov ? 60 : 42), 235);
+            SDL_RenderFillRect(renderer, &card_rc);
+            SDL_SetRenderDrawColor(renderer, is_sel ? 120 : 72, is_sel ? 185 : 86, is_sel ? 255 : 112, 255);
+            SDL_RenderDrawRect(renderer, &card_rc);
+            const char *ut_str = (cards[ci].unit_type == UNIT_CAVALRY) ? "CAV" :
+                                 (cards[ci].unit_type == UNIT_ARCHER)  ? "ARC" : "INF";
+            char c_top[24], c_cnt[16];
+            snprintf(c_top, sizeof(c_top), "%s #%d", ut_str, (int)cards[ci].id);
+            snprintf(c_cnt, sizeof(c_cnt), "%d", cards[ci].count);
+            render_text_colored(renderer, screen_camera, glyphatlas, c_top, cx + 8, cy + 8,
+                                cards[ci].faction == 2 ? 245 : 135, 190, cards[ci].faction == 2 ? 135 : 255);
+            render_text_colored(renderer, screen_camera, glyphatlas, c_cnt, cx + 8, cy + 28, 240, 244, 252);
+            /* Mini stamina bar */
+            SDL_Rect stam_bg = {cx + 8, cy + 52, 62, 6};
+            SDL_SetRenderDrawColor(renderer, 12, 14, 20, 255);
+            SDL_RenderFillRect(renderer, &stam_bg);
+            int sw_px = (int)(62.0f * fmaxf(0.0f, fminf(1.0f, cards[ci].mean_stamina)));
+            SDL_Rect stam_fg = {cx + 8, cy + 52, sw_px, 6};
+            SDL_SetRenderDrawColor(renderer, 95, 210, 130, 255);
+            SDL_RenderFillRect(renderer, &stam_fg);
+        }
+
+        if (wego_mode && !wego_ai_vs_ai) {
+            char b_q[32], b_e[32], b_x[24], b_k[32];
+            snprintf(b_q, sizeof(b_q), "[Q] %s", shapes[wego_shape]);
+            snprintf(b_e, sizeof(b_e), "[E] %s", drills[wego_drill]);
+            snprintf(b_x, sizeof(b_x), "[X] +%.1fs", wego_delays[wego_delay_idx]);
+            snprintf(b_k, sizeof(b_k), "[K] %s", ai_general_style_name(wego_ai_style));
+            ui_button(renderer, screen_camera, glyphatlas, 524, WIN_HEIGHT - 76, 126, 30, b_q, 0, 0, ui_in_rect(mx_now, my_now, 524, WIN_HEIGHT - 76, 126, 30));
+            ui_button(renderer, screen_camera, glyphatlas, 524, WIN_HEIGHT - 40, 126, 30, b_e, 0, 0, ui_in_rect(mx_now, my_now, 524, WIN_HEIGHT - 40, 126, 30));
+            ui_button(renderer, screen_camera, glyphatlas, 658, WIN_HEIGHT - 76, 92, 30,  b_x, 0, 0, ui_in_rect(mx_now, my_now, 658, WIN_HEIGHT - 76, 92, 30));
+            ui_button(renderer, screen_camera, glyphatlas, 658, WIN_HEIGHT - 40, 92, 30,  b_k, 0, 0, ui_in_rect(mx_now, my_now, 658, WIN_HEIGHT - 40, 92, 30));
+            render_text_colored(renderer, screen_camera, glyphatlas, "LeftClick: Select  RightDrag: Order", 762, WIN_HEIGHT - 48, 155, 168, 192);
+        } else if (wego_mode && wego_ai_vs_ai) {
+            char b_n[32], b_k[32];
+            snprintf(b_n, sizeof(b_n), "[N] Auto: %s", wego_auto_advance ? "ON" : "OFF");
+            snprintf(b_k, sizeof(b_k), "[K] %s", ai_general_style_name(wego_ai_style));
+            ui_button(renderer, screen_camera, glyphatlas, 524, WIN_HEIGHT - 76, 136, 30, b_n, wego_auto_advance, 0, ui_in_rect(mx_now, my_now, 524, WIN_HEIGHT - 76, 136, 30));
+            ui_button(renderer, screen_camera, glyphatlas, 524, WIN_HEIGHT - 40, 136, 30, b_k, 0, 0, ui_in_rect(mx_now, my_now, 524, WIN_HEIGHT - 40, 136, 30));
+        } else {
+            render_text_colored(renderer, screen_camera, glyphatlas, "LeftClick: Select  RightClick: Move  [V] WEGO Mode", 528, WIN_HEIGHT - 48, 155, 168, 192);
+        }
+
+        ui_button(renderer, screen_camera, glyphatlas, 924, WIN_HEIGHT - 76, 96, 30,
+                  wego_mode ? "[V] WEGO" : "[V] LIVE", wego_mode, 0, ui_in_rect(mx_now, my_now, 924, WIN_HEIGHT - 76, 96, 30));
+        if (wego_mode) {
+            ui_button(renderer, screen_camera, glyphatlas, 924, WIN_HEIGHT - 40, 96, 30,
+                      "[B] AIvAI", wego_ai_vs_ai, 0, ui_in_rect(mx_now, my_now, 924, WIN_HEIGHT - 40, 96, 30));
+            ui_button(renderer, screen_camera, glyphatlas, 1028, WIN_HEIGHT - 76, 236, 66,
+                      wego_ai_vs_ai ? "[Enter] NEXT TURN" : "[Enter] COMMIT TURN",
+                      0, 1, ui_in_rect(mx_now, my_now, 1028, WIN_HEIGHT - 76, 236, 66));
+        }
+        SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
 
         if (perf_start_ms == 0) perf_start_ms = this_tick;
         uint32_t elapsed_ms = this_tick - perf_start_ms;
