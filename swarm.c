@@ -147,7 +147,7 @@ void swarm_add(Swarm *swarm, float r, float x, float y, float vx, float vy, floa
 
     size_t i = swarm->count;
     swarm->r[i]           = r;
-    swarm->mass[i]        = 1.0f;
+    swarm->mass[i]        = 75.0f;
     swarm->x[i]           = x;
     swarm->y[i]           = y;
     swarm->vx[i]          = vx;

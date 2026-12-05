@@ -3416,7 +3416,10 @@ void mob_set_unit_type(World *w, MobId id, uint8_t unit_type) {
             if (s->v0[a] < 4.8f * S) s->v0[a] = (5.4f + world_randf(w) * 0.9f) * S;
             if (s->hp[a] < 135.0f && s->role[a] == ROLE_SOLDIER) s->hp[a] = 135.0f;
         } else if (unit_type == UNIT_ARCHER) {
+            if (s->mass[a] < 40.0f) s->mass[a] = 70.0f;
             if (s->hp[a] > 80.0f && s->role[a] == ROLE_SOLDIER) s->hp[a] = 80.0f;
+        } else if (unit_type == UNIT_INFANTRY) {
+            if (s->mass[a] < 40.0f) s->mass[a] = 82.0f;
         }
     }
 }

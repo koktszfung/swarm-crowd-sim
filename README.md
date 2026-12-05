@@ -66,7 +66,7 @@ Physics steps use a fixed `dt` of 0.01 s. The RNG (`xorshift32` in `common.h`) i
 | Module | Responsibility |
 | --- | --- |
 | `common.h` | Shared constants, `xorshift32` PRNG, window/physics parameters |
-| `swarm.h` / `swarm.c` | Structure-of-Arrays (SoA) agent storage (kinematics, states, combat, morale, stamina, formations) |
+| `swarm.h` / `swarm.c` | Structure-of-Arrays (SoA) agent storage (75 kg metric default mass, kinematics, states, combat, morale, stamina, formations) |
 | `walls.h` / `walls.c` | Segment wall storage, swept anti-tunneling (`wall_block_tunnel`), and 2D LOS raycasting |
 | `mob.h` / `mob.c` | Unified metric Helbing + CSR spatial grid + OpenMP engine, Dijkstra flow fields, smoke, 2.5D terrain, combined-arms combat, tactical AI |
 | `scenario.h` / `scenario.c` | 9 evacuation and medieval war scenarios, metrics, HUD state, and CSV/CLI reporting |
