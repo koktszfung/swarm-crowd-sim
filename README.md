@@ -90,8 +90,8 @@ Physics steps use a fixed `dt` of 0.01 s. The RNG (`xorshift32` in `common.h`) i
 | Key | Action |
 | --- | --- |
 | `1–9` | Switch scenarios (`evac_fis`, `evac_lanes`, `evac_react`, `evac_smoke`, `evac_terrain`, `war_ridge`, `war_king`, `war_cannae`, `war_shukai`) |
-| `V` / `H` / `K` | Toggle WEGO mode / toggle 2P hotseat / cycle 1P AI General personality (`Tactician`, `Aggressive`, `Defensive`) |
-| `Q` / `E` / `X` | (WEGO) Cycle Formation (`LINE`, `WEDGE`, `RING`, `SQUARE`, `SKIRMISH`), Doctrine (`NONE`, `ROTATE`, `BRACE`, `PUSH`, `SKIRMISH`), Delay (`0 / 1.5 / 3.0 s`) |
+| `V` / `H` / `B` / `N` | Toggle WEGO mode / 2P hotseat / AI-vs-AI spectator / AI-vs-AI auto-advance |
+| `K` / `Q` / `E` / `X` | (WEGO) Cycle AI General (`Tactician`, `Aggressive`, `Defensive`), Formation, Doctrine, Delay |
 | Right-drag / `Enter` | (WEGO) Deploy ghost formation order / commit simultaneous `4.0 s` turn |
 | `Space` / `.` | Pause / step one physics tick |
 | `[` `]` | Decrease / increase simulation speed |

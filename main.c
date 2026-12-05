@@ -398,6 +398,8 @@ int main(int argc, char **argv) {
     int colour_mode = 0;
     int wego_mode = cli.wego;
     int wego_hotseat = 0;
+    int wego_ai_vs_ai = 0;
+    int wego_auto_advance = 0;
     int wego_turn = 1;
     int wego_steps_left = 0;
     int wego_shape = FORM_LINE;
@@ -689,7 +691,17 @@ int main(int argc, char **argv) {
             }
         }
         if (wego_mode) {
-            if (curr_keys[SDL_SCANCODE_H] && !prev_keys[SDL_SCANCODE_H]) wego_hotseat = !wego_hotseat;
+            if (curr_keys[SDL_SCANCODE_H] && !prev_keys[SDL_SCANCODE_H]) {
+                wego_hotseat = !wego_hotseat;
+                if (wego_hotseat) wego_ai_vs_ai = 0;
+            }
+            if (curr_keys[SDL_SCANCODE_B] && !prev_keys[SDL_SCANCODE_B]) {
+                wego_ai_vs_ai = !wego_ai_vs_ai;
+                if (wego_ai_vs_ai) wego_hotseat = 0;
+            }
+            if (curr_keys[SDL_SCANCODE_N] && !prev_keys[SDL_SCANCODE_N]) {
+                wego_auto_advance = !wego_auto_advance;
+            }
             if (curr_keys[SDL_SCANCODE_K] && !prev_keys[SDL_SCANCODE_K]) {
                 wego_ai_style = (GeneralStyle)(((int)wego_ai_style + 1) % 3);
             }
@@ -698,7 +710,16 @@ int main(int argc, char **argv) {
             if (curr_keys[SDL_SCANCODE_X] && !prev_keys[SDL_SCANCODE_X]) wego_delay_idx = (wego_delay_idx + 1) % 3;
             if (curr_keys[SDL_SCANCODE_RETURN] && !prev_keys[SDL_SCANCODE_RETURN]) {
                 int wph = world_wego_phase(world);
-                if (wph == WEGO_PLAN_BLUE && wego_hotseat) {
+                if (wego_ai_vs_ai && (wph == WEGO_PLAN_BLUE || wph == WEGO_PLAN_RED)) {
+                    world_wego_clear_orders(world, 0);
+                    world_wego_ai_plan(world, 1, GEN_TACTICIAN, 0.25f);
+                    world_wego_ai_plan(world, 2, wego_ai_style, 0.30f);
+                    world_wego_commit(world);
+                    wego_steps_left = 400; /* 4.0 s simultaneous resolution */
+                    world_wego_set_phase(world, WEGO_RESOLVE, wego_turn, wego_steps_left);
+                    paused = 0;
+                    accumulator = 0.0f;
+                } else if (wph == WEGO_PLAN_BLUE && wego_hotseat) {
                     world_wego_set_phase(world, WEGO_PLAN_RED, wego_turn, 0);
                 } else if (wph == WEGO_PLAN_BLUE || wph == WEGO_PLAN_RED) {
                     if (!wego_hotseat && wph == WEGO_PLAN_BLUE) {
@@ -742,13 +763,21 @@ int main(int argc, char **argv) {
             if (wego_mode && world_wego_phase(world) == WEGO_RESOLVE) {
                 wego_steps_left--;
                 if (wego_steps_left <= 0) {
-                    wego_steps_left = 0;
                     wego_turn++;
                     world_wego_clear_orders(world, 0);
-                    world_wego_set_phase(world, WEGO_PLAN_BLUE, wego_turn, 0);
-                    paused = 1;
-                    accumulator = 0.0f;
-                    break;
+                    if (wego_ai_vs_ai && wego_auto_advance) {
+                        world_wego_ai_plan(world, 1, GEN_TACTICIAN, 0.25f);
+                        world_wego_ai_plan(world, 2, wego_ai_style, 0.30f);
+                        world_wego_commit(world);
+                        wego_steps_left = 400;
+                        world_wego_set_phase(world, WEGO_RESOLVE, wego_turn, wego_steps_left);
+                    } else {
+                        wego_steps_left = 0;
+                        world_wego_set_phase(world, WEGO_PLAN_BLUE, wego_turn, 0);
+                        paused = 1;
+                        accumulator = 0.0f;
+                        break;
+                    }
                 } else {
                     world_wego_set_phase(world, WEGO_RESOLVE, wego_turn, wego_steps_left);
                 }
@@ -811,11 +840,18 @@ int main(int argc, char **argv) {
                 int wph = world_wego_phase(world);
                 const char *ph_str = (wph == WEGO_PLAN_BLUE) ? "PLAN BLUE" :
                                      (wph == WEGO_PLAN_RED)  ? "PLAN RED"  : "RESOLVE";
-                snprintf(mobline, sizeof(mobline),
-                         "WEGO T%d [%s] %s  mob %d  Q:%s  E:%s  X:+%.1fs  K:%s  RightDrag=order  Enter=commit",
-                         wego_turn, ph_str, wego_hotseat ? "2P" : "1P", (int)selected,
-                         shapes[wego_shape], drills[wego_drill], wego_delays[wego_delay_idx],
-                         ai_general_style_name(wego_ai_style));
+                if (wego_ai_vs_ai) {
+                    snprintf(mobline, sizeof(mobline),
+                             "WEGO T%d [%s] AIvAI  B:ExitAI  N:Auto=%s  K:Red=%s  Enter=NextTurn",
+                             wego_turn, ph_str, wego_auto_advance ? "ON" : "OFF",
+                             ai_general_style_name(wego_ai_style));
+                } else {
+                    snprintf(mobline, sizeof(mobline),
+                             "WEGO T%d [%s] %s  mob %d  Q:%s  E:%s  X:+%.1fs  K:%s  B:AIvAI  Enter=commit",
+                             wego_turn, ph_str, wego_hotseat ? "2P" : "1P", (int)selected,
+                             shapes[wego_shape], drills[wego_drill], wego_delays[wego_delay_idx],
+                             ai_general_style_name(wego_ai_style));
+                }
             } else {
                 const char *fields[] = {"v0", "tau", "panic", "keep_right"};
                 MobParams sel = mob_alive(world, selected) ? mob_params(world, selected) : (MobParams){0};
