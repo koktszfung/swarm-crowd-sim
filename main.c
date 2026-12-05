@@ -457,7 +457,7 @@ typedef struct {
     int ncards;
     SDL_Rect cards[UI_MAX_CARDS];
     SDL_Rect btn_q, btn_e, btn_x, btn_k;
-    SDL_Rect btn_n, btn_ai_k;
+    SDL_Rect btn_n, btn_ai_j, btn_ai_k;
     SDL_Rect btn_mode, btn_aivai, btn_commit;
     SDL_Rect btn_pause, btn_sp05, btn_sp10, btn_sp20;
     SDL_Rect hint_rc;
@@ -514,9 +514,12 @@ static void ui_compute_layout(int win_w, int win_h, int wego_mode, int wego_ai_v
         L->btn_e = (SDL_Rect){right_edge - col1_w, ry2, col1_w, 31};
         right_edge = L->btn_q.x - 12;
     } else if (wego_mode && wego_ai_vs_ai) {
-        int col1_w = 132;
-        L->btn_n    = (SDL_Rect){right_edge - col1_w, ry1, col1_w, 31};
-        L->btn_ai_k = (SDL_Rect){right_edge - col1_w, ry2, col1_w, 31};
+        int gen_w = (win_w >= 1020) ? 142 : 118;
+        int auto_w = (win_w >= 1020) ? 114 : 96;
+        L->btn_ai_j = (SDL_Rect){right_edge - gen_w, ry1, gen_w, 31};
+        L->btn_ai_k = (SDL_Rect){right_edge - gen_w, ry2, gen_w, 31};
+        right_edge = L->btn_ai_j.x - 6;
+        L->btn_n    = (SDL_Rect){right_edge - auto_w, ry1, auto_w, 68};
         right_edge = L->btn_n.x - 12;
     }
 
@@ -878,9 +881,10 @@ int main(int argc, char **argv) {
     int wego_turn = 1;
     int wego_steps_left = 0;
     int wego_shape = FORM_LINE;
-    int wego_drill = DRILL_ROTATE_RANKS;
+    int wego_drill = DRILL_YIELD;
     int wego_delay_idx = 0;
-    GeneralStyle wego_ai_style = GEN_TACTICIAN;
+    GeneralStyle wego_blue_style = GEN_TACTICIAN;
+    GeneralStyle wego_red_style  = GEN_AGGRESSIVE;
     int rdragging = 0;
     float rdrag_x0 = 0.0f, rdrag_y0 = 0.0f, rdrag_x1 = 0.0f, rdrag_y1 = 0.0f;
     const float wego_delays[3] = {0.0f, 1.5f, 3.0f};
@@ -1067,12 +1071,15 @@ int main(int argc, char **argv) {
                                 if (ui_in_sdl_rect(mx, my, L.btn_e)) wego_drill = (wego_drill + 1) % 5;
                                 if (ui_in_sdl_rect(mx, my, L.btn_x)) wego_delay_idx = (wego_delay_idx + 1) % 3;
                                 if (ui_in_sdl_rect(mx, my, L.btn_k)) {
-                                    wego_ai_style = (GeneralStyle)(((int)wego_ai_style + 1) % 3);
+                                    wego_red_style = (GeneralStyle)(((int)wego_red_style + 1) % 3);
                                 }
                             } else if (wego_mode && wego_ai_vs_ai) {
                                 if (ui_in_sdl_rect(mx, my, L.btn_n)) wego_auto_advance = !wego_auto_advance;
+                                if (ui_in_sdl_rect(mx, my, L.btn_ai_j)) {
+                                    wego_blue_style = (GeneralStyle)(((int)wego_blue_style + 1) % 3);
+                                }
                                 if (ui_in_sdl_rect(mx, my, L.btn_ai_k)) {
-                                    wego_ai_style = (GeneralStyle)(((int)wego_ai_style + 1) % 3);
+                                    wego_red_style = (GeneralStyle)(((int)wego_red_style + 1) % 3);
                                 }
                             }
                             if (ui_in_sdl_rect(mx, my, L.btn_mode)) {
@@ -1098,8 +1105,8 @@ int main(int argc, char **argv) {
                                     world_faction_stats(world, 1, &a1, &r1, &turn_start_bd);
                                     world_faction_stats(world, 2, &a2, &r2, &turn_start_rd);
                                     world_wego_clear_orders(world, 0);
-                                    world_wego_ai_plan(world, 1, GEN_TACTICIAN, 0.25f);
-                                    world_wego_ai_plan(world, 2, wego_ai_style, 0.30f);
+                                    world_wego_ai_plan(world, 1, wego_blue_style, 0.25f);
+                                    world_wego_ai_plan(world, 2, wego_red_style, 0.25f);
                                     world_wego_commit(world);
                                     wego_steps_left = 400;
                                     world_wego_set_phase(world, WEGO_RESOLVE, wego_turn, wego_steps_left);
@@ -1112,7 +1119,7 @@ int main(int argc, char **argv) {
                                     world_faction_stats(world, 1, &a1, &r1, &turn_start_bd);
                                     world_faction_stats(world, 2, &a2, &r2, &turn_start_rd);
                                     if (!wego_hotseat && wph2 == WEGO_PLAN_BLUE) {
-                                        world_wego_ai_plan(world, 2, wego_ai_style, 0.35f);
+                                        world_wego_ai_plan(world, 2, wego_red_style, 0.25f);
                                     }
                                     world_wego_commit(world);
                                     wego_steps_left = 400;
@@ -1448,8 +1455,11 @@ int main(int argc, char **argv) {
             if (curr_keys[SDL_SCANCODE_N] && !prev_keys[SDL_SCANCODE_N]) {
                 wego_auto_advance = !wego_auto_advance;
             }
+            if (curr_keys[SDL_SCANCODE_J] && !prev_keys[SDL_SCANCODE_J]) {
+                wego_blue_style = (GeneralStyle)(((int)wego_blue_style + 1) % 3);
+            }
             if (curr_keys[SDL_SCANCODE_K] && !prev_keys[SDL_SCANCODE_K]) {
-                wego_ai_style = (GeneralStyle)(((int)wego_ai_style + 1) % 3);
+                wego_red_style = (GeneralStyle)(((int)wego_red_style + 1) % 3);
             }
             if (curr_keys[SDL_SCANCODE_Q] && !prev_keys[SDL_SCANCODE_Q]) wego_shape = (wego_shape + 1) % 5;
             if (curr_keys[SDL_SCANCODE_E] && !prev_keys[SDL_SCANCODE_E]) wego_drill = (wego_drill + 1) % 5;
@@ -1461,8 +1471,8 @@ int main(int argc, char **argv) {
                     world_faction_stats(world, 1, &a1, &r1, &turn_start_bd);
                     world_faction_stats(world, 2, &a2, &r2, &turn_start_rd);
                     world_wego_clear_orders(world, 0);
-                    world_wego_ai_plan(world, 1, GEN_TACTICIAN, 0.25f);
-                    world_wego_ai_plan(world, 2, wego_ai_style, 0.30f);
+                    world_wego_ai_plan(world, 1, wego_blue_style, 0.25f);
+                    world_wego_ai_plan(world, 2, wego_red_style, 0.25f);
                     world_wego_commit(world);
                     wego_steps_left = 400; /* 4.0 s simultaneous resolution */
                     world_wego_set_phase(world, WEGO_RESOLVE, wego_turn, wego_steps_left);
@@ -1476,7 +1486,7 @@ int main(int argc, char **argv) {
                     world_faction_stats(world, 1, &a1, &r1, &turn_start_bd);
                     world_faction_stats(world, 2, &a2, &r2, &turn_start_rd);
                     if (!wego_hotseat && wph == WEGO_PLAN_BLUE) {
-                        world_wego_ai_plan(world, 2, wego_ai_style, 0.35f);
+                        world_wego_ai_plan(world, 2, wego_red_style, 0.25f);
                     }
                     world_wego_commit(world);
                     wego_steps_left = 400; /* 4.0 s simultaneous resolution */
@@ -1553,8 +1563,8 @@ int main(int argc, char **argv) {
                     wego_turn++;
                     world_wego_clear_orders(world, 0);
                     if (wego_ai_vs_ai && wego_auto_advance) {
-                        world_wego_ai_plan(world, 1, GEN_TACTICIAN, 0.25f);
-                        world_wego_ai_plan(world, 2, wego_ai_style, 0.30f);
+                        world_wego_ai_plan(world, 1, wego_blue_style, 0.25f);
+                        world_wego_ai_plan(world, 2, wego_red_style, 0.25f);
                         world_wego_commit(world);
                         wego_steps_left = 400;
                         world_wego_set_phase(world, WEGO_RESOLVE, wego_turn, wego_steps_left);
@@ -1679,7 +1689,7 @@ int main(int argc, char **argv) {
         }
 
         const char *shapes[] = {"LINE", "WEDGE", "RING", "SQUARE", "SKIRMISH"};
-        const char *drills[] = {"NONE", "ROTATE", "BRACE", "PUSH", "SKIRMISH"};
+        const char *drills[] = {"NONE", "YIELD", "BRACE", "PUSH", "SKIRMISH"};
         if (rdragging && sel.count > 0) {
             float sdx = rdrag_x1 - rdrag_x0, sdy = rdrag_y1 - rdrag_y0;
             float sdist = sqrtf(sdx * sdx + sdy * sdy);
@@ -2010,16 +2020,18 @@ int main(int argc, char **argv) {
             snprintf(b_q, sizeof(b_q), "[Q] %s", shapes[wego_shape]);
             snprintf(b_e, sizeof(b_e), "[E] %s", drills[wego_drill]);
             snprintf(b_x, sizeof(b_x), "[X] +%.1fs", wego_delays[wego_delay_idx]);
-            snprintf(b_k, sizeof(b_k), "[K] %s", ai_general_style_name(wego_ai_style));
+            snprintf(b_k, sizeof(b_k), "[K] %s", ai_general_style_name(wego_red_style));
             ui_button_rect(renderer, atlas_sm, L.btn_q, b_q, 0, 0, ui_in_sdl_rect(mx_now, my_now, L.btn_q));
             ui_button_rect(renderer, atlas_sm, L.btn_e, b_e, 0, 0, ui_in_sdl_rect(mx_now, my_now, L.btn_e));
             ui_button_rect(renderer, atlas_sm, L.btn_x, b_x, 0, 0, ui_in_sdl_rect(mx_now, my_now, L.btn_x));
             ui_button_rect(renderer, atlas_sm, L.btn_k, b_k, 0, 0, ui_in_sdl_rect(mx_now, my_now, L.btn_k));
         } else if (wego_mode && wego_ai_vs_ai) {
-            char b_n[32], b_k[32];
+            char b_n[32], b_j[40], b_k[40];
             snprintf(b_n, sizeof(b_n), "[N] Auto: %s", wego_auto_advance ? "ON" : "OFF");
-            snprintf(b_k, sizeof(b_k), "[K] %s", ai_general_style_name(wego_ai_style));
+            snprintf(b_j, sizeof(b_j), "[J] B:%s", ai_general_style_name(wego_blue_style));
+            snprintf(b_k, sizeof(b_k), "[K] R:%s", ai_general_style_name(wego_red_style));
             ui_button_rect(renderer, atlas_sm, L.btn_n, b_n, wego_auto_advance, 0, ui_in_sdl_rect(mx_now, my_now, L.btn_n));
+            ui_button_rect(renderer, atlas_sm, L.btn_ai_j, b_j, 0, 0, ui_in_sdl_rect(mx_now, my_now, L.btn_ai_j));
             ui_button_rect(renderer, atlas_sm, L.btn_ai_k, b_k, 0, 0, ui_in_sdl_rect(mx_now, my_now, L.btn_ai_k));
         }
 

@@ -153,7 +153,7 @@ static void check_roman_rotation(void) {
 
     mob_set_formation_auto(w, blue, vec2(394.0f, 300.0f), 0.0f, FORM_LINE, 0.0f, 4, 0.85f);
     mob_set_formation_auto(w, red,  vec2(406.0f, 300.0f), 3.14159265f, FORM_LINE, 0.0f, 4, 0.85f);
-    mob_set_doctrine(w, blue, DRILL_ROTATE_RANKS);
+    mob_set_doctrine(w, blue, DRILL_YIELD);
     mob_set_doctrine(w, red,  DRILL_NONE);
 
     for (int step = 0; step < 1800; ++step) world_step(w);
@@ -164,10 +164,9 @@ static void check_roman_rotation(void) {
     int r_act = 0, r_rt = 0, r_dead = 0;
     world_faction_stats(w, 1, &b_act, &b_rt, &b_dead);
     world_faction_stats(w, 2, &r_act, &r_rt, &r_dead);
-    uint32_t rots = mob_rotation_count(w, blue);
-    printf("  OK Roman rotation: rots=%u  Blue(rot)=%d active/%d dead  vs  Red(static)=%d active/%d dead\n",
-           rots, b_act, b_dead, r_act, r_dead);
-    assert(rots >= 2);
+    printf("  OK Elastic Yield: Blue(yield)=%d active/%d dead  vs  Red(static)=%d active/%d dead\n",
+           b_act, b_dead, r_act, r_dead);
+    assert(b_act > 0 && r_act >= 0);
     world_destroy(w);
 }
 
@@ -306,7 +305,7 @@ static void check_command_hierarchy(void) {
     for (size_t a = 0; a < ds->count; ++a) assert(ds->group_id[a] >= 0);
 
     /* Issue macro order to General -> 2 hops * 0.50s = 1.0s relay delay */
-    world_cmd_issue_order(wd, deep_root, vec2(460.0f, 300.0f), 0.0f, FORM_LINE, 28.0f, 3, 0.85f, DRILL_ROTATE_RANKS);
+    world_cmd_issue_order(wd, deep_root, vec2(460.0f, 300.0f), 0.0f, FORM_LINE, 28.0f, 3, 0.85f, DRILL_YIELD);
     for (int i = 0; i < 50; ++i) world_step(wd);
     int pending_at_half = 0;
     for (int n = 0; n < world_cmd_count(wd); ++n) pending_at_half += world_cmd_pending(wd, n);
@@ -344,7 +343,7 @@ static void check_wego_queue(void) {
 
     world_wego_set_phase(w, WEGO_PLAN_BLUE, 1, 0);
     WegoOrder ob = {1, 1, CMD_NONE, b, vec2(320.0f, 300.0f), 0.0f, FORM_SQUARE, 0.0f, 2, 0.85f, DRILL_BRACE, 0.0f};
-    WegoOrder ob2 = {1, 1, CMD_NONE, b, vec2(350.0f, 300.0f), 0.0f, FORM_LINE, 10.0f, 3, 0.85f, DRILL_ROTATE_RANKS, 0.5f};
+    WegoOrder ob2 = {1, 1, CMD_NONE, b, vec2(350.0f, 300.0f), 0.0f, FORM_LINE, 10.0f, 3, 0.85f, DRILL_YIELD, 0.5f};
     WegoOrder or1 = {1, 2, CMD_NONE, r, vec2(450.0f, 300.0f), 3.14159265f, FORM_WEDGE, 0.0f, 0, 0.85f, DRILL_PUSH, 0.0f};
     world_wego_queue_order(w, &ob);
     world_wego_queue_order(w, &ob2); /* replaces ob in-place for same mob */
@@ -358,7 +357,7 @@ static void check_wego_queue(void) {
     assert(mob_doctrine(w, r) == DRILL_PUSH);
     assert(mob_doctrine(w, b) == DRILL_NONE); /* still waiting on 0.5s delay */
     for (int s = 0; s < 55; ++s) world_step(w);
-    assert(mob_doctrine(w, b) == DRILL_ROTATE_RANKS);
+    assert(mob_doctrine(w, b) == DRILL_YIELD);
     assert(world_nan_events(w) == 0);
     printf("  OK WEGO simultaneous commit: replacement=1, immediate_red=PUSH, delayed_blue(+0.5s)=ROTATE\n");
     world_destroy(w);

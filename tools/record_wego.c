@@ -25,7 +25,7 @@ static const char *shape_str(int s) {
 
 static const char *drill_str(int d) {
     switch (d) {
-        case DRILL_ROTATE_RANKS: return "ROTATE";
+        case DRILL_YIELD: return "YIELD";
         case DRILL_BRACE: return "BRACE";
         case DRILL_PUSH: return "PUSH";
         case DRILL_SKIRMISH: return "SKIRMISH";
@@ -163,7 +163,7 @@ int main(int argc, char **argv) {
             }
         } else if (turn == 1) {
             /* BLUE Turn 1: Center Roman Rotate onto hill, North Hollow Square Brace, South Cav delayed flank */
-            WegoOrder b1 = make_order(1, CMD_NONE, b_center, vec2(375.0f, 300.0f), 0.0f, FORM_LINE, 12.0f, 4, DRILL_ROTATE_RANKS, 0.0f);
+            WegoOrder b1 = make_order(1, CMD_NONE, b_center, vec2(375.0f, 300.0f), 0.0f, FORM_LINE, 12.0f, 4, DRILL_YIELD, 0.0f);
             WegoOrder b2 = make_order(1, CMD_NONE, b_north,  vec2(290.0f, 145.0f), 0.0f, FORM_SQUARE, 0.0f, 3, DRILL_BRACE, 0.0f);
             WegoOrder b3 = make_order(1, CMD_NONE, b_cav,    vec2(420.0f, 475.0f), -0.15f, FORM_WEDGE, 0.0f, 0, DRILL_PUSH, 1.0f);
             world_wego_queue_order(w, &b1);
@@ -179,7 +179,7 @@ int main(int argc, char **argv) {
             world_wego_queue_order(w, &r3);
         } else if (turn == 2) {
             /* Turn 2: Blue Cav swings into Red's flank/archers; Red Cav wheels into Blue Center's rear */
-            WegoOrder b1 = make_order(1, CMD_NONE, b_center, vec2(392.0f, 300.0f), 0.0f, FORM_LINE, 11.0f, 4, DRILL_ROTATE_RANKS, 0.0f);
+            WegoOrder b1 = make_order(1, CMD_NONE, b_center, vec2(392.0f, 300.0f), 0.0f, FORM_LINE, 11.0f, 4, DRILL_YIELD, 0.0f);
             WegoOrder b2 = make_order(1, CMD_NONE, b_north,  vec2(320.0f, 175.0f), 0.45f, FORM_SQUARE, 0.0f, 3, DRILL_BRACE, 0.0f);
             WegoOrder b3 = make_order(1, CMD_NONE, b_cav,    vec2(530.0f, 415.0f), -0.55f, FORM_WEDGE, 0.0f, 0, DRILL_PUSH, 0.0f);
             world_wego_queue_order(w, &b1);
@@ -194,7 +194,7 @@ int main(int argc, char **argv) {
             world_wego_queue_order(w, &r3);
         } else if (turn == 3) {
             /* Turn 3: Blue Cav crashes into Red Center's rear; Blue North reforms into Line to counterattack */
-            WegoOrder b1 = make_order(1, CMD_NONE, b_center, vec2(405.0f, 300.0f), 0.0f, FORM_LINE, 10.0f, 4, DRILL_ROTATE_RANKS, 0.0f);
+            WegoOrder b1 = make_order(1, CMD_NONE, b_center, vec2(405.0f, 300.0f), 0.0f, FORM_LINE, 10.0f, 4, DRILL_YIELD, 0.0f);
             WegoOrder b2 = make_order(1, CMD_NONE, b_north,  vec2(375.0f, 225.0f), 0.65f, FORM_LINE, 9.0f, 3, DRILL_PUSH, 0.0f);
             WegoOrder b3 = make_order(1, CMD_NONE, b_cav,    vec2(455.0f, 310.0f), -2.45f, FORM_WEDGE, 0.0f, 0, DRILL_PUSH, 0.0f);
             world_wego_queue_order(w, &b1);
@@ -242,17 +242,17 @@ int main(int argc, char **argv) {
             int ba = 0, br = 0, bd = 0, ra = 0, rr = 0, rd = 0;
             world_faction_stats(w, 1, &ba, &br, &bd);
             world_faction_stats(w, 2, &ra, &rr, &rd);
-            printf("  End Turn %d: Blue %d active/%d rout/%d dead (rots=%u) | Red %d active/%d rout/%d dead\n",
-                   turn, ba, br, bd, mob_rotation_count(w, b_center), ra, rr, rd);
+            printf("  End Turn %d: Blue %d active/%d rout/%d dead | Red %d active/%d rout/%d dead\n",
+                   turn, ba, br, bd, ra, rr, rd);
         }
     }
 
     int ba = 0, br = 0, bd = 0, ra = 0, rr = 0, rd = 0;
     world_faction_stats(w, 1, &ba, &br, &bd);
     world_faction_stats(w, 2, &ra, &rr, &rd);
-    printf("WEGO %d-TURN %s DONE (8x skip): Blue %d active/%d routing/%d dead (rots=%u) | Red %d active/%d routing/%d dead | crossings=%u nan=%u\n",
+    printf("WEGO %d-TURN %s DONE (8x skip): Blue %d active/%d routing/%d dead | Red %d active/%d routing/%d dead | crossings=%u nan=%u\n",
            total_turns, ai_mode ? "AI-VS-AI" : "DEMO",
-           ba, br, bd, mob_rotation_count(w, b_center), ra, rr, rd,
+           ba, br, bd, ra, rr, rd,
            world_wall_crossings(w), world_nan_events(w));
 
     free(buf);
