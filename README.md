@@ -8,7 +8,7 @@ Authorship: This project was created by Tsz-Fung Kok (@koktszfung) together with
 
 A 2D/2.5D metric crowd evacuation and medieval combined-arms war simulator in C17, SDL2, and OpenMP. Agents are stored as a Structure of Arrays (`swarm.c`). The unified physics engine (`mob.c`) runs metric Helbing social-force + contact physics over a cache-packed flat CSR spatial grid, 2-tier force splitting, Clash-Zone Substep LOD, and bit-for-bit deterministic OpenMP parallelism. Segment walls (`walls.c`) use swept anti-tunneling and 2D LOS raycasting. Interactive SDL2 rendering (`render.c`) and headless PPM capture (`frames.c`) share a single canonical world renderer (`scene_draw.c`).
 
-This repository is based on [Swarm](https://github.com/koktszfung/Swarm) by Don Kok (MIT licensed; see [LICENSE](LICENSE)). Design docs: [EVACUATION_PLAN.md](EVACUATION_PLAN.md), [WAR_SIM_INTEGRATION.md](WAR_SIM_INTEGRATION.md), and [OPTIMIZATION_PLAN.md](OPTIMIZATION_PLAN.md).
+This repository is based on [Swarm](https://github.com/koktszfung/Swarm) by Don Kok (MIT licensed; see [LICENSE](LICENSE)). Design docs: [EVACUATION_PLAN.md](EVACUATION_PLAN.md), [WAR_SIM_INTEGRATION.md](WAR_SIM_INTEGRATION.md), [OPTIMIZATION_PLAN.md](OPTIMIZATION_PLAN.md), and [STRATEGY_AND_WEGO_PLAN.md](STRATEGY_AND_WEGO_PLAN.md).
 
 ## Build & Test
 
@@ -78,6 +78,7 @@ Physics steps use a fixed `dt` of 0.01 s. The RNG (`xorshift32` in `common.h`) i
 ### Highlights
 - **Unified Rendering (`scene_draw.c`):** Both interactive SDL2 (`render.c`) and headless PPM capture (`frames.c`) share `scene_draw_world`, guaranteeing full visual parity for 2.5D terrain contours, smoke plumes, fire cores, exits, group tethers, unit silhouettes (Infantry shields, Archer bows, Cavalry warhorses & lances), Leader pennants, King halos & capture arcs, 3D parabolic ballistic arrow volleys, and macro unit strength banners.
 - **CPU Engine (`mob.c`):** Flat counting-sort CSR spatial grid with contiguous packed hot arrays (`csr_x/y/vx/vy/r/mass/agg/faction`), 2-tier slow/fast force splitting, Clash-Zone Substep LOD (`in_contact`), and lock-free OpenMP parallel steering & Helbing contacts (`~2.9 µs/agent` at 4,000+ soldiers, bit-for-bit deterministic across thread counts).
+- **Arbitrary-$N$ Parametric Formations & File-Closing (`mob.c`, `swarm.c`):** `mob_set_formation_auto` scales `FORM_LINE`, `FORM_WEDGE`, `FORM_RING`, `FORM_SQUARE` (hollow anti-cavalry square), and `FORM_SKIRMISH` (loose 2.2× staggered order) smoothly for any soldier count $N \ge 1$. Persistent `(form_file, form_rank)` coordinates let rear ranks step straight forward into front-rank casualty gaps without lateral cross-streaming.
 - **Combined-Arms & Tactical AI (`mob.c`, `scenario.c`):** Elastic Push-of-War (`mob_set_formation_flex`), Reactive Generals (`AI_HOLD_COUNTER`, `AI_RESERVE`), Heavy Cavalry charge momentum & knockback (`UNIT_CAVALRY`), 2.5D LOS Archers (`UNIT_ARCHER`), frontline stamina recovery & fatigue cadence, and King encirclement surrender.
 
 ## Controls
@@ -104,10 +105,9 @@ Physics steps use a fixed `dt` of 0.01 s. The RNG (`xorshift32` in `common.h`) i
 
 ## CI & Regression Tests
 
-GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs `make test`, which compiles with `-O2 -fopenmp -Wall -Wextra -Werror -std=c17` and executes [tools/test_regression.sh](tools/test_regression.sh):
-1. Bit-for-bit OpenMP determinism check (`OMP_NUM_THREADS=1` vs `OMP_NUM_THREADS=2` on `war_shukai`).
-2. Health and zero-tunneling check (`crossings=0`, `nan=0`) across all 9 scenarios.
-3. Headless PPM render smoke test (`--shot war_shukai`).
+GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs `make test`, which compiles with `-O2 -fopenmp -Wall -Wextra -Werror -std=c17` and executes:
+1. [tools/test_formations.c](tools/test_formations.c) — Arbitrary-$N$ formation convergence ($N \in \{1, 7, 15, 50, 137, 250\}$ across all 5 shapes) and file-closing / empty-file compaction.
+2. [tools/test_regression.sh](tools/test_regression.sh) — Bit-for-bit OpenMP determinism (`OMP_NUM_THREADS=1` vs `2` on `war_shukai`), `crossings=0 nan=0` across all 9 scenarios, and headless PPM render smoke test (`--shot war_shukai`).
 
 ## License
 

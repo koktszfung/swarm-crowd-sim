@@ -26,6 +26,9 @@ asan:
 	$(CC) -O1 -g -fsanitize=address,undefined $(OMP) $(WARN) $(STD) $(SRCS) -o $(TARGET) $(LDFLAGS)
 
 test: $(TARGET)
+	$(CC) $(CFLAGS) -I. tools/test_formations.c swarm.c mob.c walls.c -o /tmp/test_formations -lm
+	/tmp/test_formations
+	rm -f /tmp/test_formations
 	bash tools/test_regression.sh
 
 clean:

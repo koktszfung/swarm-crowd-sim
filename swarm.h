@@ -58,6 +58,9 @@ typedef struct {
     uint8_t *role;
     float *capture;
     uint8_t *unit_type;
+    /* Stage 1 formations: persistent (file, rank) for file-closing & rank rotation */
+    int16_t *form_file;
+    int16_t *form_rank;
 } Swarm;
 
 Swarm* swarm_create(size_t initial_capacity);

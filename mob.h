@@ -194,9 +194,11 @@ int      world_terrain_los_clear(const World *world, float x0, float y0, float e
 uint32_t world_cliff_falls(const World *world);
 
 /* War-sim prototype: factions, formations, leaders, king capture, melee & routs */
-#define FORM_LINE  0
-#define FORM_WEDGE 1
-#define FORM_RING  2
+#define FORM_LINE     0
+#define FORM_WEDGE    1
+#define FORM_RING     2
+#define FORM_SQUARE   3
+#define FORM_SKIRMISH 4
 
 #define AI_NONE         0
 #define AI_HOLD_COUNTER 1
@@ -207,6 +209,8 @@ int      world_combat_enabled(const World *world);
 void     mob_set_faction(World *world, MobId id, uint8_t faction);
 void     mob_set_retreat(World *world, MobId id, Vec2 pt);
 void     mob_set_formation(World *world, MobId id, Vec2 anchor, float facing_rad, int cols, float spacing_m);
+void     mob_set_formation_auto(World *world, MobId id, Vec2 anchor, float facing_rad,
+                                int shape, float frontage_m, int target_ranks, float spacing_m);
 void     mob_set_formation_shape(World *world, MobId id, int shape, int anchor_agent, float offset_m);
 void     mob_set_formation_flex(World *world, MobId id, float max_yield_m);
 void     mob_set_tactical_ai(World *world, MobId id, int ai_mode);
