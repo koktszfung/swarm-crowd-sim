@@ -342,9 +342,9 @@ static void check_wego_queue(void) {
     mob_set_faction(w, r, 2);
 
     world_wego_set_phase(w, WEGO_PLAN_BLUE, 1, 0);
-    WegoOrder ob = {1, 1, CMD_NONE, b, vec2(320.0f, 300.0f), 0.0f, FORM_SQUARE, 0.0f, 2, 0.85f, DRILL_BRACE, 0.0f};
-    WegoOrder ob2 = {1, 1, CMD_NONE, b, vec2(350.0f, 300.0f), 0.0f, FORM_LINE, 10.0f, 3, 0.85f, DRILL_YIELD, 0.5f};
-    WegoOrder or1 = {1, 2, CMD_NONE, r, vec2(450.0f, 300.0f), 3.14159265f, FORM_WEDGE, 0.0f, 0, 0.85f, DRILL_PUSH, 0.0f};
+    WegoOrder ob = {1, 1, CMD_NONE, b, vec2(320.0f, 300.0f), 0.0f, FORM_SQUARE, 0.0f, 2, 0.85f, DRILL_BRACE, 0.0f, 0};
+    WegoOrder ob2 = {1, 1, CMD_NONE, b, vec2(350.0f, 300.0f), 0.0f, FORM_LINE, 10.0f, 3, 0.85f, DRILL_YIELD, 0.5f, 0};
+    WegoOrder or1 = {1, 2, CMD_NONE, r, vec2(450.0f, 300.0f), 3.14159265f, FORM_WEDGE, 0.0f, 0, 0.85f, DRILL_PUSH, 0.0f, 0};
     world_wego_queue_order(w, &ob);
     world_wego_queue_order(w, &ob2); /* replaces ob in-place for same mob */
     world_wego_queue_order(w, &or1);
@@ -358,8 +358,16 @@ static void check_wego_queue(void) {
     assert(mob_doctrine(w, b) == DRILL_NONE); /* still waiting on 0.5s delay */
     for (int s = 0; s < 55; ++s) world_step(w);
     assert(mob_doctrine(w, b) == DRILL_YIELD);
+    /* Unfulfilled orders (>2.0m away) persist into next PHASE_PLAN with persisted=1 */
+    world_wego_retain_unfulfilled(w, 2.0f);
+    assert(world_wego_order_count(w) >= 1);
+    WegoOrder po;
+    assert(world_wego_order_info(w, 0, &po) && po.persisted == 1 && po.delay_s == 0.0f);
+    float v_eff = 0.0f;
+    float reach_px = mob_estimate_turn_reach_px(w, b, CMD_NONE, FORM_LINE, DRILL_PUSH, 0.0f, &v_eff);
+    assert(reach_px > 10.0f && v_eff > 1.0f);
     assert(world_nan_events(w) == 0);
-    printf("  OK WEGO simultaneous commit: replacement=1, immediate_red=PUSH, delayed_blue(+0.5s)=ROTATE\n");
+    printf("  OK WEGO simultaneous commit: replacement=1, immediate_red=PUSH, delayed_blue(+0.5s)=YIELD, persist=1, reach=%.1fpx\n", reach_px);
     world_destroy(w);
 }
 

@@ -280,15 +280,21 @@ typedef struct {
     float spacing_m;
     int doctrine;       /* DRILL_NONE .. DRILL_SKIRMISH */
     float delay_s;      /* optional timing delay (s) */
+    int persisted;      /* 1 = continuing unfulfilled order from previous turn */
 } WegoOrder;
 
-void world_wego_set_phase(World *world, int phase, int turn_number, int steps_left);
-int  world_wego_phase(const World *world);
-int  world_wego_turn(const World *world);
-int  world_wego_steps_left(const World *world);
-void world_wego_clear_orders(World *world, uint8_t faction);
-void world_wego_cancel_mob(World *world, MobId mob_id);
-int  world_wego_queue_order(World *world, const WegoOrder *order);
-void world_wego_commit(World *world);
-int  world_wego_order_count(const World *world);
-int  world_wego_order_info(const World *world, int idx, WegoOrder *out);
+void  world_wego_set_phase(World *world, int phase, int turn_number, int steps_left);
+int   world_wego_phase(const World *world);
+int   world_wego_turn(const World *world);
+int   world_wego_steps_left(const World *world);
+void  world_wego_clear_orders(World *world, uint8_t faction);
+void  world_wego_retain_unfulfilled(World *world, float min_dist_m);
+void  world_wego_cancel_mob(World *world, MobId mob_id);
+int   world_wego_queue_order(World *world, const WegoOrder *order);
+void  world_wego_commit(World *world);
+int   world_wego_order_count(const World *world);
+int   world_wego_order_info(const World *world, int idx, WegoOrder *out);
+float mob_estimate_turn_reach_px(const World *world, MobId mob_id, int cmd_node,
+                                 int shape, int doctrine, float delay_s,
+                                 float *out_v_eff_px);
+float world_corpse_density_at(const World *world, float x, float y);

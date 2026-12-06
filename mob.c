@@ -108,6 +108,7 @@ typedef struct {
     uint8_t target_king_faction;
     int has_retreat;
     float retreat_x, retreat_y;
+    float leader_shock_timer;
 } Mob;
 
 typedef struct {
@@ -283,6 +284,16 @@ struct World {
     int wego_steps_left;
     WegoOrder wego_orders[64];
     int wego_order_count;
+    /* Corpse-density slowdown grid (FLOW_W * FLOW_H) & precomputed on-map rally anchors */
+    float *corpse_density;
+    float rally_x[32];
+    float rally_y[32];
+    uint8_t rally_fac[32];
+    uint8_t rally_is_king[32];
+    int rally_n;
+    float rear_x[3];
+    float rear_y[3];
+    int has_rear[3];
 };
 
 static int mob_ok(const World *w, MobId id) {
@@ -418,8 +429,9 @@ static int alloc_flow(World *w) {
     w->smoke = calloc(FLOW_N, sizeof(float));
     w->smoke_tmp = calloc(FLOW_N, sizeof(float));
     w->height = calloc(FLOW_N, sizeof(float));
+    w->corpse_density = calloc(FLOW_N, sizeof(float));
     if (!w->blocked || !w->blocked_tmp || !w->heap || !w->ground ||
-        !w->smoke || !w->smoke_tmp || !w->height) return 0;
+        !w->smoke || !w->smoke_tmp || !w->height || !w->corpse_density) return 0;
     for (int i = 0; i < FLOW_N; ++i) w->ground[i] = 1.0f;
     for (int i = 0; i < FLOW_CACHE; ++i) {
         w->flow[i].dist = malloc(sizeof(float) * FLOW_N);
@@ -494,6 +506,7 @@ void world_destroy(World *world) {
     free(world->smoke);
     free(world->smoke_tmp);
     free(world->height);
+    free(world->corpse_density);
     free(world->agent_mob);
     free(world->desx);
     free(world->desy);
@@ -1375,6 +1388,10 @@ static void tick_mob_timers(World *w) {
     for (int i = 0; i < MOB_MAX; ++i) {
         Mob *m = &w->mobs[i];
         if (!m->alive) continue;
+        if (m->leader_shock_timer > 0.0f) {
+            m->leader_shock_timer -= PHYSICS_DT;
+            if (m->leader_shock_timer < 0.0f) m->leader_shock_timer = 0.0f;
+        }
         if (m->disperse && m->disperse_t > 0.0f) {
             m->disperse_t -= PHYSICS_DT;
             if (m->disperse_t <= 0.0f) {
@@ -1395,30 +1412,115 @@ static void tick_mob_timers(World *w) {
     }
 }
 
+static inline float clamp_on_map_x(float x) {
+    if (x < 55.0f) return 55.0f;
+    if (x > 745.0f) return 745.0f;
+    return x;
+}
+
+static inline float clamp_on_map_y(float y) {
+    if (y < 55.0f) return 55.0f;
+    if (y > 545.0f) return 545.0f;
+    return y;
+}
+
 static void prefer_direction(World *w, size_t a, Mob *m, Steer *st, float *goal_dist) {
     *goal_dist = -1.0f;
     Swarm *s = w->swarm;
     float x = s->x[a];
     float y = s->y[a];
-    if (s->state[a] == AGENT_ROUTING && m->has_retreat) {
-        float ex = m->retreat_x;
-        float ey = y < 70.0f ? 70.0f : (y > 530.0f ? 530.0f : y);
-        float dx = ex - x;
-        float dy = ey - y;
-        *goal_dist = fabsf(dx);
-        if (w->walls->count == 0 || walls_los_clear(w->walls, x, y, ex, ey)) {
-            if (fabsf(dx) > 12.0f || fabsf(dy) > 4.0f) {
-                steer_add(st, dx, dy * 0.35f, 1.0f);
+    if (s->state[a] == AGENT_ROUTING) {
+        if (w->combat_enabled) {
+            /* Combat routing stays on the battlefield: retreat toward nearest living friendly
+               ROLE_LEADER / ROLE_KING (preferring one out of immediate melee) or steady rear anchor. */
+            uint8_t fac = s->faction[a];
+            float S = w->px_per_meter > 0.1f ? w->px_per_meter : 25.0f;
+            float min_pull2 = (3.5f * S) * (3.5f * S);
+            float tx = 0.0f, ty = 0.0f;
+            int found = 0;
+            float best_d2 = 1e30f;
+            int king_idx = -1;
+            int near_idx = -1;
+            float near_d2 = 1e30f;
+            for (int i = 0; i < w->rally_n; ++i) {
+                if (w->rally_fac[i] != fac) continue;
+                float rdx = w->rally_x[i] - x;
+                float rdy = w->rally_y[i] - y;
+                float d2 = rdx * rdx + rdy * rdy;
+                if (w->rally_is_king[i]) king_idx = i;
+                if (d2 < near_d2) { near_d2 = d2; near_idx = i; }
+                if (d2 >= min_pull2 && d2 < best_d2) {
+                    best_d2 = d2;
+                    tx = w->rally_x[i];
+                    ty = w->rally_y[i];
+                    found = 1;
+                }
             }
+            if (!found && king_idx >= 0) {
+                tx = w->rally_x[king_idx];
+                ty = w->rally_y[king_idx];
+                found = 1;
+            } else if (!found && near_idx >= 0) {
+                tx = w->rally_x[near_idx];
+                ty = w->rally_y[near_idx];
+                found = 1;
+            }
+            if (!found && (fac == 1 || fac == 2) && w->has_rear[fac]) {
+                tx = w->rear_x[fac];
+                ty = w->rear_y[fac];
+                found = 1;
+            }
+            if (!found) {
+                if (m->has_retreat) {
+                    tx = clamp_on_map_x(m->retreat_x);
+                    ty = clamp_on_map_y(y);
+                } else {
+                    tx = (fac == 2) ? 720.0f : 80.0f;
+                    ty = clamp_on_map_y(y);
+                }
+            }
+            tx = clamp_on_map_x(tx);
+            ty = clamp_on_map_y(ty);
+            float dx = tx - x;
+            float dy = ty - y;
+            *goal_dist = sqrtf(dx * dx + dy * dy);
+            if (w->walls->count == 0 || walls_los_clear(w->walls, x, y, tx, ty)) {
+                if (*goal_dist > 6.0f) steer_add(st, dx, dy, 1.0f);
+                return;
+            }
+            if (m->has_retreat) {
+                FlowField *f = flow_for_goal(w, m->retreat_x, m->retreat_y);
+                float fdx = 0.0f, fdy = 0.0f, fd = 0.0f;
+                flow_sample(w, f, x, y, &fdx, &fdy, &fd);
+                (void)fd;
+                if (fdx * fdx + fdy * fdy > 1.0e-6f) {
+                    steer_add(st, fdx, fdy, 1.0f);
+                    return;
+                }
+            }
+            steer_add(st, dx, dy, 1.0f);
             return;
         }
-        FlowField *f = flow_for_goal(w, ex, m->retreat_y);
-        float fdx = 0.0f, fdy = 0.0f, fd = 0.0f;
-        flow_sample(w, f, x, y, &fdx, &fdy, &fd);
-        (void)fd;
-        if (fdx * fdx + fdy * fdy > 1.0e-6f) steer_add(st, fdx, fdy, 1.0f);
-        else steer_add(st, dx, dy, 1.0f);
-        return;
+        if (m->has_retreat) {
+            float ex = m->retreat_x;
+            float ey = y < 70.0f ? 70.0f : (y > 530.0f ? 530.0f : y);
+            float dx = ex - x;
+            float dy = ey - y;
+            *goal_dist = fabsf(dx);
+            if (w->walls->count == 0 || walls_los_clear(w->walls, x, y, ex, ey)) {
+                if (fabsf(dx) > 12.0f || fabsf(dy) > 4.0f) {
+                    steer_add(st, dx, dy * 0.35f, 1.0f);
+                }
+                return;
+            }
+            FlowField *f = flow_for_goal(w, ex, m->retreat_y);
+            float fdx = 0.0f, fdy = 0.0f, fd = 0.0f;
+            flow_sample(w, f, x, y, &fdx, &fdy, &fd);
+            (void)fd;
+            if (fdx * fdx + fdy * fdy > 1.0e-6f) steer_add(st, fdx, fdy, 1.0f);
+            else steer_add(st, dx, dy, 1.0f);
+            return;
+        }
     }
     if (m->mode == MODE_HOLD || m->mode == MODE_STOP) return;
     if (m->mode == MODE_HEADING) {
@@ -3170,6 +3272,72 @@ static void tick_exits_and_routing(World *w) {
     }
 }
 
+static inline void corpse_density_add(World *w, float x, float y) {
+    if (!w || !w->corpse_density) return;
+    int cx = (int)(x / FLOW_CELL);
+    int cy = (int)(y / FLOW_CELL);
+    if (cx < 0) cx = 0; else if (cx >= FLOW_W) cx = FLOW_W - 1;
+    if (cy < 0) cy = 0; else if (cy >= FLOW_H) cy = FLOW_H - 1;
+    w->corpse_density[(size_t)cy * FLOW_W + (size_t)cx] += 1.0f;
+}
+
+float world_corpse_density_at(const World *w, float x, float y) {
+    if (!w || !w->corpse_density) return 0.0f;
+    int cx = (int)(x / FLOW_CELL);
+    int cy = (int)(y / FLOW_CELL);
+    if (cx < 0) cx = 0; else if (cx >= FLOW_W) cx = FLOW_W - 1;
+    if (cy < 0) cy = 0; else if (cy >= FLOW_H) cy = FLOW_H - 1;
+    return w->corpse_density[(size_t)cy * FLOW_W + (size_t)cx];
+}
+
+/* Reassign a freshly rallied combat agent back to its parent mob (if alive with active troops)
+   or the closest living friendly combat mob if its original mob was destroyed. */
+static void rally_agent_to_mob(World *w, size_t a) {
+    if (!w || !w->combat_enabled || a >= w->map_cap) return;
+    Swarm *s = w->swarm;
+    s->state[a] = AGENT_ACTIVE;
+    if (w->arrived) w->arrived[a] = 0;
+    if (w->has_slot) w->has_slot[a] = 0;
+    MobId cur = w->agent_mob[a];
+    Mob *pm = mob_ptr(w, cur);
+    if (pm && pm->faction == s->faction[a] && pm->centroid_n > 0) {
+        pm->form_dirty = 1;
+        return;
+    }
+    /* Original mob is destroyed or has no active soldiers: find closest living friendly mob */
+    MobId best_same = MOB_NONE;
+    float best_same_d2 = 1e30f;
+    MobId best_any = MOB_NONE;
+    float best_any_d2 = 1e30f;
+    float ax = s->x[a], ay = s->y[a];
+    uint8_t fac = s->faction[a];
+    uint8_t ut = s->unit_type[a];
+    for (int id = 0; id < MOB_MAX; ++id) {
+        Mob *m = &w->mobs[id];
+        if (!m->alive || m->faction != fac || m->centroid_n <= 0) continue;
+        /* Avoid merging combat soldiers into a solo King mob */
+        if (m->initial_n <= 2 && m->centroid_n <= 2) continue;
+        float dx = m->centroid_x - ax;
+        float dy = m->centroid_y - ay;
+        float d2 = dx * dx + dy * dy;
+        if (m->unit_type == ut && d2 < best_same_d2) {
+            best_same_d2 = d2;
+            best_same = id;
+        }
+        if (d2 < best_any_d2) {
+            best_any_d2 = d2;
+            best_any = id;
+        }
+    }
+    MobId dst = (best_same != MOB_NONE) ? best_same : best_any;
+    if (dst != MOB_NONE) {
+        w->agent_mob[a] = dst;
+        w->mobs[dst].form_dirty = 1;
+    } else if (pm) {
+        pm->form_dirty = 1;
+    }
+}
+
 static void tick_panic_contagion(World *w) {
     if (!w->panic_contagion) return;
     float dt_m = PHYSICS_DT;
@@ -3305,7 +3473,7 @@ static void tick_panic_contagion(World *w) {
             if (ma_mor && ma_mor->initial_n >= 10 && nb_enemy > 0) {
                 float alive_frac = (float)ma_mor->centroid_n / (float)ma_mor->initial_n;
                 if (alive_frac < 0.55f) {
-                    dp += 0.16f * ((0.55f - alive_frac) / 0.55f);
+                    dp += 0.22f * ((0.55f - alive_frac) / 0.55f);
                 }
             }
             if (nb_steady >= 3 && nb_routing == 0) dp -= 0.04f;
@@ -3333,11 +3501,19 @@ static void tick_panic_contagion(World *w) {
             int king_lost = (w->king_captured_faction != 0 && s->faction[a] == (uint8_t)w->king_captured_faction);
             float break_p = (s->role[a] == ROLE_LEADER) ? 0.96f : 0.86f;
             int can_break = king_lost || (nb_enemy > 0) || (nb_routing >= 4 && nb_routing > nb_ally);
-            if (s->state[a] == AGENT_ACTIVE && ((p >= break_p && can_break) || king_lost)) {
+            const Mob *ma_gate = (a < w->map_cap) ? mob_ptr_c(w, w->agent_mob[a]) : NULL;
+            int unit_depleted = (ma_gate && ma_gate->initial_n >= 10 &&
+                                 (float)ma_gate->centroid_n < 0.55f * (float)ma_gate->initial_n);
+            int decap_shock = (ma_gate && ma_gate->leader_shock_timer > 0.0f);
+            /* Cohesion gate: prevent lone routs inside dense steady friendly blocks unless
+               unit is heavily depleted, under active leader-decapitation shock, or chain-routing */
+            int cohesion_hold = (!king_lost && !unit_depleted && !decap_shock &&
+                                 nb_steady >= 5 && nb_steady >= nb_enemy * 2 && nb_routing < 3);
+            if (s->state[a] == AGENT_ACTIVE && ((p >= break_p && can_break && !cohesion_hold) || king_lost)) {
                 s->state[a] = AGENT_ROUTING;
-            } else if (s->state[a] == AGENT_ROUTING && !king_lost &&
-                       ((p < 0.45f && nb_routing <= 2) || (near_leader && p < 0.62f))) {
-                s->state[a] = AGENT_ACTIVE;
+            } else if (s->state[a] == AGENT_ROUTING && !king_lost && nb_enemy == 0 &&
+                       (p < 0.45f || (near_leader && p < 0.62f))) {
+                rally_agent_to_mob(w, a);
             }
         }
     }
@@ -4317,7 +4493,7 @@ static void tick_combat(World *w) {
                     morale_shock *= 1.50f;
                 }
             } else if (mb->doctrine == DRILL_YIELD) {
-                arc_mult *= 0.90f; /* yielding with frontal blows reduces impact damage */
+                arc_mult *= 0.96f; /* yielding with frontal blows reduces impact damage */
                 morale_shock *= 0.75f; /* absorbing impact elastically */
             }
         }
@@ -4361,7 +4537,7 @@ static void tick_combat(World *w) {
             matchup_mult = 1.45f; /* braced spear/shield wall punishes reckless frontal push */
         }
 
-        float base_dmg = (17.5f + world_randf(w) * 7.0f) * (0.65f + 0.35f * s->stamina[a]) *
+        float base_dmg = (20.0f + world_randf(w) * 7.0f) * (0.65f + 0.35f * s->stamina[a]) *
                          role_mult * drill_atk * matchup_mult;
         float dmg = (base_dmg + charge_bonus) * arc_mult * elev_mult;
         if (s->role[b] == ROLE_KING) {
@@ -4395,7 +4571,22 @@ static void tick_combat(World *w) {
             s->state[b] = AGENT_DEAD;
             s->vx[b] = 0.0f;
             s->vy[b] = 0.0f;
+            corpse_density_add(w, s->x[b], s->y[b]);
             int was_leader = (s->role[b] == ROLE_LEADER);
+            if (was_leader) {
+                Mob *mb_ldr = (b < w->map_cap) ? mob_ptr(w, w->agent_mob[b]) : NULL;
+                if (mb_ldr && mb_ldr->leader_shock_timer < 5.0f) mb_ldr->leader_shock_timer = 5.0f;
+                float lsh_r2 = (10.0f * S) * (10.0f * S);
+                for (int mid = 0; mid < MOB_MAX; ++mid) {
+                    Mob *lm = &w->mobs[mid];
+                    if (!lm->alive || lm->faction != s->faction[b] || lm->centroid_n <= 0) continue;
+                    float ldx = lm->centroid_x - s->x[b];
+                    float ldy = lm->centroid_y - s->y[b];
+                    if (ldx * ldx + ldy * ldy <= lsh_r2 && lm->leader_shock_timer < 5.0f) {
+                        lm->leader_shock_timer = 5.0f;
+                    }
+                }
+            }
             float sh_r = was_leader ? (10.0f * S) : (4.0f * S);
             float sh_r2 = was_leader ? sh_r * sh_r : shock_r2;
             float sh_dp = was_leader ? 0.22f : 0.045f;
@@ -4880,6 +5071,11 @@ static void tick_ranged(World *w) {
             s->state[target] = AGENT_DEAD;
             s->vx[target] = 0.0f;
             s->vy[target] = 0.0f;
+            corpse_density_add(w, s->x[target], s->y[target]);
+            if (s->role[target] == ROLE_LEADER) {
+                Mob *mt_ldr = (target < w->map_cap) ? mob_ptr(w, w->agent_mob[target]) : NULL;
+                if (mt_ldr && mt_ldr->leader_shock_timer < 5.0f) mt_ldr->leader_shock_timer = 5.0f;
+            }
         }
     }
 }
@@ -5126,6 +5322,10 @@ static void tick_command_hierarchy(World *w) {
                     float shock = base_shock;
                     for (int b = 0; b < living_buffers; ++b) shock *= 0.38f;
                     if (leaf->squad_size >= 2) shock *= 0.72f; /* 5-man Go squad local cohesion buffer */
+                    Mob *lm = mob_ptr(w, leaf->mob_id);
+                    if (lm && shock >= 0.12f && lm->leader_shock_timer < 5.0f) {
+                        lm->leader_shock_timer = 5.0f;
+                    }
                     for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
                         if (w->agent_mob[a] != leaf->mob_id || s->state[a] != AGENT_ACTIVE) continue;
                         s->panic[a] = fminf(1.0f, s->panic[a] + shock);
@@ -5176,7 +5376,7 @@ static void tick_command_hierarchy(World *w) {
                 if (dx * dx + dy * dy <= aura_r2) {
                     s->panic[a] = fmaxf(0.0f, s->panic[a] - calm);
                     if (cn->tier >= TIER_REGIMENT && s->state[a] == AGENT_ROUTING && s->panic[a] < 0.40f) {
-                        s->state[a] = AGENT_ACTIVE; /* rallied by living senior commander */
+                        rally_agent_to_mob(w, a); /* rallied by living senior commander */
                     }
                 }
             }
@@ -5306,6 +5506,151 @@ int world_wego_order_info(const World *w, int idx, WegoOrder *out) {
     return 1;
 }
 
+void world_wego_retain_unfulfilled(World *w, float min_dist_m) {
+    if (!w) return;
+    Swarm *s = w->swarm;
+    float S = w->px_per_meter > 0.1f ? w->px_per_meter : 18.0f;
+    float thresh_px = (min_dist_m > 0.0f ? min_dist_m : 2.0f) * S;
+    float thresh2 = thresh_px * thresh_px;
+    int dst = 0;
+    for (int i = 0; i < w->wego_order_count; ++i) {
+        WegoOrder o = w->wego_orders[i];
+        if (!o.active) continue;
+        float cx = 0.0f, cy = 0.0f;
+        int ok = 0;
+        if (o.mob_id != MOB_NONE) {
+            const Mob *m = mob_ptr_c(w, o.mob_id);
+            if (!m) continue;
+            int cnt = 0;
+            for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+                if (w->agent_mob[a] == o.mob_id && s->state[a] == AGENT_ACTIVE) {
+                    cx += s->x[a];
+                    cy += s->y[a];
+                    cnt++;
+                }
+            }
+            if (cnt > 0) {
+                cx /= (float)cnt;
+                cy /= (float)cnt;
+                ok = 1;
+            }
+        } else if (o.cmd_node != CMD_NONE) {
+            int la = world_cmd_leader(w, o.cmd_node);
+            if (la >= 0 && (size_t)la < s->count && s->state[(size_t)la] == AGENT_ACTIVE) {
+                cx = s->x[(size_t)la];
+                cy = s->y[(size_t)la];
+                ok = 1;
+            }
+        }
+        if (!ok) continue;
+        float dx = o.anchor.x - cx;
+        float dy = o.anchor.y - cy;
+        if (dx * dx + dy * dy > thresh2) {
+            o.persisted = 1;
+            o.delay_s = 0.0f;
+            w->wego_orders[dst++] = o;
+        }
+    }
+    w->wego_order_count = dst;
+}
+
+float mob_estimate_turn_reach_px(const World *w, MobId mob_id, int cmd_node,
+                                 int shape, int doctrine, float delay_s,
+                                 float *out_v_eff_px) {
+    if (out_v_eff_px) *out_v_eff_px = 0.0f;
+    if (!w) return 0.0f;
+    const Swarm *s = w->swarm;
+    float v_base = 0.0f;
+    float avg_stam = 1.0f;
+    if (mob_id != MOB_NONE) {
+        const Mob *m = mob_ptr_c(w, mob_id);
+        if (m) {
+            float v_sum = 0.0f, st_sum = 0.0f;
+            int cnt = 0;
+            for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+                if (w->agent_mob[a] == mob_id && s->state[a] == AGENT_ACTIVE) {
+                    v_sum += (s->v0[a] > 0.0f) ? s->v0[a] : m->params.v0;
+                    st_sum += s->stamina[a];
+                    cnt++;
+                }
+            }
+            if (cnt > 0) {
+                v_base = v_sum / (float)cnt;
+                avg_stam = st_sum / (float)cnt;
+            } else {
+                v_base = m->params.v0;
+            }
+        }
+    } else if (cmd_node >= 0 && cmd_node < w->cmd_count && w->cmd_nodes[cmd_node].alive) {
+        /* Average base speed across leaf mobs owned by cmd_node */
+        float v_sum = 0.0f, st_sum = 0.0f;
+        int cnt = 0;
+        for (int c = 0; c < w->cmd_count; ++c) {
+            const CommandNode *cn = &w->cmd_nodes[c];
+            if (!cn->alive || cn->mob_id == MOB_NONE) continue;
+            int cur = c;
+            int under = 0;
+            while (cur != CMD_NONE) {
+                if (cur == cmd_node) { under = 1; break; }
+                cur = w->cmd_nodes[cur].parent_id;
+            }
+            if (!under) continue;
+            const Mob *m = mob_ptr_c(w, cn->mob_id);
+            if (!m) continue;
+            v_sum += m->params.v0;
+            cnt++;
+        }
+        if (cnt > 0) v_base = v_sum / (float)cnt;
+        (void)st_sum;
+    }
+    if (v_base <= 1.0e-3f) {
+        float S = w->px_per_meter > 0.1f ? w->px_per_meter : 18.0f;
+        v_base = 2.0f * S;
+    }
+    float mult = 1.0f;
+    if (shape == FORM_WEDGE)         mult *= 1.12f;
+    else if (shape == FORM_SQUARE)   mult *= 0.50f;
+    else if (shape == FORM_SKIRMISH) mult *= 1.10f;
+    else if (shape == FORM_RING)     mult *= 0.45f;
+
+    if (doctrine == DRILL_BRACE)         mult *= 0.55f;
+    else if (doctrine == DRILL_PUSH)     mult *= 1.22f;
+    else if (doctrine == DRILL_SKIRMISH) mult *= 1.05f;
+
+    if (avg_stam < 0.0f) avg_stam = 0.0f;
+    if (avg_stam > 1.0f) avg_stam = 1.0f;
+    mult *= (0.75f + 0.25f * avg_stam);
+
+    float v_eff = v_base * mult;
+    if (out_v_eff_px) *out_v_eff_px = v_eff;
+
+    float relay_delay_s = 0.0f;
+    if (cmd_node >= 0 && cmd_node < w->cmd_count && w->cmd_nodes[cmd_node].alive) {
+        float d_sum = 0.0f;
+        int d_cnt = 0;
+        for (int i = 0; i < w->cmd_count; ++i) {
+            const CommandNode *cn = &w->cmd_nodes[i];
+            if (!cn->alive || cn->mob_id == MOB_NONE) continue;
+            int cur = i;
+            float d_hop = 0.0f;
+            int match = 0;
+            while (cur != CMD_NONE) {
+                if (cur == cmd_node) { match = 1; break; }
+                const CommandNode *hop = &w->cmd_nodes[cur];
+                float hm = (hop->leader_agent < 0 || hop->succession_timer > 0.0f) ? 2.5f : 1.0f;
+                d_hop += hop->relay_delay_s * hm;
+                cur = hop->parent_id;
+            }
+            if (match) { d_sum += d_hop; d_cnt++; }
+        }
+        if (d_cnt > 0) relay_delay_s = d_sum / (float)d_cnt;
+    }
+
+    float move_t = 4.0f - (delay_s > 0.0f ? delay_s : 0.0f) - relay_delay_s;
+    if (move_t < 0.0f) move_t = 0.0f;
+    return v_eff * move_t;
+}
+
 void world_step(World *w) {
     if (!w || !ensure_maps(w)) return;
     clock_t t0 = clock();
@@ -5322,8 +5667,19 @@ void world_step(World *w) {
     tick_exits_and_routing(w);
     Swarm *s = w->swarm;
     if (w->combat_enabled) {
-        /* Pre-warm flow cache sequentially so parallel prefer_direction is 100% read-only */
+        /* Pre-warm flow cache & on-map rally anchors sequentially so parallel prefer_direction is 100% read-only */
         rebuild_blocked(w);
+        w->rally_n = 0;
+        w->has_rear[0] = w->has_rear[1] = w->has_rear[2] = 0;
+        for (size_t a = 0; a < s->count && w->rally_n < 32; ++a) {
+            if (s->state[a] == AGENT_ACTIVE && (s->role[a] == ROLE_LEADER || s->role[a] == ROLE_KING)) {
+                int idx = w->rally_n++;
+                w->rally_x[idx] = clamp_on_map_x(s->x[a]);
+                w->rally_y[idx] = clamp_on_map_y(s->y[a]);
+                w->rally_fac[idx] = s->faction[a];
+                w->rally_is_king[idx] = (s->role[a] == ROLE_KING) ? 1 : 0;
+            }
+        }
         for (int i = 0; i < MOB_MAX; ++i) {
             Mob *m = &w->mobs[i];
             if (!m->alive) continue;
@@ -5331,6 +5687,17 @@ void world_step(World *w) {
             if (active_goal(m, &gx, &gy)) (void)flow_for_goal(w, gx, gy);
             if (m->mode == MODE_FORMATION) (void)flow_for_goal(w, m->form_x, m->form_y);
             if (m->has_retreat) (void)flow_for_goal(w, m->retreat_x, m->retreat_y);
+            if (m->centroid_n >= 4 && (m->faction == 1 || m->faction == 2)) {
+                int f = m->faction;
+                float cx = clamp_on_map_x(m->centroid_x);
+                float cy = clamp_on_map_y(m->centroid_y);
+                /* Prefer rearmost steady friendly mob centroid as fallback rally anchor */
+                if (!w->has_rear[f] || (f == 1 && cx < w->rear_x[f]) || (f == 2 && cx > w->rear_x[f])) {
+                    w->rear_x[f] = cx;
+                    w->rear_y[f] = cy;
+                    w->has_rear[f] = 1;
+                }
+            }
         }
     }
 #ifdef _OPENMP
@@ -5388,6 +5755,20 @@ void world_step(World *w) {
             if (tobler > 1.15f) tobler = 1.15f;
             float cos_t = 1.0f / sqrtf(1.0f + g2);
             speed *= tobler * cos_t;
+        }
+        if (w->combat_enabled && w->corpse_density) {
+            /* O(1) corpse-density movement slowdown (never re-inserts dead into CSR grid) */
+            int ccx = (int)(s->x[a] / FLOW_CELL);
+            int ccy = (int)(s->y[a] / FLOW_CELL);
+            if (ccx < 0) ccx = 0; else if (ccx >= FLOW_W) ccx = FLOW_W - 1;
+            if (ccy < 0) ccy = 0; else if (ccy >= FLOW_H) ccy = FLOW_H - 1;
+            float cd = w->corpse_density[(size_t)ccy * FLOW_W + (size_t)ccx];
+            if (cd > 0.0f) {
+                int is_cav = (s->unit_type[a] == UNIT_CAVALRY);
+                float floor_m = is_cav ? 0.40f : 0.50f;
+                float k_corpse = is_cav ? 0.10f : 0.06f;
+                speed *= floor_m + (1.0f - floor_m) / (1.0f + k_corpse * cd);
+            }
         }
         /* Group speed matching: stay near slowest member when ahead of group */
         int gid = s->group_id[a];

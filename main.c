@@ -767,24 +767,52 @@ static MobId pick_mob_at(World *w, const Camera *cam, int sx, int sy, uint8_t re
     return best_mob;
 }
 
+static float estimate_order_eta_turns(float dist, float reach_px, float v_eff, float delay_s) {
+    if (v_eff <= 1.0e-3f) return 1.0f;
+    float eta;
+    if (dist <= reach_px) {
+        eta = ((delay_s > 0.0f ? delay_s : 0.0f) + dist / v_eff) / 4.0f;
+    } else {
+        eta = 1.0f + (dist - reach_px) / (v_eff * 4.0f);
+    }
+    if (eta < 0.1f) eta = 0.1f;
+    return eta;
+}
+
 static void draw_ghost_formation_sdl(SDL_Renderer *r, Camera *cam,
                                      float ox, float oy, Vec2 anchor, float facing_rad,
                                      int shape, float frontage_m, int target_ranks, float S,
+                                     float reach_px,
                                      uint8_t cr, uint8_t cg, uint8_t cb) {
-    /* Dashed movement path from unit centroid to planned anchor */
+    /* 1-turn reach movement arrow: solid/bright up to reach_px (with tick/ring), dashed/faded beyond */
     float dx = anchor.x - ox;
     float dy = anchor.y - oy;
     float dist = sqrtf(dx * dx + dy * dy);
-    SDL_SetRenderDrawColor(r, cr, cg, cb, 220);
     if (dist > 6.0f) {
         float ux = dx / dist, uy = dy / dist;
-        float seg = 10.0f;
-        for (float t = 0.0f; t < dist - 6.0f; t += seg * 1.7f) {
-            float t1 = t + seg;
-            if (t1 > dist - 4.0f) t1 = dist - 4.0f;
-            render_segment(r, cam, ox + ux * t, oy + uy * t, ox + ux * t1, oy + uy * t1);
+        float px = -uy, py = ux;
+        float solid_end = (reach_px > 0.0f && reach_px < dist) ? reach_px : dist;
+        SDL_SetRenderDrawColor(r, cr, cg, cb, 235);
+        if (solid_end > 2.0f) {
+            render_segment(r, cam, ox, oy, ox + ux * solid_end, oy + uy * solid_end);
+        }
+        if (reach_px > 0.0f && dist > reach_px + 4.0f) {
+            float mx = ox + ux * reach_px;
+            float my = oy + uy * reach_px;
+            render_ring_sdl(r, cam, mx, my, 4.8f, 1.6f, cr, cg, cb);
+            SDL_SetRenderDrawColor(r, 255, 224, 90, 245);
+            render_segment(r, cam, mx - px * 6.5f, my - py * 6.5f,
+                           mx + px * 6.5f, my + py * 6.5f);
+            SDL_SetRenderDrawColor(r, cr, cg, cb, 115);
+            float seg = 9.0f;
+            for (float t = reach_px + 4.0f; t < dist - 6.0f; t += seg * 1.85f) {
+                float t1 = t + seg;
+                if (t1 > dist - 4.0f) t1 = dist - 4.0f;
+                render_segment(r, cam, ox + ux * t, oy + uy * t, ox + ux * t1, oy + uy * t1);
+            }
         }
     }
+    SDL_SetRenderDrawColor(r, cr, cg, cb, 220);
     /* Formation footprint */
     float fx = cosf(facing_rad), fy = sinf(facing_rad);
     float rx = -fy, ry = fx;
@@ -1119,6 +1147,7 @@ int main(int argc, char **argv) {
                                     world_faction_stats(world, 1, &a1, &r1, &turn_start_bd);
                                     world_faction_stats(world, 2, &a2, &r2, &turn_start_rd);
                                     if (!wego_hotseat && wph2 == WEGO_PLAN_BLUE) {
+                                        world_wego_clear_orders(world, 2);
                                         world_wego_ai_plan(world, 2, wego_red_style, 0.25f);
                                     }
                                     world_wego_commit(world);
@@ -1486,6 +1515,7 @@ int main(int argc, char **argv) {
                     world_faction_stats(world, 1, &a1, &r1, &turn_start_bd);
                     world_faction_stats(world, 2, &a2, &r2, &turn_start_rd);
                     if (!wego_hotseat && wph == WEGO_PLAN_BLUE) {
+                        world_wego_clear_orders(world, 2);
                         world_wego_ai_plan(world, 2, wego_red_style, 0.25f);
                     }
                     world_wego_commit(world);
@@ -1561,14 +1591,17 @@ int main(int argc, char **argv) {
                     turn_start_rd = d2;
 
                     wego_turn++;
-                    world_wego_clear_orders(world, 0);
                     if (wego_ai_vs_ai && wego_auto_advance) {
+                        world_wego_clear_orders(world, 0);
                         world_wego_ai_plan(world, 1, wego_blue_style, 0.25f);
                         world_wego_ai_plan(world, 2, wego_red_style, 0.25f);
                         world_wego_commit(world);
                         wego_steps_left = 400;
                         world_wego_set_phase(world, WEGO_RESOLVE, wego_turn, wego_steps_left);
                     } else {
+                        /* Persist unfulfilled orders (>2.0m away) so multi-turn marches continue seamlessly */
+                        world_wego_retain_unfulfilled(world, 2.0f);
+                        if (!wego_hotseat) world_wego_clear_orders(world, 2);
                         wego_steps_left = 0;
                         world_wego_set_phase(world, WEGO_PLAN_BLUE, wego_turn, 0);
                         paused = 1;
@@ -1688,6 +1721,58 @@ int main(int argc, char **argv) {
             }
         }
 
+        /* Compact turn-ETA badges (e.g. 2.3t) for visible queued WEGO ghost orders */
+        if (wego_mode) {
+            int wph_eta = world_wego_phase(world);
+            if (wph_eta == WEGO_PLAN_BLUE || wph_eta == WEGO_PLAN_RED) {
+                int oc = world_wego_order_count(world);
+                for (int k = 0; k < oc; ++k) {
+                    WegoOrder o;
+                    if (!world_wego_order_info(world, k, &o) || !o.active) continue;
+                    if (wph_eta == WEGO_PLAN_BLUE && o.faction != 1) continue;
+                    if (wph_eta == WEGO_PLAN_RED && o.faction != 2) continue;
+                    float ox = 0.0f, oy = 0.0f;
+                    int has_o = 0;
+                    if (o.mob_id != MOB_NONE) {
+                        has_o = (mob_centroid_info(world, o.mob_id, &ox, &oy, NULL, NULL) > 0);
+                    } else if (o.cmd_node != CMD_NONE) {
+                        int la = world_cmd_leader(world, o.cmd_node);
+                        const Swarm *sw_e = world_swarm(world);
+                        if (la >= 0 && sw_e && (size_t)la < sw_e->count) {
+                            ox = sw_e->x[(size_t)la];
+                            oy = sw_e->y[(size_t)la];
+                            has_o = 1;
+                        }
+                    }
+                    if (!has_o) continue;
+                    float dx = o.anchor.x - ox, dy = o.anchor.y - oy;
+                    float dist = sqrtf(dx * dx + dy * dy);
+                    if (dist <= 12.0f) continue;
+                    float v_eff = 0.0f;
+                    float eff_delay = o.persisted ? 0.0f : o.delay_s;
+                    float reach = mob_estimate_turn_reach_px(world, o.mob_id, o.cmd_node,
+                                                             o.shape, o.doctrine, eff_delay, &v_eff);
+                    float eta_t = estimate_order_eta_turns(dist, reach, v_eff, eff_delay);
+                    float ux = dx / dist, uy = dy / dist;
+                    float lbl_wx = (dist > reach + 4.0f) ? (ox + ux * reach) : (ox + dx * 0.55f);
+                    float lbl_wy = (dist > reach + 4.0f) ? (oy + uy * reach) : (oy + dy * 0.55f);
+                    int esx = (int)world_to_screen_x(world_camera, lbl_wx) + 6;
+                    int esy = (int)world_to_screen_y(world_camera, lbl_wy) - 10;
+                    if (esx < 6 || esx > win_w - 42 || esy < UI_TOP_H + 4 || esy > win_h - UI_BOT_H - 14) continue;
+                    char eta_s[16];
+                    snprintf(eta_s, sizeof(eta_s), "%.1ft", eta_t);
+                    int ew = glyphatlas_measure_text(atlas_sm, eta_s);
+                    SDL_Rect epill = {esx - 3, esy - 1, ew + 6, atlas_sm->glyph_height + 2};
+                    SDL_SetRenderDrawColor(renderer, 16, 20, 30, o.persisted ? 165 : 210);
+                    SDL_RenderFillRect(renderer, &epill);
+                    render_text_ui(renderer, atlas_sm, eta_s, esx, esy,
+                                   o.persisted ? 185 : 250,
+                                   o.persisted ? 198 : 226,
+                                   o.persisted ? 210 : 120);
+                }
+            }
+        }
+
         const char *shapes[] = {"LINE", "WEDGE", "RING", "SQUARE", "SKIRMISH"};
         const char *drills[] = {"NONE", "ROTATE", "BRACE", "PUSH", "SKIRMISH", "YIELD"};
         if (rdragging && sel.count > 0) {
@@ -1699,13 +1784,16 @@ int main(int argc, char **argv) {
             float y1 = screen_to_world_y(world_camera, rdrag_y1);
             float S = world_px_per_meter(world);
             if (S < 1.0f) S = 11.0f;
+            float cur_delay = wego_delays[wego_delay_idx];
 
-            char drag_lbl[80];
+            char drag_lbl[96];
+            float max_eta = 0.0f;
             if (sdist < 14.0f) {
                 MobId target_enemy = pick_mob_at(world, world_camera, (int)rdrag_x1, (int)rdrag_y1, enemy_fac);
                 float tx = x0, ty = y0;
                 int is_atk = (target_enemy != MOB_NONE &&
                               mob_centroid_info(world, target_enemy, &tx, &ty, NULL, NULL) > 0);
+                int eff_drill = is_atk ? DRILL_PUSH : wego_drill;
                 uint8_t cr = is_atk ? 255 : 110;
                 uint8_t cg = is_atk ? 96  : 215;
                 uint8_t cb = is_atk ? 96  : 255;
@@ -1713,17 +1801,23 @@ int main(int argc, char **argv) {
                     float ux = 0.0f, uy = 0.0f;
                     if (mob_centroid_info(world, sel.ids[si], &ux, &uy, NULL, NULL) <= 0) continue;
                     float facing = atan2f(ty - uy, tx - ux);
+                    float v_eff = 0.0f;
+                    float reach = mob_estimate_turn_reach_px(world, sel.ids[si], CMD_NONE,
+                                                             wego_shape, eff_drill, cur_delay, &v_eff);
+                    float dist = hypotf(tx - ux, ty - uy);
+                    float eta = estimate_order_eta_turns(dist, reach, v_eff, cur_delay);
+                    if (eta > max_eta) max_eta = eta;
                     draw_ghost_formation_sdl(renderer, world_camera, ux, uy, vec2(tx, ty), facing,
-                                             wego_shape, 7.0f, 4, S, cr, cg, cb);
+                                             wego_shape, 7.0f, 4, S, reach, cr, cg, cb);
                 }
                 if (is_atk) {
                     render_ring_sdl(renderer, world_camera, tx, ty, 18.0f, 2.2f, 255, 86, 86);
-                    snprintf(drag_lbl, sizeof(drag_lbl), "ATTACK TARGET | PUSH | +%.1fs",
-                             wego_delays[wego_delay_idx]);
+                    snprintf(drag_lbl, sizeof(drag_lbl), "ATTACK TARGET | PUSH | %.1ft | +%.1fs",
+                             max_eta, cur_delay);
                 } else {
-                    snprintf(drag_lbl, sizeof(drag_lbl), "MOVE %d UNIT%s | %s | +%.1fs",
+                    snprintf(drag_lbl, sizeof(drag_lbl), "MOVE %d UNIT%s | %s | %.1ft | +%.1fs",
                              sel.count, sel.count == 1 ? "" : "S",
-                             drills[wego_drill], wego_delays[wego_delay_idx]);
+                             drills[wego_drill], max_eta, cur_delay);
                 }
             } else {
                 float dx = x1 - x0, dy = y1 - y0;
@@ -1741,11 +1835,17 @@ int main(int argc, char **argv) {
                     if (mob_centroid_info(world, sel.ids[si], &ux, &uy, NULL, NULL) <= 0) continue;
                     float frac = ((float)si + 0.5f) / (float)k;
                     Vec2 anchor = vec2(x0 + dx * frac, y0 + dy * frac);
+                    float v_eff = 0.0f;
+                    float reach = mob_estimate_turn_reach_px(world, sel.ids[si], CMD_NONE,
+                                                             wego_shape, wego_drill, cur_delay, &v_eff);
+                    float dist = hypotf(anchor.x - ux, anchor.y - uy);
+                    float eta = estimate_order_eta_turns(dist, reach, v_eff, cur_delay);
+                    if (eta > max_eta) max_eta = eta;
                     draw_ghost_formation_sdl(renderer, world_camera, ux, uy, anchor, facing,
-                                             wego_shape, slot_m, 4, S, cr, cg, cb);
+                                             wego_shape, slot_m, 4, S, reach, cr, cg, cb);
                 }
-                snprintf(drag_lbl, sizeof(drag_lbl), "%s | %s | %.0fm | +%.1fs",
-                         shapes[wego_shape], drills[wego_drill], slot_m, wego_delays[wego_delay_idx]);
+                snprintf(drag_lbl, sizeof(drag_lbl), "%s | %s | %.0fm | %.1ft | +%.1fs",
+                         shapes[wego_shape], drills[wego_drill], slot_m, max_eta, cur_delay);
             }
             int lw = glyphatlas_measure_text(atlas_sm, drag_lbl);
             int lx = (int)rdrag_x1 + 14;

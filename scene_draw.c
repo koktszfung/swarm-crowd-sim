@@ -532,8 +532,25 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
             uint8_t gg = (o.faction == 1) ? 130 : 68;
             uint8_t gb = (o.faction == 1) ? 245 : 62;
             float lw = (wego_ph == WEGO_RESOLVE) ? 1.4f : 2.4f;
+            if (o.persisted) {
+                /* Continuing unfulfilled order from previous turn: dimmer ghost path */
+                gr = (uint8_t)((gr * 3 + 155 * 2) / 5);
+                gg = (uint8_t)((gg * 3 + 155 * 2) / 5);
+                gb = (uint8_t)((gb * 3 + 150 * 2) / 5);
+                lw *= 0.72f;
+            }
+            /* Faded color for segments beyond 1-turn reach */
+            uint8_t fr = (uint8_t)((gr + 178) / 2);
+            uint8_t fg = (uint8_t)((gg + 176) / 2);
+            uint8_t fb = (uint8_t)((gb + 170) / 2);
 
-            /* Dashed movement arrow from current centroid to planned anchor */
+            float v_eff = 0.0f;
+            float reach = mob_estimate_turn_reach_px(world, o.mob_id, o.cmd_node,
+                                                     o.shape, o.doctrine,
+                                                     o.persisted ? 0.0f : o.delay_s, &v_eff);
+            (void)v_eff;
+
+            /* 1-turn reach arrow: solid/bright up to reach mark (with tick/ring), dashed/faded beyond */
             if (on > 0) {
                 ox /= (float)on;
                 oy /= (float)on;
@@ -543,20 +560,40 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
                 if (dist > 6.0f) {
                     float ux = dx / dist;
                     float uy = dy / dist;
-                    float seg = 10.0f;
-                    for (float t = 0.0f; t < dist - 8.0f; t += seg * 1.8f) {
-                        float t1 = t + seg;
-                        if (t1 > dist - 6.0f) t1 = dist - 6.0f;
-                        ops->thick_line(ops->ctx, ox + ux * t, oy + uy * t,
-                                        ox + ux * t1, oy + uy * t1, lw, gr, gg, gb);
+                    float px = -uy;
+                    float py = ux;
+                    float solid_end = (reach < dist) ? reach : dist;
+                    if (solid_end > 2.0f) {
+                        ops->thick_line(ops->ctx, ox, oy,
+                                        ox + ux * solid_end, oy + uy * solid_end,
+                                        lw, gr, gg, gb);
+                    }
+                    int multi_turn = (dist > reach + 4.0f);
+                    if (multi_turn) {
+                        float mx = ox + ux * reach;
+                        float my = oy + uy * reach;
+                        /* 1-turn reach tick + ring */
+                        ops->ring_arc(ops->ctx, mx, my, 4.8f, 1.0f, 1.6f, gr, gg, gb);
+                        ops->thick_line(ops->ctx, mx - px * 6.5f, my - py * 6.5f,
+                                        mx + px * 6.5f, my + py * 6.5f, 1.8f, 250, 215, 70);
+                        /* Dashed/faded remainder beyond 1-turn reach */
+                        float seg = 9.0f;
+                        for (float t = reach + 4.0f; t < dist - 8.0f; t += seg * 1.85f) {
+                            float t1 = t + seg;
+                            if (t1 > dist - 6.0f) t1 = dist - 6.0f;
+                            ops->thick_line(ops->ctx, ox + ux * t, oy + uy * t,
+                                            ox + ux * t1, oy + uy * t1,
+                                            lw * 0.78f, fr, fg, fb);
+                        }
                     }
                     /* Arrowhead */
                     float ax = o.anchor.x;
                     float ay = o.anchor.y;
-                    float px = -uy;
-                    float py = ux;
-                    ops->thick_line(ops->ctx, ax, ay, ax - ux * 10.0f + px * 5.0f, ay - uy * 10.0f + py * 5.0f, lw, gr, gg, gb);
-                    ops->thick_line(ops->ctx, ax, ay, ax - ux * 10.0f - px * 5.0f, ay - uy * 10.0f - py * 5.0f, lw, gr, gg, gb);
+                    uint8_t ar = multi_turn ? fr : gr;
+                    uint8_t ag = multi_turn ? fg : gg;
+                    uint8_t ab = multi_turn ? fb : gb;
+                    ops->thick_line(ops->ctx, ax, ay, ax - ux * 10.0f + px * 5.0f, ay - uy * 10.0f + py * 5.0f, lw, ar, ag, ab);
+                    ops->thick_line(ops->ctx, ax, ay, ax - ux * 10.0f - px * 5.0f, ay - uy * 10.0f - py * 5.0f, lw, ar, ag, ab);
                 }
             }
 

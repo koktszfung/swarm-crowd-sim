@@ -105,7 +105,13 @@ void world_wego_ai_plan(World *w, uint8_t faction, GeneralStyle style, float ran
     MobIntel info[64];
     memset(info, 0, sizeof(info));
 
+    int en_active_combat = 0;
+    int en_total_combat = 0;
     for (size_t a = 0; a < s->count; ++a) {
+        if (s->faction[a] == enemy_fac && s->role[a] != ROLE_KING) {
+            en_total_combat++;
+            if (s->state[a] == AGENT_ACTIVE) en_active_combat++;
+        }
         if (s->state[a] != AGENT_ACTIVE) continue;
         MobId mid = world_agent_mob(w, a);
         if (mid < 0 || mid >= slots) continue;
@@ -150,6 +156,10 @@ void world_wego_ai_plan(World *w, uint8_t faction, GeneralStyle style, float ran
     int has_en_king = (en_king_a >= 0 && (size_t)en_king_a < s->count && s->state[(size_t)en_king_a] == AGENT_ACTIVE);
     float en_kx = has_en_king ? s->x[(size_t)en_king_a] : (faction == 1 ? 705.0f : 95.0f);
     float en_ky = has_en_king ? s->y[(size_t)en_king_a] : 300.0f;
+    int en_king_uncaptured = has_en_king && !world_king_captured(w, enemy_fac) &&
+                             world_king_capture(w, enemy_fac) < 1.0f;
+    float en_strength_frac = (en_total_combat > 0) ? ((float)en_active_combat / (float)en_total_combat) : 0.0f;
+    int enemy_broken = (en_total_combat > 0 && en_strength_frac < 0.25f);
 
     /* Find closest enemy threat to our King */
     int king_threat = -1;
@@ -230,6 +240,41 @@ void world_wego_ai_plan(World *w, uint8_t faction, GeneralStyle style, float ran
                 }
             }
         }
+        float d_en_king = has_en_king ? hypotf(en_kx - me->cx, en_ky - me->cy) / S : 1e9f;
+        int en_king_spotted = en_king_uncaptured && d_en_king <= 16.0f &&
+                              (!world_terrain_enabled(w) ||
+                               world_terrain_los_clear(w, me->cx, me->cy, 1.9f, en_kx, en_ky, 2.0f));
+
+        /* Dedicated King-Capture / Cleanup priority:
+           When no enemy combat mobs remain, or enemy army is broken (<25% active),
+           converge available combat units on the enemy King's live position until captured. */
+        if (en_king_uncaptured && (e_any < 0 || enemy_broken)) {
+            float kdx = en_kx - me->cx;
+            float kdy = en_ky - me->cy;
+            float kd = hypotf(kdx, kdy);
+            float kface = atan2f(kdy, kdx);
+            if (me->unit_type == UNIT_ARCHER && e_any >= 0 && en_active_combat > 4) {
+                /* Archers advance within ~13m of the enemy King to shoot down remaining Royal Guard */
+                Vec2 apt = vec2(en_kx, en_ky);
+                if (kd > 13.0f * S) {
+                    float step_m = fminf(12.0f, (kd / S) - 12.5f);
+                    apt = vec2(me->cx + (kdx / kd) * step_m * S, me->cy + (kdy / kd) * step_m * S);
+                } else {
+                    apt = vec2(me->cx, me->cy);
+                }
+                WegoOrder aord = make_ai_order(faction, me->id, apt, kface,
+                                               FORM_SKIRMISH, 12.0f, 2, DRILL_SKIRMISH, 0.0f);
+                mob_set_formation_flex(w, me->id, 0.0f);
+                world_wego_queue_order(w, &aord);
+            } else {
+                WegoOrder kord = make_ai_order(faction, me->id, vec2(en_kx, en_ky), kface,
+                                               FORM_WEDGE, 0.0f, 0, DRILL_PUSH, 0.0f);
+                mob_set_formation_flex(w, me->id, 0.0f);
+                mob_set_target_king(w, me->id, enemy_fac);
+                world_wego_queue_order(w, &kord);
+            }
+            continue;
+        }
         if (e_any < 0) continue;
 
         const MobIntel *target = &info[e_any];
@@ -247,10 +292,23 @@ void world_wego_ai_plan(World *w, uint8_t faction, GeneralStyle style, float ran
         float my_z = 0.0f;
         if (world_terrain_enabled(w)) world_sample_terrain(w, me->cx, me->cy, &my_z, NULL, NULL);
 
-        AiPlay plays[6];
+        AiPlay plays[8];
         int np = 0;
+        int king_cap_play = -1;
+        int king_rescue_play = -1;
 
         if (me->unit_type == UNIT_INFANTRY) {
+            /* Play 0 (opportunistic): Spotted Enemy King Capture Assault */
+            if (en_king_spotted) {
+                float kface = atan2f(en_ky - me->cy, en_kx - me->cx);
+                king_cap_play = np;
+                plays[np].score = (90.0f + (16.0f - d_en_king) * 2.5f) * w_agg;
+                plays[np].flex_m = 0.0f;
+                plays[np].order = make_ai_order(faction, me->id, vec2(en_kx, en_ky), kface,
+                                                FORM_WEDGE, 0.0f, 0, DRILL_PUSH, 0.0f);
+                np++;
+            }
+
             /* Play 1: King Rescue Intercept (protect threatened King!) */
             if (king_threat >= 0 && d_king_threat < 24.0f && !king_rescuer_assigned &&
                 hypotf(me->cx - my_kx, me->cy - my_ky) / S < 32.0f) {
@@ -261,6 +319,7 @@ void world_wego_ai_plan(World *w, uint8_t faction, GeneralStyle style, float ran
                 int kshape = (kt->unit_type == UNIT_CAVALRY && hypotf(me->cx - kt->cx, me->cy - kt->cy) / S < 13.0f)
                              ? FORM_SQUARE : FORM_LINE;
                 int kdrill = (kshape == FORM_SQUARE) ? DRILL_BRACE : DRILL_PUSH;
+                king_rescue_play = np;
                 plays[np].score = (98.0f + (24.0f - d_king_threat) * 3.0f) * w_def;
                 plays[np].flex_m = 0.0f;
                 plays[np].order = make_ai_order(faction, me->id, vec2(ix, iy), kface,
@@ -327,7 +386,7 @@ void world_wego_ai_plan(World *w, uint8_t faction, GeneralStyle style, float ran
                 def_drill = use_rotate ? DRILL_ROTATE_RANKS : DRILL_ELASTIC_HOLD;
             }
             float yield_score = (58.0f + (force_ratio < 0.98f ? 18.0f : 4.0f) +
-                                 (enemy_pushing ? 18.0f : 0.0f) +
+                                 (enemy_pushing ? 8.0f : 0.0f) +
                                  (take_crest ? 12.0f : 0.0f) +
                                  (me->avg_stamina < 0.72f ? 14.0f : 0.0f)) * w_def;
             plays[np].score = yield_score;
@@ -358,10 +417,22 @@ void world_wego_ai_plan(World *w, uint8_t faction, GeneralStyle style, float ran
                                             FORM_RING, 0.0f, 3, DRILL_BRACE, 0.0f);
             np++;
         } else if (me->unit_type == UNIT_CAVALRY) {
+            /* Play 0 (opportunistic): Spotted Enemy King Capture Charge */
+            if (en_king_spotted) {
+                float kface = atan2f(en_ky - me->cy, en_kx - me->cx);
+                king_cap_play = np;
+                plays[np].score = (94.0f + (16.0f - d_en_king) * 2.5f) * w_agg;
+                plays[np].flex_m = 0.0f;
+                plays[np].order = make_ai_order(faction, me->id, vec2(en_kx, en_ky), kface,
+                                                FORM_WEDGE, 0.0f, 0, DRILL_PUSH, 0.0f);
+                np++;
+            }
+
             /* Play 1: King Rescue Counter-Charge */
             if (king_threat >= 0 && d_king_threat < 22.0f && !king_rescuer_assigned) {
                 const MobIntel *kt = &info[king_threat];
                 float kface = atan2f(kt->cy - me->cy, kt->cx - me->cx);
+                king_rescue_play = np;
                 plays[np].score = (96.0f + (22.0f - d_king_threat) * 3.0f) * w_def;
                 plays[np].flex_m = 0.0f;
                 plays[np].order = make_ai_order(faction, me->id, vec2(kt->cx, kt->cy), kface,
@@ -481,14 +552,16 @@ void world_wego_ai_plan(World *w, uint8_t faction, GeneralStyle style, float ran
                 best_p = p;
             }
         }
-        if (best_p == 0 && king_threat >= 0 && d_king_threat < 24.0f &&
-            (me->unit_type == UNIT_INFANTRY || me->unit_type == UNIT_CAVALRY)) {
+        if (king_rescue_play >= 0 && best_p == king_rescue_play) {
             king_rescuer_assigned = 1;
+        }
+        if (king_cap_play >= 0 && best_p == king_cap_play) {
+            mob_set_target_king(w, me->id, enemy_fac);
         }
 
         /* Subtle seeded anchor jitter so orders feel organic without being erratic */
         WegoOrder chosen = plays[best_p].order;
-        if (rand_amt > 0.01f) {
+        if (rand_amt > 0.01f && best_p != king_cap_play) {
             float jx = (world_randf(w) - 0.5f) * 2.0f * (rand_amt * 1.4f * S);
             float jy = (world_randf(w) - 0.5f) * 2.0f * (rand_amt * 1.4f * S);
             chosen.anchor = clamp_map(chosen.anchor.x + jx, chosen.anchor.y + jy);

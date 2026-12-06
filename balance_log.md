@@ -279,6 +279,48 @@ Dialing `DRILL_ELASTIC_HOLD` (`DRILL_YIELD`) frontal damage absorption from `0.8
 
 ---
 
+## Iteration 7 — Morale Cohesion Gate, On-Map Rallying, Corpse-Density Slowdown, AI King-Capture & AI Style Balance
+
+### Changes Made
+1. **Morale Cohesion Gate & On-Map Rallying (`mob.c`):**
+   - Scoped to `combat_enabled` only (`evac_*` untouched).
+   - Added cohesion gate in `tick_panic_contagion` (`nb_steady >= 5 && nb_steady >= nb_enemy * 2 && nb_routing < 3`) preventing lone routs inside dense steady blocks unless the unit is depleted (`< 55%` active) or under active 5s leader-decapitation shock (`leader_shock_timer`).
+   - Replaced off-map edge fleeing with precomputed on-map rally anchors (`ROLE_LEADER` / `ROLE_KING` / steady friendly rear anchor); once `nb_enemy == 0` and `panic < 0.45` (or `near_leader && panic < 0.62`), routing soldiers rally to `AGENT_ACTIVE` and immediately rejoin their parent mob (or closest living friendly combat mob if destroyed).
+   - Aligned depleted-unit stress (`0.16 → 0.22`), `DRILL_YIELD` frontal `arc_mult` (`0.90 → 0.96`), and melee `base_dmg` (`17.5 → 20.0`) so cohesion + rallying + corpse slowdown keep pacing inside `40–100s`.
+2. **Corpse-Density Movement Slowdown (`mob.c`, `mob.h`):**
+   - Added `corpse_density[FLOW_W * FLOW_H]` grid (without re-inserting `AGENT_DEAD` into CSR), incremented on melee/ranged combat deaths and sampled in O(1) in `world_step` (`0.50×` floor for infantry, `0.40×` floor for `UNIT_CAVALRY`).
+3. **AI King-Capture / Cleanup & Style Balance (`ai_general.c`):**
+   - Added dedicated King-Capture / Cleanup priority when the enemy King is spotted or enemy active combat strength drops below `25%`, converging combat units (`FORM_WEDGE` + `DRILL_PUSH` + `mob_set_target_king`, with archers advancing to clear Royal Guard before closing) until `capture >= 1.0`.
+   - Softened Play 4 `enemy_pushing` utility bonus from `+18.0` to `+8.0`.
+4. **Persistent WEGO Orders & 1-Turn Reach Preview (`mob.c`, `mob.h`, `scene_draw.c`, `main.c`):**
+   - Added `world_wego_retain_unfulfilled(world, 2.0f)` at `WEGO_PLAN_*` start (rendering continuing orders as dimmer ghost paths) and `mob_estimate_turn_reach_px` for solid/bright 1-turn reach + tick/ring + dashed/faded remainder + compact turn-ETA badges (`e.g. 2.3t`).
+
+### Results (`./bench_balance --seeds 10`) — Delta vs Iteration 6
+- **Doctrine 5×5 RR:**
+  - Median duration: **87.5s → 100.0s (25.0 WEGO turns)** ✅ (target: `40–100s` / `10–25 turns`)
+  - Timeout rate: **0.8% → 0.8%** (2/250 battles) ✅ (target: `< 5%`)
+  - Max doctrine win rate: **56.2% → 53.8%** (`ELASTIC`) ✅ (target: `<= 60%`; all 5 doctrines tightly balanced between `45.0%` and `53.8%`!)
+  - Avg remaining units: **16.6** | Avg unengaged time: **0.1s** | Avg idle time: **6.1s**
+- **Formation 4×4 RR:**
+  - Median duration: **103.5s → 106.0s (26.5 turns)** | Timeout rate: **6.2%** (all non-mirror timeouts: `2.5%`)
+- **Intended Counters (7 scenarios, 10 seeds each):** **7/7 PASS, 0.0% timeouts** ✅ (`PUSH vs deep BRACE` improved `4/6 → 0/10`)
+- **AI General 3×3 WEGO RR:**
+  - Median duration: **63.0s → 61.0s (15.2 turns)** ✅ | Timeout rate: **5.6% → 0.0%** ✅ (0/90 timeouts; Defensive mirror timeouts `4/10 → 0/10`!)
+  - Style win rates: **Tactician 42.5% | Aggressive 45.0% | Defensive 62.5%** (up from `32.5% / 32.5% / 82.5%`) ✅
+- **Combined Benchmark Timeout Rate (all 570 battles):** **2.11% (12/570)** ✅
+- **Headless `war_shukai` AI King Capture:** Verified Red wipes out Blue's army and captures the Blue King on Turn 33 (`132s`, `kcap=1.00`, `nan=0`, `crossings=0`) ✅
+
+#### Iteration 7 Doctrine Win-Rate Matrix (Blue row vs Red col: W/L/T)
+| Blue \ Red | ROTATE | BRACE | ELASTIC | PUSH | SKIRMISH | Sym Win% | Med(s) | Turns | TO% | AvgRem | Uneng(s) |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **ROTATE** | 4/6/0 | 8/2/0 | 5/5/0 | 0/10/0 | 8/2/0 | **47.5%** | 94.0s | 23.5t | 0.0% | 16.2 | 0.0s |
+| **BRACE** | 3/7/0 | 6/4/0 | 5/5/0 | 10/0/0 | 0/10/0 | **45.0%** | 114.5s | 28.6t | 0.0% | 16.5 | 0.0s |
+| **ELASTIC** | 8/2/0 | 4/6/0 | 3/7/0 | 10/0/0 | 0/9/1 | **53.8%** | 109.0s | 27.2t | 2.5% | 12.7 | 0.0s |
+| **PUSH** | 10/0/0 | 0/10/0 | 0/10/0 | 8/2/0 | 10/0/0 | **50.0%** | 73.0s | 18.2t | 0.0% | 22.4 | 0.0s |
+| **SKIRMISH** | 2/8/0 | 10/0/0 | 8/1/1 | 0/10/0 | 7/3/0 | **51.2%** | 107.5s | 26.9t | 2.5% | 24.1 | 0.0s |
+
+---
+
 ## Summary Trajectory Across Iterations
 | Iter | Description | Doc Med(s) | Doc Turns | Doc TO% | Max Doc Win% | Form TO% | AI Med(s) | AI TO% | Counters |
 | :---: | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -289,3 +331,4 @@ Dialing `DRILL_ELASTIC_HOLD` (`DRILL_YIELD`) frontal damage absorption from `0.8
 | **4** | `BRACE` anti-`PUSH` + `ROTATE` shock window | 89.0s | 22.2t | 0.4% | 63.8% (`SKIRMISH`) | 0.6% | 69.0s | 3.3% | **7/7** |
 | **5** | `SKIRMISH` javelin pen + `ELASTIC` absorb | 88.5s | 22.1t | 0.4% | 60.0% (`ELASTIC`) | 1.9% | 67.5s | 2.2% | **7/7** |
 | **6** | `ELASTIC` `0.90` + AI anti-`PUSH` counter | **87.5s** | **21.9t** | **0.8%** | **56.2%** (`ROTATE`) | **1.9%** | **63.0s** | **5.6%** | **7/7** |
+| **7** | Morale gate/rally, corpse drag, AI King cap/balance, WEGO UX | **100.0s** | **25.0t** | **0.8%** | **53.8%** (`ELASTIC`) | 6.2% | **61.0s** | **0.0%** | **7/7** |
