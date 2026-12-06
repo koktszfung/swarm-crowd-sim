@@ -654,6 +654,137 @@ void world_wego_ai_deploy(World *w, uint8_t faction, GeneralStyle style) {
     world_wego_ai_deploy_genome(w, faction, &g);
 }
 
+/* Phase 3B: Genome-driven dynamic team merging (depleted same-type neighbors) &
+   splitting (large healthy flankers / King-pursuit detachments), bounded by
+   minimum-size guardrails and per-mob cooldown hysteresis. Returns 1 if mobs changed. */
+static int ai_try_dynamic_reorg(World *w, uint8_t faction, uint8_t enemy_fac,
+                                const GeneralGenome *g, float S,
+                                const MobIntel info[64], int slots,
+                                int has_my_king, float my_kx, float my_ky,
+                                int en_king_uncaptured, float en_kx, float en_ky,
+                                int enemy_broken) {
+    if (!w || !g || world_wego_turn(w) < 2) return 0;
+
+    /* 1. Try merging two adjacent depleted same-type combat mobs to restore mass & prevent routs */
+    if (g->merge_depleted_frac > 0.05f) {
+        MobId best_dst = MOB_NONE, best_src = MOB_NONE;
+        float best_dist = 1e9f;
+        for (int i = 0; i < slots; ++i) {
+            const MobIntel *mi = &info[i];
+            if (!mi->alive || mi->faction != faction) continue;
+            if (is_royal_guard_or_king(w, mi, S, has_my_king, my_kx, my_ky, g->king_guard_radius_m)) continue;
+            int init_i = mob_initial_count(w, mi->id);
+            float frac_i = (init_i > 0) ? ((float)mi->alive_n / (float)init_i) : 1.0f;
+            if (frac_i > g->merge_depleted_frac + 0.20f) continue;
+
+            for (int j = i + 1; j < slots; ++j) {
+                const MobIntel *mj = &info[j];
+                if (!mj->alive || mj->faction != faction || mj->unit_type != mi->unit_type) continue;
+                if (is_royal_guard_or_king(w, mj, S, has_my_king, my_kx, my_ky, g->king_guard_radius_m)) continue;
+                int init_j = mob_initial_count(w, mj->id);
+                float frac_j = (init_j > 0) ? ((float)mj->alive_n / (float)init_j) : 1.0f;
+
+                int both_dep = (frac_i <= g->merge_depleted_frac && frac_j <= g->merge_depleted_frac);
+                int one_crit = ((frac_i <= g->merge_depleted_frac * 0.65f && mi->alive_n <= 18 &&
+                                 frac_j <= g->merge_depleted_frac + 0.20f) ||
+                                (frac_j <= g->merge_depleted_frac * 0.65f && mj->alive_n <= 18 &&
+                                 frac_i <= g->merge_depleted_frac + 0.20f));
+                if (!both_dep && !one_crit) continue;
+                if (!mob_can_merge(w, mi->id, mj->id, 16.0f)) continue;
+
+                float d_m = hypotf(mi->cx - mj->cx, mi->cy - mj->cy) / S;
+                if (d_m < best_dist) {
+                    best_dist = d_m;
+                    if (mi->alive_n >= mj->alive_n) { best_dst = mi->id; best_src = mj->id; }
+                    else                            { best_dst = mj->id; best_src = mi->id; }
+                }
+            }
+        }
+        if (best_dst != MOB_NONE && best_src != MOB_NONE) {
+            if (mob_merge_tactical(w, best_dst, best_src, 16.0f) != MOB_NONE) {
+                return 1;
+            }
+        }
+    }
+
+    /* 2. Try splitting a large healthy unengaged infantry/cavalry mob to flank or pursue the King */
+    if (g->split_flank_thresh >= 0.35f) {
+        int friendly_combat = 0;
+        for (int i = 0; i < slots; ++i) {
+            const MobIntel *al = &info[i];
+            if (!al->alive || al->faction != faction) continue;
+            if (is_royal_guard_or_king(w, al, S, has_my_king, my_kx, my_ky, g->king_guard_radius_m)) continue;
+            friendly_combat++;
+        }
+        if (friendly_combat >= 8) return 0;
+
+        /* Require large enough mass that each half remains combat-viable (no shattering 50-man centers) */
+        int inf_min_n = (int)lroundf(116.0f - g->split_flank_thresh * 44.0f);
+        if (inf_min_n < 2 * MOB_SPLIT_MIN_ACTIVE) inf_min_n = 2 * MOB_SPLIT_MIN_ACTIVE;
+        int cav_min_n = (int)lroundf(64.0f - g->split_flank_thresh * 24.0f);
+        if (cav_min_n < 2 * MOB_SPLIT_MIN_ACTIVE) cav_min_n = 2 * MOB_SPLIT_MIN_ACTIVE;
+
+        MobId best_split = MOB_NONE;
+        float best_score = 0.0f;
+        for (int i = 0; i < slots; ++i) {
+            const MobIntel *me = &info[i];
+            if (!me->alive || me->faction != faction) continue;
+            if (me->unit_type != UNIT_INFANTRY && me->unit_type != UNIT_CAVALRY) continue;
+            if (is_royal_guard_or_king(w, me, S, has_my_king, my_kx, my_ky, g->king_guard_radius_m)) continue;
+            int min_n = (me->unit_type == UNIT_CAVALRY) ? cav_min_n : inf_min_n;
+            if (me->alive_n < min_n || me->mean_panic >= 0.25f || me->avg_stamina < 0.55f) continue;
+            if (!mob_can_split(w, me->id)) continue;
+
+            /* Check nearest enemy and total local enemy force within 22m */
+            float d_any = 1e9f;
+            int local_en_n = 0;
+            for (int j = 0; j < slots; ++j) {
+                const MobIntel *en = &info[j];
+                if (!en->alive || en->faction != enemy_fac || en->alive_n <= 2) continue;
+                float dm = hypotf(en->cx - me->cx, en->cy - me->cy) / S;
+                if (dm < d_any) d_any = dm;
+                if (dm <= 22.0f) local_en_n += en->alive_n;
+            }
+            if (d_any > 40.0f) continue;
+
+            /* Check whether ANOTHER friendly infantry mob is already pinning an enemy infantry line */
+            int other_pinned = 0;
+            for (int j = 0; j < slots && !other_pinned; ++j) {
+                const MobIntel *en = &info[j];
+                if (!en->alive || en->faction != enemy_fac || en->unit_type != UNIT_INFANTRY) continue;
+                for (int k = 0; k < slots; ++k) {
+                    const MobIntel *al = &info[k];
+                    if (!al->alive || al->faction != faction || al->id == me->id) continue;
+                    if (al->unit_type != UNIT_INFANTRY || al->alive_n < 20) continue;
+                    if (hypotf(al->cx - en->cx, al->cy - en->cy) / S < 10.0f) {
+                        other_pinned = 1;
+                        break;
+                    }
+                }
+            }
+
+            float d_en_king = en_king_uncaptured ? hypotf(en_kx - me->cx, en_ky - me->cy) / S : 1e9f;
+            int king_opp = en_king_uncaptured && (enemy_broken || d_en_king < 20.0f) && d_any < 26.0f;
+            int local_sup = (local_en_n > 0 && (float)me->alive_n >= 1.55f * (float)local_en_n);
+            int flank_opp = (d_any >= 8.0f && d_any <= 32.0f) && (other_pinned || local_sup);
+            if (!king_opp && !flank_opp) continue;
+
+            float sc = (float)(me->alive_n - min_n) + (king_opp ? 28.0f : 14.0f) * g->split_flank_thresh;
+            if (sc > best_score) {
+                best_score = sc;
+                best_split = me->id;
+            }
+        }
+        if (best_split != MOB_NONE) {
+            if (mob_split_half(w, best_split, MOB_SPLIT_MODE_WINGS) != MOB_NONE) {
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
 void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *genome,
                                float randomness_override) {
     if (!w || faction == 0) return;
@@ -696,6 +827,13 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                              world_king_capture(w, enemy_fac) < 1.0f;
     float en_strength_frac = (en_total_combat > 0) ? ((float)en_active_combat / (float)en_total_combat) : 0.0f;
     int enemy_broken = (en_total_combat > 0 && en_strength_frac < g.cleanup_broken_frac);
+
+    /* Phase 3B: On-the-fly tactical split/merge before issuing this turn's orders */
+    if (ai_try_dynamic_reorg(w, faction, enemy_fac, &g, S, info, slots,
+                             has_my_king, my_kx, my_ky,
+                             en_king_uncaptured, en_kx, en_ky, enemy_broken)) {
+        if (!gather_mob_intel(w, info, &slots)) return;
+    }
 
     /* Count friendly combat mobs, battle-line center of mass, and engagement state */
     int friendly_combat_mobs = 0;

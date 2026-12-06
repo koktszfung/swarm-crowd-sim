@@ -119,6 +119,20 @@ MobId  mob_from_selection(World *world, const AgentSet *set, MobParams params);
 MobId  mob_merge(World *world, MobId dst, MobId src);
 MobId  mob_split(World *world, MobId id, const AgentSet *set);
 
+/* Phase 3B: Dynamic tactical split/merge with guardrails, cooldown hysteresis & tree/WEGO/target_mob sync */
+#define MOB_SPLIT_MIN_ACTIVE     20    /* minimum active soldiers required to split a mob */
+#define MOB_SPLIT_MODE_WINGS     0     /* split laterally into left & right wings */
+#define MOB_SPLIT_MODE_ECHELON   1     /* split longitudinally into front & rear echelons */
+#define MOB_REORG_COOLDOWN_TURNS 3     /* WEGO turns before a split/merged mob can reorganize again */
+#define MOB_REORG_COOLDOWN_S     12.0f /* Live-mode cooldown seconds (3 x 4.0s WEGO turns) */
+
+int    mob_initial_count(const World *world, MobId id);
+int    mob_reorg_cooldown_turns(const World *world, MobId id);
+int    mob_can_split(const World *world, MobId id);
+int    mob_can_merge(const World *world, MobId dst, MobId src, float max_dist_m);
+MobId  mob_split_half(World *world, MobId id, int mode);
+MobId  mob_merge_tactical(World *world, MobId dst, MobId src, float max_dist_m);
+
 void   mob_set_goal(World *world, MobId id, Vec2 pt);
 void   mob_set_heading(World *world, MobId id, Vec2 dir);
 void   mob_set_waypoints(World *world, MobId id, const Vec2 *pts, size_t n, int loop);

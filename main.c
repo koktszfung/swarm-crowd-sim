@@ -90,6 +90,7 @@ static void usage(void) {
             "  Wheel / - =: zoom to cursor   WASD / Middle-Drag / Alt+Drag: pan   R/Home: fit map   F: focus unit\n"
             "  Left-Click / Box-Drag / 1-8: select friendly units (Shift: multi-select)   Tab: next unordered unit\n"
             "  Right-Click: move / attack enemy   Right-Drag: deploy formation front line\n"
+            "  U: split unit (Shift+U: echelon)   M: merge 2 adjacent same-type units\n"
             "  Backspace/Esc: cancel order   Q: formation   E: doctrine   T: ranks (deploy)   X: delay   Y: auto-deploy\n"
             "  Enter: start battle / commit turn   V: WEGO/Live   Space: pause   [ ]: speed   F5: restart   F6: next map   F1: debug\n");
 }
@@ -423,7 +424,7 @@ static int run_shot(const Cli *cli) {
 
 #define UI_TOP_H     44
 #define UI_BOT_H     88
-#define UI_MAX_CARDS 8
+#define UI_MAX_CARDS 10
 
 static int ui_in_rect(int mx, int my, int x, int y, int w, int h) {
     return w > 0 && h > 0 && mx >= x && mx < x + w && my >= y && my < y + h;
@@ -929,6 +930,112 @@ static void deploy_reslot_selected(World *w, const MobSel *sel, uint8_t fac,
     }
 }
 
+static void player_try_split_selected(World *w, MobSel *sel, int mode,
+                                      char *toast_text, size_t toast_cap,
+                                      int *toast_kind, float *toast_timer) {
+    if (!w || !sel || sel->count != 1) {
+        if (toast_text) snprintf(toast_text, toast_cap, "Select 1 friendly unit to Split [U]");
+        if (toast_kind) *toast_kind = 0;
+        if (toast_timer) *toast_timer = 2.5f;
+        return;
+    }
+    MobId mid = sel->ids[0];
+    int cd = mob_reorg_cooldown_turns(w, mid);
+    if (cd > 0) {
+        if (toast_text) snprintf(toast_text, toast_cap, "Unit #%d on reorganize cooldown (%dt left)", (int)mid, cd);
+        if (toast_kind) *toast_kind = 0;
+        if (toast_timer) *toast_timer = 2.8f;
+        return;
+    }
+    int act = 0, is_king = 0;
+    uint8_t ut = UNIT_INFANTRY;
+    mob_detailed_stats(w, mid, &act, NULL, NULL, NULL, NULL, NULL, &ut, &is_king);
+    if (is_king || mob_formation_shape(w, mid) == FORM_RING) {
+        if (toast_text) snprintf(toast_text, toast_cap, "Cannot split Royal King or Royal Guard");
+        if (toast_kind) *toast_kind = 0;
+        if (toast_timer) *toast_timer = 2.8f;
+        return;
+    }
+    if (act < MOB_SPLIT_MIN_ACTIVE) {
+        if (toast_text) snprintf(toast_text, toast_cap, "Need at least %d active soldiers to split (%d)",
+                                 MOB_SPLIT_MIN_ACTIVE, act);
+        if (toast_kind) *toast_kind = 0;
+        if (toast_timer) *toast_timer = 2.8f;
+        return;
+    }
+    MobId nid = mob_split_half(w, mid, mode);
+    if (nid == MOB_NONE) {
+        if (toast_text) snprintf(toast_text, toast_cap, "Unable to split unit #%d", (int)mid);
+        if (toast_kind) *toast_kind = 0;
+        if (toast_timer) *toast_timer = 2.5f;
+        return;
+    }
+    mobsel_add(sel, nid);
+    const char *ut_str = (ut == UNIT_CAVALRY) ? "CAV" : (ut == UNIT_ARCHER ? "ARC" : "INF");
+    if (toast_text) {
+        snprintf(toast_text, toast_cap, "Split %s #%d -> #%d & #%d (%s)",
+                 ut_str, (int)mid, (int)mid, (int)nid,
+                 mode == MOB_SPLIT_MODE_ECHELON ? "Echelon" : "Wings");
+    }
+    if (toast_kind) *toast_kind = 0;
+    if (toast_timer) *toast_timer = 3.2f;
+}
+
+static void player_try_merge_selected(World *w, MobSel *sel,
+                                      char *toast_text, size_t toast_cap,
+                                      int *toast_kind, float *toast_timer) {
+    if (!w || !sel || sel->count != 2) {
+        if (toast_text) snprintf(toast_text, toast_cap, "Select 2 adjacent same-type units to Merge [M]");
+        if (toast_kind) *toast_kind = 0;
+        if (toast_timer) *toast_timer = 2.5f;
+        return;
+    }
+    MobId a = sel->ids[0], b = sel->ids[1];
+    int act_a = 0, act_b = 0;
+    uint8_t ut_a = 0, ut_b = 0;
+    mob_detailed_stats(w, a, &act_a, NULL, NULL, NULL, NULL, NULL, &ut_a, NULL);
+    mob_detailed_stats(w, b, &act_b, NULL, NULL, NULL, NULL, NULL, &ut_b, NULL);
+    MobId dst = (act_a >= act_b) ? a : b;
+    MobId src = (dst == a) ? b : a;
+    float max_dist_m = (world_wego_phase(w) == WEGO_DEPLOY) ? 0.0f : 22.0f;
+
+    if (ut_a != ut_b) {
+        if (toast_text) snprintf(toast_text, toast_cap, "Cannot merge: units must share the same unit type");
+        if (toast_kind) *toast_kind = 0;
+        if (toast_timer) *toast_timer = 2.8f;
+        return;
+    }
+    int cd = mob_reorg_cooldown_turns(w, dst);
+    int cd2 = mob_reorg_cooldown_turns(w, src);
+    if (cd2 > cd) cd = cd2;
+    if (cd > 0) {
+        if (toast_text) snprintf(toast_text, toast_cap, "Cannot merge: reorganize cooldown (%dt left)", cd);
+        if (toast_kind) *toast_kind = 0;
+        if (toast_timer) *toast_timer = 2.8f;
+        return;
+    }
+    if (!mob_can_merge(w, dst, src, max_dist_m)) {
+        if (toast_text) snprintf(toast_text, toast_cap, "Cannot merge: units must be adjacent (<=22m) & non-Royal");
+        if (toast_kind) *toast_kind = 0;
+        if (toast_timer) *toast_timer = 2.8f;
+        return;
+    }
+    if (mob_merge_tactical(w, dst, src, max_dist_m) == MOB_NONE) {
+        if (toast_text) snprintf(toast_text, toast_cap, "Unable to merge units #%d & #%d", (int)dst, (int)src);
+        if (toast_kind) *toast_kind = 0;
+        if (toast_timer) *toast_timer = 2.5f;
+        return;
+    }
+    mobsel_set_one(sel, dst);
+    const char *ut_str = (ut_a == UNIT_CAVALRY) ? "CAV" : (ut_a == UNIT_ARCHER ? "ARC" : "INF");
+    if (toast_text) {
+        snprintf(toast_text, toast_cap, "Merged %s #%d into #%d (%d active)",
+                 ut_str, (int)src, (int)dst, act_a + act_b);
+    }
+    if (toast_kind) *toast_kind = 0;
+    if (toast_timer) *toast_timer = 3.2f;
+}
+
 static void enter_wego_deploy(World *w, int *paused, int *wego_turn, int *wego_steps_left,
                               int wego_ai_vs_ai, GeneralStyle b_style, GeneralStyle r_style) {
     *paused = 1;
@@ -1313,9 +1420,37 @@ int main(int argc, char **argv) {
                                                           &turn_start_bd, &turn_start_rd);
                             }
                         } else {
-                            dragging = 1;
-                            drag_x0 = drag_x1 = (float)mx;
-                            drag_y0 = drag_y1 = (float)my;
+                            int can_reorg = (!wego_mode || (!wego_ai_vs_ai &&
+                                             (wph == WEGO_DEPLOY || wph == WEGO_PLAN_BLUE || wph == WEGO_PLAN_RED)));
+                            int clicked_reorg = 0;
+                            if (can_reorg && win_h >= 480) {
+                                int btn_y = L.bot_bar.y - 134;
+                                if (sel.count == 1) {
+                                    SDL_Rect b_sw = {12,  btn_y, 126, 22};
+                                    SDL_Rect b_se = {144, btn_y, 126, 22};
+                                    if (ui_in_sdl_rect(mx, my, b_sw)) {
+                                        player_try_split_selected(world, &sel, MOB_SPLIT_MODE_WINGS,
+                                                                  toast_text, sizeof(toast_text), &toast_kind, &toast_timer);
+                                        clicked_reorg = 1;
+                                    } else if (ui_in_sdl_rect(mx, my, b_se)) {
+                                        player_try_split_selected(world, &sel, MOB_SPLIT_MODE_ECHELON,
+                                                                  toast_text, sizeof(toast_text), &toast_kind, &toast_timer);
+                                        clicked_reorg = 1;
+                                    }
+                                } else if (sel.count == 2) {
+                                    SDL_Rect b_mg = {12, btn_y, 258, 22};
+                                    if (ui_in_sdl_rect(mx, my, b_mg)) {
+                                        player_try_merge_selected(world, &sel,
+                                                                  toast_text, sizeof(toast_text), &toast_kind, &toast_timer);
+                                        clicked_reorg = 1;
+                                    }
+                                }
+                            }
+                            if (!clicked_reorg) {
+                                dragging = 1;
+                                drag_x0 = drag_x1 = (float)mx;
+                                drag_y0 = drag_y1 = (float)my;
+                            }
                         }
                     }
                     break;
@@ -1730,6 +1865,21 @@ int main(int argc, char **argv) {
         if (curr_keys[SDL_SCANCODE_LEFTBRACKET] && !prev_keys[SDL_SCANCODE_LEFTBRACKET] && sim_mul > 0.25f) sim_mul *= 0.5f;
         if (curr_keys[SDL_SCANCODE_C] && !prev_keys[SDL_SCANCODE_C]) colour_mode = (colour_mode + 1) % 3;
         if (curr_keys[SDL_SCANCODE_G] && !prev_keys[SDL_SCANCODE_G]) show_cmd_overlay = !show_cmd_overlay;
+        {
+            int wph_r = world_wego_phase(world);
+            int can_reorg = (!wego_mode || (!wego_ai_vs_ai &&
+                             (wph_r == WEGO_DEPLOY || wph_r == WEGO_PLAN_BLUE || wph_r == WEGO_PLAN_RED)));
+            if (can_reorg && curr_keys[SDL_SCANCODE_U] && !prev_keys[SDL_SCANCODE_U]) {
+                int shift_now = (SDL_GetModState() & KMOD_SHIFT) != 0;
+                player_try_split_selected(world, &sel,
+                                          shift_now ? MOB_SPLIT_MODE_ECHELON : MOB_SPLIT_MODE_WINGS,
+                                          toast_text, sizeof(toast_text), &toast_kind, &toast_timer);
+            }
+            if (can_reorg && curr_keys[SDL_SCANCODE_M] && !prev_keys[SDL_SCANCODE_M]) {
+                player_try_merge_selected(world, &sel,
+                                          toast_text, sizeof(toast_text), &toast_kind, &toast_timer);
+            }
+        }
 
         /* Stage 4: WEGO simultaneous turn-based controls */
         if (curr_keys[SDL_SCANCODE_V] && !prev_keys[SDL_SCANCODE_V]) {
@@ -2468,17 +2618,17 @@ int main(int argc, char **argv) {
 
         if (L.show_hint) {
             if (wego_mode && wph_ui == WEGO_DEPLOY && !wego_ai_vs_ai) {
-                render_text_ui(renderer, atlas_sm, "RDrag: Deploy Line  |  RClick: Reposition",
+                render_text_ui(renderer, atlas_sm, "RDrag: Deploy Line  |  [U/M] Split/Merge",
                                L.hint_rc.x, L.hint_rc.y + 14, 142, 156, 180);
                 render_text_ui(renderer, atlas_sm, "[Q/E/T] Shape/Drill/Ranks  |  [Y] Auto-Deploy",
                                L.hint_rc.x, L.hint_rc.y + 36, 142, 156, 180);
             } else if (wego_mode && !wego_ai_vs_ai) {
                 render_text_ui(renderer, atlas_sm, "RDrag: Front Line  |  RClick: Move/Atk",
                                L.hint_rc.x, L.hint_rc.y + 14, 142, 156, 180);
-                render_text_ui(renderer, atlas_sm, "1-8/Tab: Units  |  Bksp: Cancel",
+                render_text_ui(renderer, atlas_sm, "[U/M] Split/Merge  |  Tab: Next  |  Bksp: Cancel",
                                L.hint_rc.x, L.hint_rc.y + 36, 142, 156, 180);
             } else if (!wego_mode) {
-                render_text_ui(renderer, atlas_sm, "RDrag: Formation  |  RClick: Move/Atk",
+                render_text_ui(renderer, atlas_sm, "RDrag: Formation  |  [U/M] Split/Merge",
                                L.hint_rc.x, L.hint_rc.y + 14, 142, 156, 180);
                 render_text_ui(renderer, atlas_sm, "Wheel: Zoom  |  MidDrag: Pan  |  [V] WEGO",
                                L.hint_rc.x, L.hint_rc.y + 36, 142, 156, 180);
@@ -2523,6 +2673,29 @@ int main(int argc, char **argv) {
 
         /* Phase 4: Selected-Unit Inspector Panel (bottom-left above Bottom Command Bar) */
         if (sel.count > 0 && win_h >= 480) {
+            int can_reorg_ui = (!wego_mode || (!wego_ai_vs_ai &&
+                                (wph_ui == WEGO_DEPLOY || wph_ui == WEGO_PLAN_BLUE || wph_ui == WEGO_PLAN_RED)));
+            if (can_reorg_ui) {
+                int btn_y = L.bot_bar.y - 134;
+                if (sel.count == 1) {
+                    int ok_split = mob_can_split(world, sel.ids[0]);
+                    int cd = mob_reorg_cooldown_turns(world, sel.ids[0]);
+                    SDL_Rect b_sw = {12,  btn_y, 126, 22};
+                    SDL_Rect b_se = {144, btn_y, 126, 22};
+                    char sw_lbl[24];
+                    if (cd > 0) snprintf(sw_lbl, sizeof(sw_lbl), "Split CD %dt", cd);
+                    else        snprintf(sw_lbl, sizeof(sw_lbl), "[U] Split Wings");
+                    ui_button_rect(renderer, atlas_sm, b_sw, sw_lbl, ok_split, 0, ui_in_sdl_rect(mx_now, my_now, b_sw));
+                    ui_button_rect(renderer, atlas_sm, b_se, "[S+U] Echelon", ok_split, 0, ui_in_sdl_rect(mx_now, my_now, b_se));
+                } else if (sel.count == 2) {
+                    float mdist = (wph_ui == WEGO_DEPLOY) ? 0.0f : 22.0f;
+                    int ok_merge = mob_can_merge(world, sel.ids[0], sel.ids[1], mdist);
+                    SDL_Rect b_mg = {12, btn_y, 258, 22};
+                    ui_button_rect(renderer, atlas_sm, b_mg,
+                                   ok_merge ? "[M] Merge Adjacent Units" : "[M] Merge (same type <=22m)",
+                                   ok_merge, 0, ui_in_sdl_rect(mx_now, my_now, b_mg));
+                }
+            }
             SDL_Rect ins = {12, L.bot_bar.y - 108, 258, 98};
             SDL_SetRenderDrawColor(renderer, 16, 20, 30, 232);
             SDL_RenderFillRect(renderer, &ins);

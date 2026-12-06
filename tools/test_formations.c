@@ -981,6 +981,172 @@ static void check_phase3a_deploy_and_timeout(void) {
     world_destroy(w);
 }
 
+static void check_phase3b_split_merge(void) {
+    World *w = world_create(400, 32);
+    assert(w != NULL);
+    world_seed(w, 151u);
+    world_enable_combat(w, 1);
+    world_set_evac_physics(w, 1, 2, 12.0f);
+
+    MobId b_inf = mob_create(w, test_infantry());
+    MobId b_sml = mob_create(w, test_infantry());
+    MobId b_arc = mob_create(w, test_infantry());
+    MobId r_en  = mob_create(w, test_infantry());
+    mob_spawn_rect(w, b_inf, 60, region_rect(200.0f, 220.0f, 80.0f, 160.0f), 151u);
+    mob_spawn_rect(w, b_sml, 16, region_rect(120.0f, 440.0f, 50.0f,  60.0f), 152u);
+    mob_spawn_rect(w, b_arc, 24, region_rect(190.0f, 390.0f, 60.0f,  70.0f), 153u);
+    mob_spawn_rect(w, r_en,  40, region_rect(480.0f, 240.0f, 70.0f, 120.0f), 154u);
+    mob_set_faction(w, b_inf, 1); mob_set_unit_type(w, b_inf, UNIT_INFANTRY);
+    mob_set_faction(w, b_sml, 1); mob_set_unit_type(w, b_sml, UNIT_INFANTRY);
+    mob_set_faction(w, b_arc, 1); mob_set_unit_type(w, b_arc, UNIT_ARCHER);
+    mob_set_faction(w, r_en,  2); mob_set_unit_type(w, r_en,  UNIT_INFANTRY);
+    mob_set_doctrine(w, b_inf, DRILL_BRACE);
+    mob_deploy_formation(w, b_inf, vec2(240.0f, 300.0f), 0.0f, FORM_LINE, 14.0f, 4, 0.80f);
+    mob_deploy_formation(w, b_sml, vec2(150.0f, 470.0f), 0.0f, FORM_LINE,  6.0f, 3, 0.80f);
+    mob_deploy_formation(w, b_arc, vec2(220.0f, 420.0f), 0.0f, FORM_SKIRMISH, 10.0f, 2, 0.80f);
+    mob_deploy_formation(w, r_en,  vec2(510.0f, 300.0f), 3.14159265f, FORM_LINE, 12.0f, 4, 0.80f);
+
+    /* Build Blue command hierarchy and queue a pending order on b_inf */
+    MobId bmobs[3] = {b_inf, b_sml, b_arc};
+    world_cmd_build_hierarchy(w, 1, bmobs, 3, 2, 10, 0.4f);
+    int cn_before = world_cmd_faction_count(w, 1);
+    world_wego_set_phase(w, WEGO_PLAN_BLUE, 2, 0);
+    WegoOrder ord;
+    memset(&ord, 0, sizeof(ord));
+    ord.active = 1; ord.faction = 1; ord.cmd_node = world_cmd_find_mob(w, b_inf);
+    ord.mob_id = b_inf; ord.anchor = vec2(320.0f, 300.0f); ord.shape = FORM_LINE;
+    ord.doctrine = DRILL_BRACE; ord.spacing_m = 0.80f;
+    world_wego_queue_order(w, &ord);
+    assert(world_wego_order_count(w) == 1);
+
+    /* 1. Guardrail: small 16-man mob (< MOB_SPLIT_MIN_ACTIVE=20) cannot split */
+    assert(mob_can_split(w, b_sml) == 0);
+    assert(mob_split_half(w, b_sml, MOB_SPLIT_MODE_WINGS) == MOB_NONE);
+
+    /* 2. Split 60-man infantry into two 30-man wings; verify doctrine, CommandNode, WegoOrder & cooldown */
+    assert(mob_can_split(w, b_inf) == 1);
+    MobId b_half = mob_split_half(w, b_inf, MOB_SPLIT_MODE_WINGS);
+    assert(b_half != MOB_NONE && mob_alive(w, b_half));
+    assert(mob_doctrine(w, b_half) == DRILL_BRACE);
+    assert(mob_formation_shape(w, b_inf) == FORM_LINE && mob_formation_shape(w, b_half) == FORM_LINE);
+    assert(world_cmd_find_mob(w, b_half) != CMD_NONE);
+    assert(world_cmd_faction_count(w, 1) == cn_before + 1);
+    assert(world_wego_order_count(w) == 0); /* stale order canceled */
+
+    Swarm *s = world_swarm(w);
+    int n_a = 0, n_b = 0;
+    for (size_t a = 0; a < s->count; ++a) {
+        if (world_agent_mob(w, a) == b_inf  && s->state[a] == AGENT_ACTIVE) n_a++;
+        if (world_agent_mob(w, a) == b_half && s->state[a] == AGENT_ACTIVE) n_b++;
+    }
+    assert(n_a == 30 && n_b == 30);
+
+    /* 3. Cooldown hysteresis: blocked on Turn 2..4, unlocked on Turn 5 */
+    assert(mob_reorg_cooldown_turns(w, b_inf) == MOB_REORG_COOLDOWN_TURNS);
+    assert(mob_reorg_cooldown_turns(w, b_half) == MOB_REORG_COOLDOWN_TURNS);
+    assert(mob_can_split(w, b_inf) == 0 && mob_can_merge(w, b_inf, b_half, 25.0f) == 0);
+    world_wego_set_phase(w, WEGO_PLAN_BLUE, 2 + MOB_REORG_COOLDOWN_TURNS, 0);
+    assert(mob_reorg_cooldown_turns(w, b_inf) == 0 && mob_reorg_cooldown_turns(w, b_half) == 0);
+
+    /* 4. Merge guardrails: different unit_type blocked; adjacent same-type merges & remaps target_mob */
+    assert(mob_can_merge(w, b_inf, b_arc, 40.0f) == 0);
+    mob_set_target_mob(w, r_en, b_half);
+    WegoOrder rord;
+    memset(&rord, 0, sizeof(rord));
+    rord.active = 1; rord.faction = 2; rord.cmd_node = CMD_NONE; rord.mob_id = r_en;
+    rord.anchor = vec2(240.0f, 300.0f); rord.shape = FORM_LINE; rord.spacing_m = 0.80f;
+    rord.has_target_mob = 1; rord.target_mob = b_half;
+    world_wego_queue_order(w, &rord);
+
+    assert(mob_can_merge(w, b_inf, b_half, 22.0f) == 1);
+    assert(mob_merge_tactical(w, b_inf, b_half, 22.0f) == b_inf);
+    assert(!mob_alive(w, b_half));
+    assert(world_cmd_find_mob(w, b_half) == CMD_NONE);
+    assert(mob_target_mob(w, r_en) == b_inf); /* enemy explicit target remapped */
+    WegoOrder rchk;
+    assert(world_wego_order_count(w) == 1 && world_wego_order_info(w, 0, &rchk));
+    assert(rchk.has_target_mob == 1 && rchk.target_mob == b_inf); /* enemy WegoOrder target remapped */
+    int n_merged = 0;
+    for (size_t a = 0; a < s->count; ++a) {
+        if (world_agent_mob(w, a) == b_inf && s->state[a] == AGENT_ACTIVE) n_merged++;
+    }
+    assert(n_merged == 60);
+    assert(mob_reorg_cooldown_turns(w, b_inf) == MOB_REORG_COOLDOWN_TURNS);
+    /* Verify CommandNode slot reuse on subsequent split after cooldown */
+    int cmd_slots_before = world_cmd_count(w);
+    world_wego_set_phase(w, WEGO_PLAN_BLUE, 2 + 2 * MOB_REORG_COOLDOWN_TURNS, 0);
+    MobId b_ech = mob_split_half(w, b_inf, MOB_SPLIT_MODE_ECHELON);
+    assert(b_ech != MOB_NONE && mob_alive(w, b_ech));
+    assert(world_cmd_find_mob(w, b_ech) != CMD_NONE);
+    assert(world_cmd_count(w) == cmd_slots_before);
+    world_destroy(w);
+
+    /* 5. AI General genome-driven split (high split_flank_thresh) */
+    World *ws = world_create(300, 32);
+    assert(ws != NULL);
+    world_seed(ws, 161u);
+    world_enable_combat(ws, 1);
+    world_set_evac_physics(ws, 1, 2, 12.0f);
+    MobId s_b = mob_create(ws, test_infantry());
+    MobId s_r = mob_create(ws, test_infantry());
+    mob_spawn_rect(ws, s_b, 90, region_rect(220.0f, 200.0f, 90.0f, 200.0f), 161u);
+    mob_spawn_rect(ws, s_r, 45, region_rect(420.0f, 240.0f, 70.0f, 120.0f), 162u);
+    mob_set_faction(ws, s_b, 1); mob_set_unit_type(ws, s_b, UNIT_INFANTRY);
+    mob_set_faction(ws, s_r, 2); mob_set_unit_type(ws, s_r, UNIT_INFANTRY);
+    mob_deploy_formation(ws, s_b, vec2(260.0f, 300.0f), 0.0f, FORM_LINE, 16.0f, 4, 0.80f);
+    mob_deploy_formation(ws, s_r, vec2(450.0f, 300.0f), 3.14159265f, FORM_LINE, 12.0f, 4, 0.80f);
+    GeneralGenome g_sp = ai_general_preset(GEN_AGGRESSIVE);
+    g_sp.split_flank_thresh = 0.90f;
+    g_sp.merge_depleted_frac = 0.0f;
+    world_wego_set_phase(ws, WEGO_PLAN_BLUE, 2, 0);
+    world_wego_ai_plan_genome(ws, 1, &g_sp, 0.0f);
+    assert(world_wego_order_count(ws) == 2); /* split 90-man block into 2 wings & ordered both */
+    world_wego_commit(ws);
+    for (int st = 0; st < 60; ++st) world_step(ws);
+    assert(world_nan_events(ws) == 0 && world_wall_crossings(ws) == 0);
+    world_destroy(ws);
+
+    /* 6. AI General genome-driven merge (high merge_depleted_frac) */
+    World *wm = world_create(300, 32);
+    assert(wm != NULL);
+    world_seed(wm, 171u);
+    world_enable_combat(wm, 1);
+    world_set_evac_physics(wm, 1, 2, 12.0f);
+    MobId m_b1 = mob_create(wm, test_infantry());
+    MobId m_b2 = mob_create(wm, test_infantry());
+    MobId m_r  = mob_create(wm, test_infantry());
+    mob_spawn_rect(wm, m_b1, 40, region_rect(220.0f, 220.0f, 70.0f, 80.0f), 171u);
+    mob_spawn_rect(wm, m_b2, 40, region_rect(220.0f, 310.0f, 70.0f, 80.0f), 172u);
+    mob_spawn_rect(wm, m_r,  50, region_rect(460.0f, 240.0f, 70.0f, 120.0f), 173u);
+    mob_set_faction(wm, m_b1, 1); mob_set_unit_type(wm, m_b1, UNIT_INFANTRY);
+    mob_set_faction(wm, m_b2, 1); mob_set_unit_type(wm, m_b2, UNIT_INFANTRY);
+    mob_set_faction(wm, m_r,  2); mob_set_unit_type(wm, m_r,  UNIT_INFANTRY);
+    mob_deploy_formation(wm, m_b1, vec2(260.0f, 260.0f), 0.0f, FORM_LINE, 10.0f, 4, 0.80f);
+    mob_deploy_formation(wm, m_b2, vec2(260.0f, 340.0f), 0.0f, FORM_LINE, 10.0f, 4, 0.80f);
+    mob_deploy_formation(wm, m_r,  vec2(480.0f, 300.0f), 3.14159265f, FORM_LINE, 12.0f, 4, 0.80f);
+    /* Step once so initial_n=40 is latched, then inflict heavy casualties -> 12/40 = 30% each */
+    world_step(wm);
+    Swarm *sm = world_swarm(wm);
+    int k1 = 0, k2 = 0;
+    for (size_t a = 0; a < sm->count; ++a) {
+        if (world_agent_mob(wm, a) == m_b1) { if (++k1 > 12) sm->state[a] = AGENT_DEAD; }
+        if (world_agent_mob(wm, a) == m_b2) { if (++k2 > 12) sm->state[a] = AGENT_DEAD; }
+    }
+    GeneralGenome g_mg = ai_general_preset(GEN_DEFENSIVE);
+    g_mg.merge_depleted_frac = 0.45f;
+    g_mg.split_flank_thresh = 0.0f;
+    world_wego_set_phase(wm, WEGO_PLAN_BLUE, 2, 0);
+    world_wego_ai_plan_genome(wm, 1, &g_mg, 0.0f);
+    assert(mob_alive(wm, m_b1) != mob_alive(wm, m_b2)); /* one absorbed into the other */
+    assert(world_wego_order_count(wm) == 1);
+    world_wego_commit(wm);
+    for (int st = 0; st < 60; ++st) world_step(wm);
+    assert(world_nan_events(wm) == 0 && world_wall_crossings(wm) == 0);
+    world_destroy(wm);
+
+    printf("  OK Phase 3B Split/Merge: wings split, min-size floor, cooldown hysteresis, target/tree sync & AI genome triggers verified\n");
+}
+
 int main(void) {
     const int ns[] = {1, 7, 15, 50, 137, 250};
     const int shapes[] = {FORM_LINE, FORM_WEDGE, FORM_RING, FORM_SQUARE, FORM_SKIRMISH};
@@ -1012,6 +1178,8 @@ int main(void) {
     check_bounds_and_corner_pinning();
     printf("=== Phase 3A Asymmetric Deploy Rects, Wall Clamping & Timeout Tests ===\n");
     check_phase3a_deploy_and_timeout();
+    printf("=== Phase 3B Dynamic Split/Merge, Cooldown & Sync Tests ===\n");
+    check_phase3b_split_merge();
     printf("ALL FORMATION, DOCTRINE, HIERARCHY, WEGO & AI TESTS PASSED\n");
     return 0;
 }

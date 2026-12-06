@@ -110,6 +110,8 @@ typedef struct {
     int has_retreat;
     float retreat_x, retreat_y;
     float leader_shock_timer;
+    int reorganize_cd_turn;
+    float reorganize_cd_s;
 } Mob;
 
 typedef struct {
@@ -945,11 +947,162 @@ MobId mob_from_selection(World *w, const AgentSet *set, MobParams params) {
     return id;
 }
 
+static int mob_active_stats(const World *w, MobId id, float *out_cx, float *out_cy, int *out_has_king) {
+    if (out_cx) *out_cx = 0.0f;
+    if (out_cy) *out_cy = 0.0f;
+    if (out_has_king) *out_has_king = 0;
+    if (!mob_ok(w, id) || !w->swarm) return 0;
+    const Swarm *s = w->swarm;
+    float sx = 0.0f, sy = 0.0f;
+    int n = 0, has_king = 0;
+    for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+        if (w->agent_mob[a] != id) continue;
+        if (s->role[a] == ROLE_KING) has_king = 1;
+        if (s->state[a] == AGENT_ACTIVE) {
+            sx += s->x[a];
+            sy += s->y[a];
+            n++;
+        }
+    }
+    if (out_has_king) *out_has_king = has_king;
+    if (n > 0) {
+        if (out_cx) *out_cx = sx / (float)n;
+        if (out_cy) *out_cy = sy / (float)n;
+    }
+    return n;
+}
+
+static int mob_is_king_or_royal_guard(const World *w, MobId id) {
+    const Mob *m = mob_ptr_c(w, id);
+    if (!m) return 1;
+    int has_king = 0;
+    mob_active_stats(w, id, NULL, NULL, &has_king);
+    if (has_king) return 1;
+    if (m->form_shape == FORM_RING && m->form_anchor_agent >= 0) return 1;
+    return 0;
+}
+
+static int mob_pick_leader_agent(const World *w, MobId id) {
+    if (!mob_ok(w, id) || !w->swarm) return -1;
+    const Swarm *s = w->swarm;
+    int fallback = -1;
+    for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+        if (w->agent_mob[a] != id || s->state[a] != AGENT_ACTIVE) continue;
+        if (s->role[a] == ROLE_LEADER) return (int)a;
+        if (fallback < 0) fallback = (int)a;
+    }
+    return fallback;
+}
+
+static int has_free_mob_slot(const World *w) {
+    if (!w) return 0;
+    for (int i = 0; i < MOB_MAX; ++i) {
+        if (!w->mobs[i].alive) return 1;
+    }
+    return 0;
+}
+
+static void set_mob_reorg_cooldown(World *w, MobId id) {
+    Mob *m = mob_ptr(w, id);
+    if (!m) return;
+    if (w->wego_phase == WEGO_DEPLOY) {
+        m->reorganize_cd_turn = 0;
+        m->reorganize_cd_s = 0.0f;
+        return;
+    }
+    if (w->wego_turn > 0) {
+        m->reorganize_cd_turn = w->wego_turn + MOB_REORG_COOLDOWN_TURNS;
+    }
+    m->reorganize_cd_s = MOB_REORG_COOLDOWN_S;
+}
+
+int mob_initial_count(const World *w, MobId id) {
+    const Mob *m = mob_ptr_c(w, id);
+    if (!m) return 0;
+    if (m->initial_n > 0) return m->initial_n;
+    return mob_active_stats(w, id, NULL, NULL, NULL);
+}
+
+int mob_reorg_cooldown_turns(const World *w, MobId id) {
+    const Mob *m = mob_ptr_c(w, id);
+    if (!m) return 0;
+    if (w->wego_phase == WEGO_DEPLOY) return 0;
+    if (w->wego_turn > 0) {
+        int rem = m->reorganize_cd_turn - w->wego_turn;
+        return rem > 0 ? rem : 0;
+    }
+    if (m->reorganize_cd_s > 0.05f) {
+        return (int)ceilf(m->reorganize_cd_s / 4.0f);
+    }
+    return 0;
+}
+
 MobId mob_merge(World *w, MobId dst, MobId src) {
-    if (!mob_ptr(w, dst) || !mob_ptr(w, src) || dst == src) return MOB_NONE;
+    Mob *dm = mob_ptr(w, dst);
+    Mob *sm = mob_ptr(w, src);
+    if (!dm || !sm || dst == src) return MOB_NONE;
+
+    /* Reassign all agents from src into dst */
     for (size_t i = 0; i < w->swarm->count && i < w->map_cap; ++i) {
         if (w->agent_mob[i] == src) w->agent_mob[i] = dst;
     }
+
+    /* Reconstitute combined active mass so merged block resists lone routs */
+    int combined_active = mob_active_stats(w, dst, NULL, NULL, NULL);
+    dm->initial_n = (combined_active > 0) ? combined_active : (dm->initial_n + sm->initial_n);
+    if (dm->ai_mode == AI_RESERVE && sm->ai_mode == AI_HOLD_COUNTER) {
+        dm->ai_mode = AI_HOLD_COUNTER;
+    }
+    if (dm->target_mob == src || dm->target_mob == dst) dm->target_mob = MOB_NONE;
+    dm->form_dirty = 1;
+
+    /* Sync CommandNode links: retire src leaf, preserve living leader if dst lost its own */
+    int cn_src = world_cmd_find_mob(w, src);
+    int cn_dst = world_cmd_find_mob(w, dst);
+    if (cn_src != CMD_NONE) {
+        CommandNode *ns = &w->cmd_nodes[cn_src];
+        if (cn_dst != CMD_NONE) {
+            CommandNode *nd = &w->cmd_nodes[cn_dst];
+            if (nd->leader_agent < 0 && ns->leader_agent >= 0) {
+                nd->leader_agent = ns->leader_agent;
+                nd->succession_timer = 0.0f;
+            }
+        }
+        ns->alive = 0;
+        ns->mob_id = MOB_NONE;
+        ns->leader_agent = -1;
+        ns->has_pending = 0;
+    }
+    if (cn_dst != CMD_NONE) {
+        w->cmd_nodes[cn_dst].has_pending = 0;
+    }
+
+    /* Sync queued WegoOrders: remove orders for absorbed src, remap any target_mob == src -> dst */
+    int out_oc = 0;
+    for (int i = 0; i < w->wego_order_count; ++i) {
+        WegoOrder o = w->wego_orders[i];
+        if (o.mob_id == src || (cn_src != CMD_NONE && o.cmd_node == cn_src)) continue;
+        if (o.has_target_mob && o.target_mob == src) {
+            if (o.mob_id == dst) {
+                o.has_target_mob = 0;
+                o.target_mob = MOB_NONE;
+            } else {
+                o.target_mob = dst;
+            }
+        }
+        if (o.mob_id == dst) o.cmd_node = cn_dst;
+        w->wego_orders[out_oc++] = o;
+    }
+    w->wego_order_count = out_oc;
+
+    /* Remap any enemy/friendly mob's explicit target_mob pointing at absorbed src -> dst */
+    for (int k = 0; k < MOB_MAX; ++k) {
+        if (!w->mobs[k].alive) continue;
+        if (w->mobs[k].target_mob == src) {
+            w->mobs[k].target_mob = (k == dst) ? MOB_NONE : dst;
+        }
+    }
+
     mob_destroy(w, src);
     return dst;
 }
@@ -957,15 +1110,296 @@ MobId mob_merge(World *w, MobId dst, MobId src) {
 MobId mob_split(World *w, MobId id, const AgentSet *set) {
     Mob *src = mob_ptr(w, id);
     if (!src || !set || set->count == 0) return MOB_NONE;
+    int act_before = mob_active_stats(w, id, NULL, NULL, NULL);
+    int init_before = src->initial_n > 0 ? src->initial_n : act_before;
+
     MobId nid = mob_create(w, src->params);
     if (nid == MOB_NONE) return MOB_NONE;
+    src = &w->mobs[id];
+    Mob *dst = &w->mobs[nid];
+
+    /* Preserve combat, formation, doctrine & retreat attributes on the split wing */
+    dst->faction = src->faction;
+    dst->unit_type = src->unit_type;
+    dst->doctrine = src->doctrine;
+    dst->form_flex_m = src->form_flex_m;
+    dst->ai_mode = src->ai_mode;
+    dst->has_retreat = src->has_retreat;
+    dst->retreat_x = src->retreat_x;
+    dst->retreat_y = src->retreat_y;
+    dst->target_king_faction = src->target_king_faction;
+    dst->target_mob = src->target_mob;
+    dst->form_theta = src->form_theta;
+    dst->form_spacing_m = src->form_spacing_m;
+    dst->form_target_ranks = src->form_target_ranks;
+    dst->form_shape = src->form_shape;
+
+    size_t moved = 0;
     for (size_t i = 0; i < set->count; ++i) {
         size_t a = set->agents[i];
         if (a >= w->swarm->count || a >= w->map_cap) continue;
         if (w->agent_mob[a] != id) continue;
         w->agent_mob[a] = nid;
+        moved++;
     }
+    if (moved == 0) {
+        mob_destroy(w, nid);
+        return MOB_NONE;
+    }
+
+    int act_src = mob_active_stats(w, id, NULL, NULL, NULL);
+    int act_dst = mob_active_stats(w, nid, NULL, NULL, NULL);
+    if (act_before > 0 && init_before > 0) {
+        int dst_init = (int)lroundf((float)init_before * ((float)act_dst / (float)act_before));
+        int src_init = init_before - dst_init;
+        if (dst_init < act_dst) dst_init = act_dst;
+        if (src_init < act_src) src_init = act_src;
+        src->initial_n = src_init;
+        dst->initial_n = dst_init;
+    } else {
+        src->initial_n = act_src;
+        dst->initial_n = act_dst;
+    }
+    src->form_dirty = 1;
+    dst->form_dirty = 1;
+
+    /* Sync CommandNode hierarchy: attach sibling leaf under same parent & prevent fake leader loss */
+    int cn_old = world_cmd_find_mob(w, id);
+    if (cn_old != CMD_NONE) {
+        CommandNode *no = &w->cmd_nodes[cn_old];
+        no->has_pending = 0;
+        int old_la = no->leader_agent;
+        int la_new = mob_pick_leader_agent(w, nid);
+        if (old_la >= 0 && (size_t)old_la < w->map_cap && w->agent_mob[old_la] == nid) {
+            la_new = old_la;
+            no->leader_agent = mob_pick_leader_agent(w, id);
+        }
+        int parent_id = no->parent_id;
+        int sq_sz = no->squad_size;
+        float hop_s = no->relay_delay_s;
+        int cn_new = world_cmd_create(w, parent_id, TIER_COMPANY, dst->faction, nid, la_new, hop_s);
+        if (cn_new != CMD_NONE) {
+            w->cmd_nodes[cn_new].squad_size = sq_sz;
+        }
+    }
+
+    /* Cancel stale pending WegoOrders for the split mob so both halves receive fresh orders */
+    world_wego_cancel_mob(w, id);
+
+    /* If id has no live agents remaining, remap enemy target_mob pointers to nid */
+    if (act_src == 0) {
+        int live_src = 0;
+        for (size_t a = 0; a < w->swarm->count && a < w->map_cap; ++a) {
+            if (w->agent_mob[a] == id && w->swarm->state[a] != AGENT_DEAD) { live_src = 1; break; }
+        }
+        if (!live_src) {
+            for (int k = 0; k < MOB_MAX; ++k) {
+                if (w->mobs[k].alive && w->mobs[k].target_mob == id) w->mobs[k].target_mob = nid;
+            }
+            for (int i = 0; i < w->wego_order_count; ++i) {
+                if (w->wego_orders[i].has_target_mob && w->wego_orders[i].target_mob == id) {
+                    w->wego_orders[i].target_mob = nid;
+                }
+            }
+        }
+    }
+
     return nid;
+}
+
+typedef struct {
+    size_t agent;
+    float key;
+} SplitEntry;
+
+static int cmp_split_entry(const void *pa, const void *pb) {
+    const SplitEntry *a = (const SplitEntry *)pa;
+    const SplitEntry *b = (const SplitEntry *)pb;
+    if (a->key < b->key) return -1;
+    if (a->key > b->key) return  1;
+    return (a->agent > b->agent) - (a->agent < b->agent);
+}
+
+int mob_can_split(const World *w, MobId id) {
+    const Mob *m = mob_ptr_c(w, id);
+    if (!m || m->faction == 0) return 0;
+    if (!has_free_mob_slot(w)) return 0;
+    if (mob_is_king_or_royal_guard(w, id)) return 0;
+    if (mob_reorg_cooldown_turns(w, id) > 0) return 0;
+    int act = mob_active_stats(w, id, NULL, NULL, NULL);
+    return act >= MOB_SPLIT_MIN_ACTIVE;
+}
+
+int mob_can_merge(const World *w, MobId dst, MobId src, float max_dist_m) {
+    const Mob *dm = mob_ptr_c(w, dst);
+    const Mob *sm = mob_ptr_c(w, src);
+    if (!dm || !sm || dst == src) return 0;
+    if (dm->faction == 0 || dm->faction != sm->faction) return 0;
+    if (dm->unit_type != sm->unit_type) return 0;
+    if (mob_is_king_or_royal_guard(w, dst) || mob_is_king_or_royal_guard(w, src)) return 0;
+    if (mob_reorg_cooldown_turns(w, dst) > 0 || mob_reorg_cooldown_turns(w, src) > 0) return 0;
+    float x1 = 0.0f, y1 = 0.0f, x2 = 0.0f, y2 = 0.0f;
+    int n1 = mob_active_stats(w, dst, &x1, &y1, NULL);
+    int n2 = mob_active_stats(w, src, &x2, &y2, NULL);
+    if (n1 <= 0 || n2 <= 0) return 0;
+    if (max_dist_m > 0.0f) {
+        float S = w->px_per_meter > 0.1f ? w->px_per_meter : 18.0f;
+        float d_m = hypotf(x2 - x1, y2 - y1) / S;
+        if (d_m > max_dist_m) return 0;
+    }
+    return 1;
+}
+
+MobId mob_split_half(World *w, MobId id, int mode) {
+    if (!mob_can_split(w, id)) return MOB_NONE;
+    Mob *m = mob_ptr(w, id);
+    Swarm *s = w->swarm;
+    float cx = 0.0f, cy = 0.0f;
+    int n = mob_active_stats(w, id, &cx, &cy, NULL);
+    if (n < MOB_SPLIT_MIN_ACTIVE) return MOB_NONE;
+
+    uint8_t fac = m->faction;
+    uint8_t ut = m->unit_type;
+    int orig_shape = m->form_shape;
+    int orig_doc = m->doctrine;
+    float orig_flex = m->form_flex_m;
+    float orig_front = m->form_frontage_m;
+    int orig_ranks = m->form_target_ranks > 0 ? m->form_target_ranks : 4;
+    float orig_sp = m->form_spacing_m > 0.35f ? m->form_spacing_m : 0.78f;
+    float facing = m->form_theta;
+    if (m->mode != MODE_FORMATION) {
+        facing = (fac == 1) ? 0.0f : 3.14159265f;
+    }
+    float fx = cosf(facing);
+    float fy = sinf(facing);
+    float rx = -fy;
+    float ry = fx;
+
+    SplitEntry stack_buf[1024];
+    SplitEntry *buf = stack_buf;
+    SplitEntry *heap_buf = NULL;
+    if (n > 1024) {
+        heap_buf = malloc(sizeof(SplitEntry) * (size_t)n);
+        if (!heap_buf) return MOB_NONE;
+        buf = heap_buf;
+    }
+    int idx = 0;
+    for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+        if (w->agent_mob[a] != id || s->state[a] != AGENT_ACTIVE) continue;
+        float dx = s->x[a] - cx;
+        float dy = s->y[a] - cy;
+        buf[idx].agent = a;
+        buf[idx].key = (mode == MOB_SPLIT_MODE_ECHELON)
+                       ? -(dx * fx + dy * fy) /* rear half has larger key */
+                       :  (dx * rx + dy * ry); /* right wing has larger key */
+        idx++;
+    }
+    qsort(buf, (size_t)idx, sizeof(SplitEntry), cmp_split_entry);
+
+    int split_start = idx / 2;
+    size_t move_n = (size_t)(idx - split_start);
+    size_t stack_ids[1024];
+    size_t *move_ids = stack_ids;
+    size_t *heap_ids = NULL;
+    if (move_n > 1024) {
+        heap_ids = malloc(sizeof(size_t) * move_n);
+        if (!heap_ids) { free(heap_buf); return MOB_NONE; }
+        move_ids = heap_ids;
+    }
+    for (size_t k = 0; k < move_n; ++k) {
+        move_ids[k] = buf[split_start + (int)k].agent;
+    }
+    AgentSet set;
+    set.agents = move_ids;
+    set.count = move_n;
+    MobId nid = mob_split(w, id, &set);
+    free(heap_ids);
+    free(heap_buf);
+    if (nid == MOB_NONE) return MOB_NONE;
+
+    /* Assign clean formation slots for both halves (FORM_LINE default; preserve SKIRMISH/WEDGE for specialists) */
+    int shape = FORM_LINE;
+    if (ut == UNIT_ARCHER && orig_shape == FORM_SKIRMISH) shape = FORM_SKIRMISH;
+    else if (ut == UNIT_CAVALRY && orig_shape == FORM_WEDGE) shape = FORM_WEDGE;
+    float sp = (shape == FORM_WEDGE) ? fmaxf(orig_sp, 1.00f) : orig_sp;
+    float half_front = (orig_front > 1.0f) ? fmaxf(4.5f, orig_front * 0.52f) : 0.0f;
+
+    float c1x = cx, c1y = cy, c2x = cx, c2y = cy;
+    mob_active_stats(w, id, &c1x, &c1y, NULL);
+    mob_active_stats(w, nid, &c2x, &c2y, NULL);
+
+    mob_set_doctrine(w, id, orig_doc);
+    mob_set_doctrine(w, nid, orig_doc);
+    mob_set_formation_flex(w, id, orig_flex);
+    mob_set_formation_flex(w, nid, orig_flex);
+
+    if (w->wego_phase == WEGO_DEPLOY) {
+        float S = w->px_per_meter > 0.1f ? w->px_per_meter : 18.0f;
+        float sep = hypotf(c2x - c1x, c2y - c1y);
+        if (sep < 3.5f * S) {
+            float push = 2.2f * S;
+            float dx = (mode == MOB_SPLIT_MODE_ECHELON) ? (-fx * push) : (rx * push);
+            float dy = (mode == MOB_SPLIT_MODE_ECHELON) ? (-fy * push) : (ry * push);
+            c1x -= dx; c1y -= dy;
+            c2x += dx; c2y += dy;
+        }
+        Vec2 a1 = world_clamp_formation_in_zone(w, fac, id, vec2(c1x, c1y), facing,
+                                                shape, half_front, orig_ranks, sp, 2.5f, 1.5f);
+        Vec2 a2 = world_clamp_formation_in_zone(w, fac, nid, vec2(c2x, c2y), facing,
+                                                shape, half_front, orig_ranks, sp, 2.5f, 1.5f);
+        mob_deploy_formation(w, id, a1, facing, shape, half_front, orig_ranks, sp);
+        mob_deploy_formation(w, nid, a2, facing, shape, half_front, orig_ranks, sp);
+    } else {
+        Vec2 a1 = world_clamp_formation_anchor(w, id, vec2(c1x, c1y), facing,
+                                               shape, half_front, orig_ranks, sp, 4.5f);
+        Vec2 a2 = world_clamp_formation_anchor(w, nid, vec2(c2x, c2y), facing,
+                                               shape, half_front, orig_ranks, sp, 4.5f);
+        mob_set_formation_auto(w, id, a1, facing, shape, half_front, orig_ranks, sp);
+        mob_set_formation_auto(w, nid, a2, facing, shape, half_front, orig_ranks, sp);
+    }
+
+    set_mob_reorg_cooldown(w, id);
+    set_mob_reorg_cooldown(w, nid);
+    return nid;
+}
+
+MobId mob_merge_tactical(World *w, MobId dst, MobId src, float max_dist_m) {
+    if (!mob_can_merge(w, dst, src, max_dist_m)) return MOB_NONE;
+    Mob *dm = mob_ptr(w, dst);
+    float x1 = 0.0f, y1 = 0.0f, x2 = 0.0f, y2 = 0.0f;
+    int n1 = mob_active_stats(w, dst, &x1, &y1, NULL);
+    int n2 = mob_active_stats(w, src, &x2, &y2, NULL);
+    if (n1 <= 0 || n2 <= 0) return MOB_NONE;
+
+    uint8_t fac = dm->faction;
+    uint8_t ut = dm->unit_type;
+    int doc = dm->doctrine;
+    float flex = dm->form_flex_m;
+    int shape = (dm->form_shape == FORM_SKIRMISH && ut == UNIT_ARCHER) ? FORM_SKIRMISH :
+                ((dm->form_shape == FORM_WEDGE && ut == UNIT_CAVALRY) ? FORM_WEDGE : FORM_LINE);
+    int ranks = dm->form_target_ranks > 0 ? dm->form_target_ranks : 4;
+    float sp = (shape == FORM_WEDGE) ? fmaxf(dm->form_spacing_m, 1.00f)
+                                     : (dm->form_spacing_m > 0.35f ? dm->form_spacing_m : 0.78f);
+    float facing = (dm->mode == MODE_FORMATION) ? dm->form_theta : (fac == 1 ? 0.0f : 3.14159265f);
+    float mx = (x1 * (float)n1 + x2 * (float)n2) / (float)(n1 + n2);
+    float my = (y1 * (float)n1 + y2 * (float)n2) / (float)(n1 + n2);
+
+    if (mob_merge(w, dst, src) == MOB_NONE) return MOB_NONE;
+
+    mob_set_doctrine(w, dst, doc);
+    mob_set_formation_flex(w, dst, flex);
+    if (w->wego_phase == WEGO_DEPLOY) {
+        Vec2 anc = world_clamp_formation_in_zone(w, fac, dst, vec2(mx, my), facing,
+                                                 shape, 0.0f, ranks, sp, 2.5f, 1.5f);
+        mob_deploy_formation(w, dst, anc, facing, shape, 0.0f, ranks, sp);
+    } else {
+        Vec2 anc = world_clamp_formation_anchor(w, dst, vec2(mx, my), facing,
+                                                shape, 0.0f, ranks, sp, 4.5f);
+        mob_set_formation_auto(w, dst, anc, facing, shape, 0.0f, ranks, sp);
+    }
+
+    set_mob_reorg_cooldown(w, dst);
+    return dst;
 }
 
 void mob_set_goal(World *w, MobId id, Vec2 pt) {
@@ -1502,6 +1936,10 @@ static void tick_mob_timers(World *w) {
         if (m->leader_shock_timer > 0.0f) {
             m->leader_shock_timer -= PHYSICS_DT;
             if (m->leader_shock_timer < 0.0f) m->leader_shock_timer = 0.0f;
+        }
+        if (m->reorganize_cd_s > 0.0f) {
+            m->reorganize_cd_s -= PHYSICS_DT;
+            if (m->reorganize_cd_s < 0.0f) m->reorganize_cd_s = 0.0f;
         }
         if (m->disperse && m->disperse_t > 0.0f) {
             m->disperse_t -= PHYSICS_DT;
@@ -6339,12 +6777,23 @@ static int cmd_pick_leader(World *w, int node_id) {
 
 int world_cmd_create(World *w, int parent_id, int tier, uint8_t faction,
                      MobId mob_id, int leader_agent, float relay_delay_s) {
-    if (!w || w->cmd_count >= CMD_MAX) return CMD_NONE;
-    int id = w->cmd_count++;
+    if (!w) return CMD_NONE;
+    int id = CMD_NONE;
+    for (int i = 0; i < w->cmd_count; ++i) {
+        if (!w->cmd_nodes[i].alive) {
+            id = i;
+            break;
+        }
+    }
+    if (id == CMD_NONE) {
+        if (w->cmd_count >= CMD_MAX) return CMD_NONE;
+        id = w->cmd_count++;
+    }
     CommandNode *cn = &w->cmd_nodes[id];
     memset(cn, 0, sizeof(*cn));
     cn->alive = 1;
-    cn->parent_id = (parent_id >= 0 && parent_id < id) ? parent_id : CMD_NONE;
+    cn->parent_id = (parent_id >= 0 && parent_id < w->cmd_count && parent_id != id &&
+                     w->cmd_nodes[parent_id].alive) ? parent_id : CMD_NONE;
     cn->tier = tier;
     cn->faction = faction;
     cn->mob_id = mob_id;
