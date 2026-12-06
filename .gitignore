@@ -37,3 +37,12 @@ examples/
 
 analysis.txt
 gmon.out
+
+# Data files
+*.csv
+
+# Training data
+gen_*.h
+
+# Environment files
+.venv/
