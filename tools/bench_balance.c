@@ -842,7 +842,7 @@ int main(int argc, char **argv) {
                     doc_durs[ri][doc_dur_n[ri]++] = r->duration_s;
                 }
             }
-            char cell[16];
+            char cell[40];
             snprintf(cell, sizeof(cell), "%2d/%2d/%2d", w_cnt, l_cnt, t_cnt);
             printf(" | %-10s", cell);
         }
@@ -941,7 +941,7 @@ int main(int argc, char **argv) {
                 rrem += (double)r->rem_blue;
                 runeng += (double)r->unengaged_s;
             }
-            char cell[16];
+            char cell[40];
             snprintf(cell, sizeof(cell), "%2d/%2d/%2d", wc, lc, tc);
             printf(" | %-10s", cell);
         }
@@ -1063,7 +1063,7 @@ int main(int argc, char **argv) {
                 else { tc++; rt++; }
                 runeng += (double)r->unengaged_s;
             }
-            char cell[16];
+            char cell[40];
             snprintf(cell, sizeof(cell), "%2d/%2d/%2d", wc, lc, tc);
             printf(" | %-10s", cell);
         }

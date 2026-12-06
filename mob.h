@@ -219,10 +219,16 @@ void     mob_set_retreat(World *world, MobId id, Vec2 pt);
 void     mob_set_formation(World *world, MobId id, Vec2 anchor, float facing_rad, int cols, float spacing_m);
 void     mob_set_formation_auto(World *world, MobId id, Vec2 anchor, float facing_rad,
                                 int shape, float frontage_m, int target_ranks, float spacing_m);
+void     mob_snap_formation(World *world, MobId id);
+void     mob_deploy_formation(World *world, MobId id, Vec2 anchor, float facing_rad,
+                              int shape, float frontage_m, int target_ranks, float spacing_m);
+int      mob_formation_info(const World *world, MobId id, Vec2 *anchor, float *facing_rad,
+                            int *shape, float *frontage_m, int *target_ranks, float *spacing_m);
 void     mob_set_formation_shape(World *world, MobId id, int shape, int anchor_agent, float offset_m);
 int      mob_formation_shape(const World *world, MobId id);
 void     mob_set_formation_flex(World *world, MobId id, float max_yield_m);
 void     mob_set_tactical_ai(World *world, MobId id, int ai_mode);
+int      mob_tactical_ai(const World *world, MobId id);
 void     mob_set_doctrine(World *world, MobId id, int doctrine);
 int      mob_doctrine(const World *world, MobId id);
 uint32_t mob_rotation_count(const World *world, MobId id);
@@ -252,6 +258,10 @@ int      world_cmd_create(World *world, int parent_id, int tier, uint8_t faction
                           MobId mob_id, int leader_agent, float relay_delay_s);
 int      world_cmd_build_hierarchy(World *world, uint8_t faction, const MobId *mobs, int mob_count,
                                    int group_by, int squad_size, float hop_delay_s);
+void     world_cmd_clear_faction(World *world, uint8_t faction);
+int      world_cmd_find_mob(const World *world, MobId mob_id);
+float    world_cmd_node_relay_delay(const World *world, int node_id);
+int      world_cmd_faction_count(const World *world, uint8_t faction);
 void     world_cmd_issue_order(World *world, int node_id, Vec2 anchor, float facing_rad,
                                int shape, float frontage_m, int target_ranks,
                                float spacing_m, int doctrine);
@@ -266,6 +276,9 @@ uint32_t world_cmd_leader_losses(const World *world, int node_id);
 #define WEGO_PLAN_BLUE 1
 #define WEGO_PLAN_RED  2
 #define WEGO_RESOLVE   3
+#define WEGO_DEPLOY    4
+
+void  world_deploy_zone(const World *world, uint8_t faction, Region *out);
 
 typedef struct {
     int active;

@@ -88,8 +88,8 @@ static void usage(void) {
             "  Wheel / - =: zoom to cursor   WASD / Middle-Drag / Alt+Drag: pan   R/Home: fit map   F: focus unit\n"
             "  Left-Click / Box-Drag / 1-8: select friendly units (Shift: multi-select)   Tab: next unordered unit\n"
             "  Right-Click: move / attack enemy   Right-Drag: deploy formation front line\n"
-            "  Backspace/Esc: cancel order   Q: formation   E: doctrine   X: delay   Enter: commit turn   V: WEGO/Live\n"
-            "  Space: pause   [ ]: speed   F5: restart battle   F1: debug\n");
+            "  Backspace/Esc: cancel order   Q: formation   E: doctrine   T: ranks (deploy)   X: delay   Y: auto-deploy\n"
+            "  Enter: start battle / commit turn   V: WEGO/Live   Space: pause   [ ]: speed   F5: restart   F1: debug\n");
 }
 
 typedef struct {
@@ -855,6 +855,120 @@ static void draw_ghost_formation_sdl(SDL_Renderer *r, Camera *cam,
     render_segment(r, cam, ax, ay, ax - fx * 6.0f - rx * 4.5f, ay - fy * 6.0f - ry * 4.5f);
 }
 
+static Vec2 clamp_to_deploy_zone(const World *w, uint8_t fac, float x, float y) {
+    Region z;
+    world_deploy_zone(w, fac, &z);
+    float pad = 14.0f;
+    float x0 = z.x + pad, x1 = z.x + z.w - pad;
+    float y0 = z.y + pad, y1 = z.y + z.h - pad;
+    if (x < x0) x = x0;
+    if (x > x1) x = x1;
+    if (y < y0) y = y0;
+    if (y > y1) y = y1;
+    return vec2(x, y);
+}
+
+static void deploy_reslot_selected(World *w, const MobSel *sel, uint8_t fac,
+                                   int shape, int ranks, int drill) {
+    if (!w || !sel || sel->count <= 0) return;
+    float def_face = (fac == 1) ? 0.0f : 3.14159265f;
+    for (int si = 0; si < sel->count; ++si) {
+        MobId mid = sel->ids[si];
+        Vec2 anchor = vec2(0.0f, 0.0f);
+        float facing = def_face;
+        float frontage_m = 0.0f;
+        int cur_shape = shape, cur_ranks = ranks;
+        float cur_sp = 0.80f;
+        if (!mob_formation_info(w, mid, &anchor, &facing, &cur_shape, &frontage_m, &cur_ranks, &cur_sp)) {
+            float cx = 0.0f, cy = 0.0f;
+            if (mob_centroid_info(w, mid, &cx, &cy, NULL, NULL) <= 0) continue;
+            anchor = vec2(cx, cy);
+        }
+        anchor = clamp_to_deploy_zone(w, fac, anchor.x, anchor.y);
+        float sp = (shape == FORM_WEDGE) ? 1.00f : 0.80f;
+        mob_set_doctrine(w, mid, drill);
+        mob_set_formation_flex(w, mid, (drill == DRILL_ELASTIC_HOLD) ? 5.0f : 0.0f);
+        mob_deploy_formation(w, mid, anchor, facing, shape, frontage_m, ranks, sp);
+    }
+}
+
+static void enter_wego_deploy(World *w, int *paused, int *wego_turn, int *wego_steps_left,
+                              int wego_ai_vs_ai, GeneralStyle b_style, GeneralStyle r_style) {
+    *paused = 1;
+    *wego_turn = 0;
+    *wego_steps_left = 0;
+    world_wego_clear_orders(w, 0);
+    world_wego_set_phase(w, WEGO_DEPLOY, 0, 0);
+    world_wego_ai_deploy(w, 2, r_style);
+    if (wego_ai_vs_ai) {
+        world_wego_ai_deploy(w, 1, b_style);
+    } else {
+        world_wego_ai_build_hierarchy(w, 1, b_style);
+    }
+}
+
+static void handle_wego_commit_action(World *w, MobSel *sel,
+                                      int *paused, float *accumulator,
+                                      int *wego_turn, int *wego_steps_left,
+                                      int wego_ai_vs_ai, int wego_hotseat,
+                                      GeneralStyle b_style, GeneralStyle r_style,
+                                      int *turn_start_bd, int *turn_start_rd) {
+    int wph = world_wego_phase(w);
+    if (wph == WEGO_DEPLOY) {
+        if (world_cmd_faction_count(w, 1) == 0) world_wego_ai_build_hierarchy(w, 1, b_style);
+        if (world_cmd_faction_count(w, 2) == 0) world_wego_ai_build_hierarchy(w, 2, r_style);
+        *wego_turn = 1;
+        if (wego_ai_vs_ai) {
+            int a1, r1, a2, r2;
+            world_faction_stats(w, 1, &a1, &r1, turn_start_bd);
+            world_faction_stats(w, 2, &a2, &r2, turn_start_rd);
+            world_wego_clear_orders(w, 0);
+            world_wego_ai_plan(w, 1, b_style, 0.25f);
+            world_wego_ai_plan(w, 2, r_style, 0.25f);
+            world_wego_commit(w);
+            *wego_steps_left = 400;
+            world_wego_set_phase(w, WEGO_RESOLVE, *wego_turn, *wego_steps_left);
+            *paused = 0;
+            *accumulator = 0.0f;
+        } else {
+            world_wego_clear_orders(w, 0);
+            world_wego_set_phase(w, WEGO_PLAN_BLUE, *wego_turn, 0);
+            *paused = 1;
+            *accumulator = 0.0f;
+        }
+        return;
+    }
+    if (wego_ai_vs_ai && (wph == WEGO_PLAN_BLUE || wph == WEGO_PLAN_RED)) {
+        int a1, r1, a2, r2;
+        world_faction_stats(w, 1, &a1, &r1, turn_start_bd);
+        world_faction_stats(w, 2, &a2, &r2, turn_start_rd);
+        world_wego_clear_orders(w, 0);
+        world_wego_ai_plan(w, 1, b_style, 0.25f);
+        world_wego_ai_plan(w, 2, r_style, 0.25f);
+        world_wego_commit(w);
+        *wego_steps_left = 400;
+        world_wego_set_phase(w, WEGO_RESOLVE, *wego_turn, *wego_steps_left);
+        *paused = 0;
+        *accumulator = 0.0f;
+    } else if (wph == WEGO_PLAN_BLUE && wego_hotseat) {
+        world_wego_set_phase(w, WEGO_PLAN_RED, *wego_turn, 0);
+        mobsel_clear(sel);
+    } else if (wph == WEGO_PLAN_BLUE || wph == WEGO_PLAN_RED) {
+        int a1, r1, a2, r2;
+        world_faction_stats(w, 1, &a1, &r1, turn_start_bd);
+        world_faction_stats(w, 2, &a2, &r2, turn_start_rd);
+        if (!wego_hotseat && wph == WEGO_PLAN_BLUE) {
+            world_wego_clear_orders(w, 2);
+            world_wego_ai_plan(w, 2, r_style, 0.25f);
+        }
+        world_wego_commit(w);
+        *wego_steps_left = 400;
+        world_wego_set_phase(w, WEGO_RESOLVE, *wego_turn, *wego_steps_left);
+        *paused = 0;
+        *accumulator = 0.0f;
+    }
+}
+
 int main(int argc, char **argv) {
     Cli cli;
     if (!parse_cli(argc, argv, &cli)) return argc > 1 ? 1 : 0;
@@ -910,6 +1024,7 @@ int main(int argc, char **argv) {
     int wego_steps_left = 0;
     int wego_shape = FORM_LINE;
     int wego_drill = DRILL_YIELD;
+    int wego_ranks = 4;
     int wego_delay_idx = 0;
     GeneralStyle wego_blue_style = GEN_TACTICIAN;
     GeneralStyle wego_red_style  = GEN_AGGRESSIVE;
@@ -982,8 +1097,8 @@ int main(int argc, char **argv) {
         if (n0 > 0) mobsel_set_one(&sel, init_cards[0].id);
     }
     if (wego_mode) {
-        paused = 1;
-        world_wego_set_phase(world, WEGO_PLAN_BLUE, wego_turn, 0);
+        enter_wego_deploy(world, &paused, &wego_turn, &wego_steps_left,
+                          wego_ai_vs_ai, wego_blue_style, wego_red_style);
     }
 
     const char *log_path = getenv("SWARM_LOG");
@@ -1050,7 +1165,8 @@ int main(int argc, char **argv) {
                     } else if (event.button.button == SDL_BUTTON_RIGHT) {
                         if (my < UI_TOP_H || my >= win_h - UI_BOT_H) break;
                         int wph = world_wego_phase(world);
-                        if (sel.count > 0 && (!wego_mode || wph == WEGO_PLAN_BLUE || wph == WEGO_PLAN_RED)) {
+                        if (sel.count > 0 &&
+                            (!wego_mode || wph == WEGO_DEPLOY || wph == WEGO_PLAN_BLUE || wph == WEGO_PLAN_RED)) {
                             rdragging = 1;
                             rdrag_x0 = rdrag_x1 = (float)mx;
                             rdrag_y0 = rdrag_y1 = (float)my;
@@ -1095,27 +1211,48 @@ int main(int argc, char **argv) {
                                 }
                             }
                             if (wego_mode && !wego_ai_vs_ai) {
-                                if (ui_in_sdl_rect(mx, my, L.btn_q)) wego_shape = (wego_shape + 1) % 5;
-                                if (ui_in_sdl_rect(mx, my, L.btn_e)) wego_drill = (wego_drill + 1) % 6;
-                                if (ui_in_sdl_rect(mx, my, L.btn_x)) wego_delay_idx = (wego_delay_idx + 1) % 3;
+                                if (ui_in_sdl_rect(mx, my, L.btn_q)) {
+                                    wego_shape = (wego_shape + 1) % 5;
+                                    if (wph == WEGO_DEPLOY) deploy_reslot_selected(world, &sel, active_fac, wego_shape, wego_ranks, wego_drill);
+                                }
+                                if (ui_in_sdl_rect(mx, my, L.btn_e)) {
+                                    wego_drill = (wego_drill + 1) % 6;
+                                    if (wph == WEGO_DEPLOY) deploy_reslot_selected(world, &sel, active_fac, wego_shape, wego_ranks, wego_drill);
+                                }
+                                if (ui_in_sdl_rect(mx, my, L.btn_x)) {
+                                    if (wph == WEGO_DEPLOY) {
+                                        wego_ranks = (wego_ranks >= 6) ? 2 : (wego_ranks + 1);
+                                        deploy_reslot_selected(world, &sel, active_fac, wego_shape, wego_ranks, wego_drill);
+                                    } else {
+                                        wego_delay_idx = (wego_delay_idx + 1) % 3;
+                                    }
+                                }
                                 if (ui_in_sdl_rect(mx, my, L.btn_k)) {
                                     wego_red_style = (GeneralStyle)(((int)wego_red_style + 1) % 3);
+                                    if (wph == WEGO_DEPLOY) world_wego_ai_deploy(world, 2, wego_red_style);
                                 }
                             } else if (wego_mode && wego_ai_vs_ai) {
                                 if (ui_in_sdl_rect(mx, my, L.btn_n)) wego_auto_advance = !wego_auto_advance;
                                 if (ui_in_sdl_rect(mx, my, L.btn_ai_j)) {
                                     wego_blue_style = (GeneralStyle)(((int)wego_blue_style + 1) % 3);
+                                    if (wph == WEGO_DEPLOY) world_wego_ai_deploy(world, 1, wego_blue_style);
                                 }
                                 if (ui_in_sdl_rect(mx, my, L.btn_ai_k)) {
                                     wego_red_style = (GeneralStyle)(((int)wego_red_style + 1) % 3);
+                                    if (wph == WEGO_DEPLOY) world_wego_ai_deploy(world, 2, wego_red_style);
                                 }
                             }
                             if (ui_in_sdl_rect(mx, my, L.btn_mode)) {
                                 wego_mode = !wego_mode;
                                 if (wego_mode) {
-                                    paused = 1; wego_turn = 1; wego_steps_left = 0;
-                                    world_wego_clear_orders(world, 0);
-                                    world_wego_set_phase(world, WEGO_PLAN_BLUE, wego_turn, 0);
+                                    if (sim_step == 0) {
+                                        enter_wego_deploy(world, &paused, &wego_turn, &wego_steps_left,
+                                                          wego_ai_vs_ai, wego_blue_style, wego_red_style);
+                                    } else {
+                                        paused = 1; wego_turn = 1; wego_steps_left = 0;
+                                        world_wego_clear_orders(world, 0);
+                                        world_wego_set_phase(world, WEGO_PLAN_BLUE, wego_turn, 0);
+                                    }
                                 } else {
                                     world_wego_clear_orders(world, 0);
                                     world_wego_set_phase(world, WEGO_OFF, 0, 0);
@@ -1124,37 +1261,19 @@ int main(int argc, char **argv) {
                             }
                             if (wego_mode && ui_in_sdl_rect(mx, my, L.btn_aivai)) {
                                 wego_ai_vs_ai = !wego_ai_vs_ai;
-                                if (wego_ai_vs_ai) wego_hotseat = 0;
+                                if (wego_ai_vs_ai) {
+                                    wego_hotseat = 0;
+                                    if (world_wego_phase(world) == WEGO_DEPLOY) {
+                                        world_wego_ai_deploy(world, 1, wego_blue_style);
+                                    }
+                                }
                             }
                             if (wego_mode && ui_in_sdl_rect(mx, my, L.btn_commit)) {
-                                int wph2 = world_wego_phase(world);
-                                if (wego_ai_vs_ai && (wph2 == WEGO_PLAN_BLUE || wph2 == WEGO_PLAN_RED)) {
-                                    int a1, r1, a2, r2;
-                                    world_faction_stats(world, 1, &a1, &r1, &turn_start_bd);
-                                    world_faction_stats(world, 2, &a2, &r2, &turn_start_rd);
-                                    world_wego_clear_orders(world, 0);
-                                    world_wego_ai_plan(world, 1, wego_blue_style, 0.25f);
-                                    world_wego_ai_plan(world, 2, wego_red_style, 0.25f);
-                                    world_wego_commit(world);
-                                    wego_steps_left = 400;
-                                    world_wego_set_phase(world, WEGO_RESOLVE, wego_turn, wego_steps_left);
-                                    paused = 0; accumulator = 0.0f;
-                                } else if (wph2 == WEGO_PLAN_BLUE && wego_hotseat) {
-                                    world_wego_set_phase(world, WEGO_PLAN_RED, wego_turn, 0);
-                                    mobsel_clear(&sel);
-                                } else if (wph2 == WEGO_PLAN_BLUE || wph2 == WEGO_PLAN_RED) {
-                                    int a1, r1, a2, r2;
-                                    world_faction_stats(world, 1, &a1, &r1, &turn_start_bd);
-                                    world_faction_stats(world, 2, &a2, &r2, &turn_start_rd);
-                                    if (!wego_hotseat && wph2 == WEGO_PLAN_BLUE) {
-                                        world_wego_clear_orders(world, 2);
-                                        world_wego_ai_plan(world, 2, wego_red_style, 0.25f);
-                                    }
-                                    world_wego_commit(world);
-                                    wego_steps_left = 400;
-                                    world_wego_set_phase(world, WEGO_RESOLVE, wego_turn, wego_steps_left);
-                                    paused = 0; accumulator = 0.0f;
-                                }
+                                handle_wego_commit_action(world, &sel, &paused, &accumulator,
+                                                          &wego_turn, &wego_steps_left,
+                                                          wego_ai_vs_ai, wego_hotseat,
+                                                          wego_blue_style, wego_red_style,
+                                                          &turn_start_bd, &turn_start_rd);
                             }
                         } else {
                             dragging = 1;
@@ -1203,7 +1322,55 @@ int main(int argc, char **argv) {
                         float S = world_px_per_meter(world);
                         if (S < 1.0f) S = 11.0f;
 
-                        if (sel.count > 0 && (!wego_mode || wph == WEGO_PLAN_BLUE || wph == WEGO_PLAN_RED)) {
+                        if (sel.count > 0 && wego_mode && wph == WEGO_DEPLOY) {
+                            /* Pre-battle WEGO_DEPLOY: reposition & snap cleanly inside friendly deployment zone */
+                            if (sdist < 14.0f) {
+                                Vec2 dst_c = clamp_to_deploy_zone(world, active_fac, x0, y0);
+                                float gcx = 0.0f, gcy = 0.0f;
+                                int gn = 0;
+                                for (int si = 0; si < sel.count; ++si) {
+                                    float ux = 0.0f, uy = 0.0f;
+                                    if (mob_centroid_info(world, sel.ids[si], &ux, &uy, NULL, NULL) > 0) {
+                                        gcx += ux; gcy += uy; gn++;
+                                    }
+                                }
+                                if (gn > 0) { gcx /= (float)gn; gcy /= (float)gn; }
+                                float def_face = (active_fac == 1) ? 0.0f : 3.14159265f;
+                                for (int si = 0; si < sel.count; ++si) {
+                                    MobId mid = sel.ids[si];
+                                    float ux = 0.0f, uy = 0.0f;
+                                    if (mob_centroid_info(world, mid, &ux, &uy, NULL, NULL) <= 0) continue;
+                                    float ox = sel.count > 1 ? (ux - gcx) * 0.75f : 0.0f;
+                                    float oy = sel.count > 1 ? (uy - gcy) * 0.75f : 0.0f;
+                                    Vec2 anc = clamp_to_deploy_zone(world, active_fac, dst_c.x + ox, dst_c.y + oy);
+                                    float sp = (wego_shape == FORM_WEDGE) ? 1.00f : 0.80f;
+                                    mob_set_doctrine(world, mid, wego_drill);
+                                    mob_set_formation_flex(world, mid, (wego_drill == DRILL_ELASTIC_HOLD) ? 5.0f : 0.0f);
+                                    mob_deploy_formation(world, mid, anc, def_face, wego_shape, 0.0f, wego_ranks, sp);
+                                }
+                            } else {
+                                Vec2 p0 = clamp_to_deploy_zone(world, active_fac, x0, y0);
+                                Vec2 p1 = clamp_to_deploy_zone(world, active_fac, x1, y1);
+                                float dx = p1.x - p0.x;
+                                float dy = p1.y - p0.y;
+                                float total_len = sqrtf(dx * dx + dy * dy);
+                                float facing = (total_len > 2.0f) ? (atan2f(dy, dx) - 1.57079632f)
+                                                                  : (active_fac == 1 ? 0.0f : 3.14159265f);
+                                int k = sel.count;
+                                for (int si = 0; si < k; ++si) {
+                                    MobId mid = sel.ids[si];
+                                    float frac = ((float)si + 0.5f) / (float)k;
+                                    Vec2 anchor = clamp_to_deploy_zone(world, active_fac, p0.x + dx * frac, p0.y + dy * frac);
+                                    float slot_m = (total_len / (float)k) / S;
+                                    if (slot_m < 4.0f) slot_m = 4.0f;
+                                    if (slot_m > 28.0f) slot_m = 28.0f;
+                                    float sp = (wego_shape == FORM_WEDGE) ? 1.00f : 0.80f;
+                                    mob_set_doctrine(world, mid, wego_drill);
+                                    mob_set_formation_flex(world, mid, (wego_drill == DRILL_ELASTIC_HOLD) ? 5.0f : 0.0f);
+                                    mob_deploy_formation(world, mid, anchor, facing, wego_shape, slot_m, wego_ranks, sp);
+                                }
+                            }
+                        } else if (sel.count > 0 && (!wego_mode || wph == WEGO_PLAN_BLUE || wph == WEGO_PLAN_RED)) {
                             if (sdist < 14.0f) {
                                 /* Quick Right-Click: attack enemy mob if clicked, else move & auto-face */
                                 MobId target_enemy = pick_mob_at(world, world_camera, event.button.x, event.button.y, enemy_fac);
@@ -1244,7 +1411,7 @@ int main(int argc, char **argv) {
                                         o.anchor = vec2(dst_x, dst_y);
                                         o.facing_rad = facing;
                                         o.frontage_m = 0.0f;
-                                        o.target_ranks = 4;
+                                        o.target_ranks = wego_ranks;
                                         o.spacing_m = 0.85f;
                                         o.shape = wego_shape;
                                         o.doctrine = is_attack ? DRILL_PUSH : wego_drill;
@@ -1278,7 +1445,7 @@ int main(int argc, char **argv) {
                                         o.anchor = anchor;
                                         o.facing_rad = facing;
                                         o.frontage_m = slot_m;
-                                        o.target_ranks = 4;
+                                        o.target_ranks = wego_ranks;
                                         o.spacing_m = 0.85f;
                                         o.shape = wego_shape;
                                         o.doctrine = wego_drill;
@@ -1377,9 +1544,8 @@ int main(int argc, char **argv) {
                     wego_turn = 1;
                     wego_steps_left = 0;
                     if (wego_mode) {
-                        paused = 1;
-                        world_wego_clear_orders(world, 0);
-                        world_wego_set_phase(world, WEGO_PLAN_BLUE, wego_turn, 0);
+                        enter_wego_deploy(world, &paused, &wego_turn, &wego_steps_left,
+                                          wego_ai_vs_ai, wego_blue_style, wego_red_style);
                     }
                     camera_fit_world(world_camera, win_w, win_h, UI_TOP_H, UI_BOT_H);
                 } else {
@@ -1461,11 +1627,16 @@ int main(int argc, char **argv) {
         if (curr_keys[SDL_SCANCODE_V] && !prev_keys[SDL_SCANCODE_V]) {
             wego_mode = !wego_mode;
             if (wego_mode) {
-                paused = 1;
-                wego_turn = 1;
-                wego_steps_left = 0;
-                world_wego_clear_orders(world, 0);
-                world_wego_set_phase(world, WEGO_PLAN_BLUE, wego_turn, 0);
+                if (sim_step == 0) {
+                    enter_wego_deploy(world, &paused, &wego_turn, &wego_steps_left,
+                                      wego_ai_vs_ai, wego_blue_style, wego_red_style);
+                } else {
+                    paused = 1;
+                    wego_turn = 1;
+                    wego_steps_left = 0;
+                    world_wego_clear_orders(world, 0);
+                    world_wego_set_phase(world, WEGO_PLAN_BLUE, wego_turn, 0);
+                }
             } else {
                 world_wego_clear_orders(world, 0);
                 world_wego_set_phase(world, WEGO_OFF, 0, 0);
@@ -1473,57 +1644,61 @@ int main(int argc, char **argv) {
             }
         }
         if (wego_mode) {
+            int wph_k = world_wego_phase(world);
             if (curr_keys[SDL_SCANCODE_H] && !prev_keys[SDL_SCANCODE_H]) {
                 wego_hotseat = !wego_hotseat;
                 if (wego_hotseat) wego_ai_vs_ai = 0;
             }
             if (curr_keys[SDL_SCANCODE_B] && !prev_keys[SDL_SCANCODE_B]) {
                 wego_ai_vs_ai = !wego_ai_vs_ai;
-                if (wego_ai_vs_ai) wego_hotseat = 0;
+                if (wego_ai_vs_ai) {
+                    wego_hotseat = 0;
+                    if (wph_k == WEGO_DEPLOY) world_wego_ai_deploy(world, 1, wego_blue_style);
+                }
             }
             if (curr_keys[SDL_SCANCODE_N] && !prev_keys[SDL_SCANCODE_N]) {
                 wego_auto_advance = !wego_auto_advance;
             }
             if (curr_keys[SDL_SCANCODE_J] && !prev_keys[SDL_SCANCODE_J]) {
                 wego_blue_style = (GeneralStyle)(((int)wego_blue_style + 1) % 3);
+                if (wph_k == WEGO_DEPLOY) {
+                    if (wego_ai_vs_ai) world_wego_ai_deploy(world, 1, wego_blue_style);
+                    else               world_wego_ai_build_hierarchy(world, 1, wego_blue_style);
+                }
             }
             if (curr_keys[SDL_SCANCODE_K] && !prev_keys[SDL_SCANCODE_K]) {
                 wego_red_style = (GeneralStyle)(((int)wego_red_style + 1) % 3);
+                if (wph_k == WEGO_DEPLOY) world_wego_ai_deploy(world, 2, wego_red_style);
             }
-            if (curr_keys[SDL_SCANCODE_Q] && !prev_keys[SDL_SCANCODE_Q]) wego_shape = (wego_shape + 1) % 5;
-            if (curr_keys[SDL_SCANCODE_E] && !prev_keys[SDL_SCANCODE_E]) wego_drill = (wego_drill + 1) % 6;
+            if (curr_keys[SDL_SCANCODE_Q] && !prev_keys[SDL_SCANCODE_Q]) {
+                wego_shape = (wego_shape + 1) % 5;
+                if (wph_k == WEGO_DEPLOY && !wego_ai_vs_ai) {
+                    deploy_reslot_selected(world, &sel, active_fac, wego_shape, wego_ranks, wego_drill);
+                }
+            }
+            if (curr_keys[SDL_SCANCODE_E] && !prev_keys[SDL_SCANCODE_E]) {
+                wego_drill = (wego_drill + 1) % 6;
+                if (wph_k == WEGO_DEPLOY && !wego_ai_vs_ai) {
+                    deploy_reslot_selected(world, &sel, active_fac, wego_shape, wego_ranks, wego_drill);
+                }
+            }
+            if (curr_keys[SDL_SCANCODE_T] && !prev_keys[SDL_SCANCODE_T]) {
+                wego_ranks = (wego_ranks >= 6) ? 2 : (wego_ranks + 1);
+                if (wph_k == WEGO_DEPLOY && !wego_ai_vs_ai) {
+                    deploy_reslot_selected(world, &sel, active_fac, wego_shape, wego_ranks, wego_drill);
+                }
+            }
+            if (curr_keys[SDL_SCANCODE_Y] && !prev_keys[SDL_SCANCODE_Y] && wph_k == WEGO_DEPLOY) {
+                GeneralStyle st = (active_fac == 1) ? wego_blue_style : wego_red_style;
+                world_wego_ai_deploy(world, active_fac, st);
+            }
             if (curr_keys[SDL_SCANCODE_X] && !prev_keys[SDL_SCANCODE_X]) wego_delay_idx = (wego_delay_idx + 1) % 3;
             if (curr_keys[SDL_SCANCODE_RETURN] && !prev_keys[SDL_SCANCODE_RETURN]) {
-                int wph = world_wego_phase(world);
-                if (wego_ai_vs_ai && (wph == WEGO_PLAN_BLUE || wph == WEGO_PLAN_RED)) {
-                    int a1, r1, a2, r2;
-                    world_faction_stats(world, 1, &a1, &r1, &turn_start_bd);
-                    world_faction_stats(world, 2, &a2, &r2, &turn_start_rd);
-                    world_wego_clear_orders(world, 0);
-                    world_wego_ai_plan(world, 1, wego_blue_style, 0.25f);
-                    world_wego_ai_plan(world, 2, wego_red_style, 0.25f);
-                    world_wego_commit(world);
-                    wego_steps_left = 400; /* 4.0 s simultaneous resolution */
-                    world_wego_set_phase(world, WEGO_RESOLVE, wego_turn, wego_steps_left);
-                    paused = 0;
-                    accumulator = 0.0f;
-                } else if (wph == WEGO_PLAN_BLUE && wego_hotseat) {
-                    world_wego_set_phase(world, WEGO_PLAN_RED, wego_turn, 0);
-                    mobsel_clear(&sel);
-                } else if (wph == WEGO_PLAN_BLUE || wph == WEGO_PLAN_RED) {
-                    int a1, r1, a2, r2;
-                    world_faction_stats(world, 1, &a1, &r1, &turn_start_bd);
-                    world_faction_stats(world, 2, &a2, &r2, &turn_start_rd);
-                    if (!wego_hotseat && wph == WEGO_PLAN_BLUE) {
-                        world_wego_clear_orders(world, 2);
-                        world_wego_ai_plan(world, 2, wego_red_style, 0.25f);
-                    }
-                    world_wego_commit(world);
-                    wego_steps_left = 400; /* 4.0 s simultaneous resolution */
-                    world_wego_set_phase(world, WEGO_RESOLVE, wego_turn, wego_steps_left);
-                    paused = 0;
-                    accumulator = 0.0f;
-                }
+                handle_wego_commit_action(world, &sel, &paused, &accumulator,
+                                          &wego_turn, &wego_steps_left,
+                                          wego_ai_vs_ai, wego_hotseat,
+                                          wego_blue_style, wego_red_style,
+                                          &turn_start_bd, &turn_start_rd);
             }
         }
 
@@ -1776,41 +1951,52 @@ int main(int argc, char **argv) {
         const char *shapes[] = {"LINE", "WEDGE", "RING", "SQUARE", "SKIRMISH"};
         const char *drills[] = {"NONE", "ROTATE", "BRACE", "PUSH", "SKIRMISH", "YIELD"};
         if (rdragging && sel.count > 0) {
+            int wph_rd = world_wego_phase(world);
+            int is_deploy_drag = (wego_mode && wph_rd == WEGO_DEPLOY);
             float sdx = rdrag_x1 - rdrag_x0, sdy = rdrag_y1 - rdrag_y0;
             float sdist = sqrtf(sdx * sdx + sdy * sdy);
             float x0 = screen_to_world_x(world_camera, rdrag_x0);
             float y0 = screen_to_world_y(world_camera, rdrag_y0);
             float x1 = screen_to_world_x(world_camera, rdrag_x1);
             float y1 = screen_to_world_y(world_camera, rdrag_y1);
+            if (is_deploy_drag) {
+                Vec2 c0 = clamp_to_deploy_zone(world, active_fac, x0, y0);
+                Vec2 c1 = clamp_to_deploy_zone(world, active_fac, x1, y1);
+                x0 = c0.x; y0 = c0.y; x1 = c1.x; y1 = c1.y;
+            }
             float S = world_px_per_meter(world);
             if (S < 1.0f) S = 11.0f;
-            float cur_delay = wego_delays[wego_delay_idx];
+            float cur_delay = is_deploy_drag ? 0.0f : wego_delays[wego_delay_idx];
 
             char drag_lbl[96];
             float max_eta = 0.0f;
             if (sdist < 14.0f) {
-                MobId target_enemy = pick_mob_at(world, world_camera, (int)rdrag_x1, (int)rdrag_y1, enemy_fac);
+                MobId target_enemy = is_deploy_drag ? MOB_NONE : pick_mob_at(world, world_camera, (int)rdrag_x1, (int)rdrag_y1, enemy_fac);
                 float tx = x0, ty = y0;
                 int is_atk = (target_enemy != MOB_NONE &&
                               mob_centroid_info(world, target_enemy, &tx, &ty, NULL, NULL) > 0);
                 int eff_drill = is_atk ? DRILL_PUSH : wego_drill;
-                uint8_t cr = is_atk ? 255 : 110;
-                uint8_t cg = is_atk ? 96  : 215;
-                uint8_t cb = is_atk ? 96  : 255;
+                uint8_t cr = is_atk ? 255 : (is_deploy_drag ? 128 : 110);
+                uint8_t cg = is_atk ? 96  : (is_deploy_drag ? 236 : 215);
+                uint8_t cb = is_atk ? 96  : (is_deploy_drag ? 176 : 255);
                 for (int si = 0; si < sel.count; ++si) {
                     float ux = 0.0f, uy = 0.0f;
                     if (mob_centroid_info(world, sel.ids[si], &ux, &uy, NULL, NULL) <= 0) continue;
-                    float facing = atan2f(ty - uy, tx - ux);
+                    float facing = is_deploy_drag ? (active_fac == 1 ? 0.0f : 3.14159265f) : atan2f(ty - uy, tx - ux);
                     float v_eff = 0.0f;
-                    float reach = mob_estimate_turn_reach_px(world, sel.ids[si], CMD_NONE,
+                    float reach = is_deploy_drag ? 0.0f : mob_estimate_turn_reach_px(world, sel.ids[si], CMD_NONE,
                                                              wego_shape, eff_drill, cur_delay, &v_eff);
                     float dist = hypotf(tx - ux, ty - uy);
-                    float eta = estimate_order_eta_turns(dist, reach, v_eff, cur_delay);
+                    float eta = is_deploy_drag ? 0.0f : estimate_order_eta_turns(dist, reach, v_eff, cur_delay);
                     if (eta > max_eta) max_eta = eta;
                     draw_ghost_formation_sdl(renderer, world_camera, ux, uy, vec2(tx, ty), facing,
-                                             wego_shape, 7.0f, 4, S, reach, cr, cg, cb);
+                                             wego_shape, 7.0f, wego_ranks, S, reach, cr, cg, cb);
                 }
-                if (is_atk) {
+                if (is_deploy_drag) {
+                    snprintf(drag_lbl, sizeof(drag_lbl), "DEPLOY %d UNIT%s | %s | %s | %dr",
+                             sel.count, sel.count == 1 ? "" : "S",
+                             shapes[wego_shape], drills[wego_drill], wego_ranks);
+                } else if (is_atk) {
                     render_ring_sdl(renderer, world_camera, tx, ty, 18.0f, 2.2f, 255, 86, 86);
                     snprintf(drag_lbl, sizeof(drag_lbl), "ATTACK TARGET | PUSH | %.1ft | +%.1fs",
                              max_eta, cur_delay);
@@ -1827,25 +2013,30 @@ int main(int argc, char **argv) {
                 float slot_m = (total_len / (float)k) / S;
                 if (slot_m < 4.0f) slot_m = 4.0f;
                 if (slot_m > 28.0f) slot_m = 28.0f;
-                uint8_t cr = (active_fac == 2) ? 255 : 105;
-                uint8_t cg = (active_fac == 2) ? 130 : 210;
-                uint8_t cb = (active_fac == 2) ? 120 : 255;
+                uint8_t cr = is_deploy_drag ? 128 : ((active_fac == 2) ? 255 : 105);
+                uint8_t cg = is_deploy_drag ? 236 : ((active_fac == 2) ? 130 : 210);
+                uint8_t cb = is_deploy_drag ? 176 : ((active_fac == 2) ? 120 : 255);
                 for (int si = 0; si < k; ++si) {
                     float ux = 0.0f, uy = 0.0f;
                     if (mob_centroid_info(world, sel.ids[si], &ux, &uy, NULL, NULL) <= 0) continue;
                     float frac = ((float)si + 0.5f) / (float)k;
                     Vec2 anchor = vec2(x0 + dx * frac, y0 + dy * frac);
                     float v_eff = 0.0f;
-                    float reach = mob_estimate_turn_reach_px(world, sel.ids[si], CMD_NONE,
+                    float reach = is_deploy_drag ? 0.0f : mob_estimate_turn_reach_px(world, sel.ids[si], CMD_NONE,
                                                              wego_shape, wego_drill, cur_delay, &v_eff);
                     float dist = hypotf(anchor.x - ux, anchor.y - uy);
-                    float eta = estimate_order_eta_turns(dist, reach, v_eff, cur_delay);
+                    float eta = is_deploy_drag ? 0.0f : estimate_order_eta_turns(dist, reach, v_eff, cur_delay);
                     if (eta > max_eta) max_eta = eta;
                     draw_ghost_formation_sdl(renderer, world_camera, ux, uy, anchor, facing,
-                                             wego_shape, slot_m, 4, S, reach, cr, cg, cb);
+                                             wego_shape, slot_m, wego_ranks, S, reach, cr, cg, cb);
                 }
-                snprintf(drag_lbl, sizeof(drag_lbl), "%s | %s | %.0fm | %.1ft | +%.1fs",
-                         shapes[wego_shape], drills[wego_drill], slot_m, max_eta, cur_delay);
+                if (is_deploy_drag) {
+                    snprintf(drag_lbl, sizeof(drag_lbl), "DEPLOY %s | %s | %dr | %.0fm",
+                             shapes[wego_shape], drills[wego_drill], wego_ranks, slot_m);
+                } else {
+                    snprintf(drag_lbl, sizeof(drag_lbl), "%s | %s | %.0fm | %.1ft | +%.1fs",
+                             shapes[wego_shape], drills[wego_drill], slot_m, max_eta, cur_delay);
+                }
             }
             int lw = glyphatlas_measure_text(atlas_sm, drag_lbl);
             int lx = (int)rdrag_x1 + 14;
@@ -1896,7 +2087,13 @@ int main(int argc, char **argv) {
         uint8_t pill_br = 88, pill_bg = 104, pill_bb = 136;
         float resolve_prog = -1.0f;
         if (wego_mode) {
-            if (wph_ui == WEGO_RESOLVE) {
+            if (wph_ui == WEGO_DEPLOY) {
+                snprintf(ph_badge, sizeof(ph_badge), wego_ai_vs_ai
+                         ? "PRE-BATTLE  |  AI DEPLOY"
+                         : "PRE-BATTLE  |  DEPLOY UNITS");
+                badge_r = 128; badge_g = 236; badge_b = 186;
+                pill_br = 76;  pill_bg = 184; pill_bb = 138;
+            } else if (wph_ui == WEGO_RESOLVE) {
                 snprintf(ph_badge, sizeof(ph_badge), "TURN %d  |  RESOLVING %.1fs",
                          wego_turn, wego_steps_left * 0.01f);
                 badge_r = 128; badge_g = 240; badge_b = 176;
@@ -2102,7 +2299,12 @@ int main(int argc, char **argv) {
         }
 
         if (L.show_hint) {
-            if (wego_mode && !wego_ai_vs_ai) {
+            if (wego_mode && wph_ui == WEGO_DEPLOY && !wego_ai_vs_ai) {
+                render_text_ui(renderer, atlas_sm, "RDrag: Deploy Line  |  RClick: Reposition",
+                               L.hint_rc.x, L.hint_rc.y + 14, 142, 156, 180);
+                render_text_ui(renderer, atlas_sm, "[Q/E/T] Shape/Drill/Ranks  |  [Y] Auto-Deploy",
+                               L.hint_rc.x, L.hint_rc.y + 36, 142, 156, 180);
+            } else if (wego_mode && !wego_ai_vs_ai) {
                 render_text_ui(renderer, atlas_sm, "RDrag: Front Line  |  RClick: Move/Atk",
                                L.hint_rc.x, L.hint_rc.y + 14, 142, 156, 180);
                 render_text_ui(renderer, atlas_sm, "1-8/Tab: Units  |  Bksp: Cancel",
@@ -2119,7 +2321,8 @@ int main(int argc, char **argv) {
             char b_q[32], b_e[32], b_x[24], b_k[32];
             snprintf(b_q, sizeof(b_q), "[Q] %s", shapes[wego_shape]);
             snprintf(b_e, sizeof(b_e), "[E] %s", drills[wego_drill]);
-            snprintf(b_x, sizeof(b_x), "[X] +%.1fs", wego_delays[wego_delay_idx]);
+            if (wph_ui == WEGO_DEPLOY) snprintf(b_x, sizeof(b_x), "[T] %d Ranks", wego_ranks);
+            else                       snprintf(b_x, sizeof(b_x), "[X] +%.1fs", wego_delays[wego_delay_idx]);
             snprintf(b_k, sizeof(b_k), "[K] %s", ai_general_style_name(wego_red_style));
             ui_button_rect(renderer, atlas_sm, L.btn_q, b_q, 0, 0, ui_in_sdl_rect(mx_now, my_now, L.btn_q));
             ui_button_rect(renderer, atlas_sm, L.btn_e, b_e, 0, 0, ui_in_sdl_rect(mx_now, my_now, L.btn_e));
@@ -2142,7 +2345,8 @@ int main(int argc, char **argv) {
             ui_button_rect(renderer, atlas_sm, L.btn_aivai,
                            "[B] AIvAI", wego_ai_vs_ai, 0,
                            ui_in_sdl_rect(mx_now, my_now, L.btn_aivai));
-            const char *commit_lbl = (wph_ui == WEGO_RESOLVE) ? "RESOLVING..." :
+            const char *commit_lbl = (wph_ui == WEGO_DEPLOY)  ? "[Enter] START BATTLE" :
+                                     (wph_ui == WEGO_RESOLVE) ? "RESOLVING..." :
                                      (wego_ai_vs_ai ? "[Enter] NEXT TURN" : "[Enter] COMMIT TURN");
             ui_button_rect(renderer, atlas_md, L.btn_commit, commit_lbl,
                            0, wph_ui != WEGO_RESOLVE,
@@ -2199,11 +2403,11 @@ int main(int argc, char **argv) {
                 SDL_RenderFillRect(renderer, &s_fg);
 
                 int d_idx = mob_doctrine(world, mid);
-                if (d_idx < 0 || d_idx > 4) d_idx = 0;
+                if (d_idx < 0 || d_idx > 5) d_idx = 0;
                 WegoOrder qo;
                 if (wego_mode && mob_find_wego_order(world, mid, &qo)) {
                     int qs = (qo.shape >= 0 && qo.shape <= 4) ? qo.shape : 0;
-                    int qd = (qo.doctrine >= 0 && qo.doctrine <= 4) ? qo.doctrine : 0;
+                    int qd = (qo.doctrine >= 0 && qo.doctrine <= 5) ? qo.doctrine : 0;
                     snprintf(ord_line, sizeof(ord_line), "Order: %s | %s | +%.1fs",
                              shapes[qs], drills[qd], qo.delay_s);
                     render_text_ui(renderer, atlas_sm, ord_line, ins.x + 10, ins.y + 75, 112, 236, 158);

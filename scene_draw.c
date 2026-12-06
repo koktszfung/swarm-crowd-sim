@@ -497,9 +497,32 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
         }
     }
 
-    /* 9. Stage 4 WEGO Ghost Order Arrows & Formation Footprints (Fog-of-Intent aware) */
+    /* 9. Stage 4 WEGO Deployment Zones & Ghost Order Arrows (Fog-of-Intent aware) */
     int wego_ph = world_wego_phase(world);
-    if (wego_ph != WEGO_OFF) {
+    if (wego_ph == WEGO_DEPLOY) {
+        for (uint8_t fac = 1; fac <= 2; ++fac) {
+            Region z;
+            world_deploy_zone(world, fac, &z);
+            uint8_t zr = (fac == 1) ? 76  : 230;
+            uint8_t zg = (fac == 1) ? 158 : 88;
+            uint8_t zb = (fac == 1) ? 248 : 84;
+            float x0 = z.x, x1 = z.x + z.w;
+            float y0 = z.y, y1 = z.y + z.h;
+            float front_x = (fac == 1) ? x1 : x0;
+            /* Crisp dashed front line of deployment zone */
+            for (float y = y0; y < y1; y += 18.0f) {
+                float y_end = y + 10.0f;
+                if (y_end > y1) y_end = y1;
+                ops->thick_line(ops->ctx, front_x, y, front_x, y_end, 2.2f, zr, zg, zb);
+            }
+            /* Subtle outer zone perimeter */
+            ops->thick_line(ops->ctx, x0, y0, x1, y0, 1.2f, zr, zg, zb);
+            ops->thick_line(ops->ctx, x0, y1, x1, y1, 1.2f, zr, zg, zb);
+            float back_x = (fac == 1) ? x0 : x1;
+            ops->thick_line(ops->ctx, back_x, y0, back_x, y1, 1.2f, zr, zg, zb);
+        }
+    }
+    if (wego_ph != WEGO_OFF && wego_ph != WEGO_DEPLOY) {
         int oc = world_wego_order_count(world);
         float S = world_px_per_meter(world);
         if (S < 1.0f) S = 18.0f;

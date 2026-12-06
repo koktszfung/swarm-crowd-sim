@@ -3,6 +3,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "mob.h"
 #include "ai_general.h"
 
@@ -451,6 +452,232 @@ static void check_ai_general(void) {
            b1, r1, (unsigned long long)h1);
 }
 
+static void check_general_genome(void) {
+    GeneralGenome tac = ai_general_preset(GEN_TACTICIAN);
+    GeneralGenome agg = ai_general_preset(GEN_AGGRESSIVE);
+    GeneralGenome def = ai_general_preset(GEN_DEFENSIVE);
+
+    assert(agg.w_agg > tac.w_agg && tac.w_agg > def.w_agg);
+    assert(def.w_def > tac.w_def && tac.w_def > agg.w_def);
+    assert(tac.w_tac > def.w_tac && def.w_tac > agg.w_tac);
+    assert(agg.cmd_group_by == 1 && agg.cmd_hop_delay_s < def.cmd_hop_delay_s);
+    assert(def.cmd_squad_size == 5 && def.cmd_group_by > 1);
+
+    /* Bounds clamping verification */
+    GeneralGenome bad;
+    memset(&bad, 0, sizeof(bad));
+    bad.w_agg = 9.0f;
+    bad.w_def = -1.0f;
+    bad.randomness = 2.0f;
+    bad.wing_asymmetry = -5.0f;
+    bad.reserve_frac = 0.99f;
+    bad.crest_affinity = 5.0f;
+    bad.inf_frontage_m = 100.0f;
+    bad.inf_ranks = 99;
+    bad.elastic_flex_m = -2.0f;
+    bad.brace_bias = 4.0f;
+    bad.rotate_stamina_thresh = 0.10f;
+    bad.cav_delay_prob = 3.0f;
+    bad.cav_delay_s = 12.0f;
+    bad.cleanup_broken_frac = 0.90f;
+    bad.king_guard_radius_m = 1.0f;
+    bad.retreat_panic_thresh = 0.05f;
+    bad.archer_standoff_m = 50.0f;
+    bad.kite_dist_m = 2.0f;
+    bad.split_flank_thresh = 2.0f;
+    bad.merge_depleted_frac = 0.90f;
+    bad.cmd_squad_size = 1;
+    bad.cmd_group_by = 99;
+    bad.cmd_hop_delay_s = 5.0f;
+    ai_general_clamp_genome(&bad);
+    assert(fabsf(bad.w_agg - 2.00f) < 1e-5f);
+    assert(fabsf(bad.w_def - 0.40f) < 1e-5f);
+    assert(fabsf(bad.randomness - 0.60f) < 1e-5f);
+    assert(fabsf(bad.wing_asymmetry - (-1.00f)) < 1e-5f);
+    assert(fabsf(bad.reserve_frac - 0.45f) < 1e-5f);
+    assert(fabsf(bad.crest_affinity - 2.00f) < 1e-5f);
+    assert(fabsf(bad.inf_frontage_m - 18.0f) < 1e-5f);
+    assert(bad.inf_ranks == 6);
+    assert(fabsf(bad.elastic_flex_m - 0.0f) < 1e-5f);
+    assert(fabsf(bad.brace_bias - 1.00f) < 1e-5f);
+    assert(fabsf(bad.rotate_stamina_thresh - 0.50f) < 1e-5f);
+    assert(fabsf(bad.cav_delay_prob - 1.00f) < 1e-5f);
+    assert(fabsf(bad.cav_delay_s - 3.0f) < 1e-5f);
+    assert(fabsf(bad.cleanup_broken_frac - 0.50f) < 1e-5f);
+    assert(fabsf(bad.king_guard_radius_m - 4.0f) < 1e-5f);
+    assert(fabsf(bad.retreat_panic_thresh - 0.25f) < 1e-5f);
+    assert(fabsf(bad.archer_standoff_m - 24.0f) < 1e-5f);
+    assert(fabsf(bad.kite_dist_m - 8.0f) < 1e-5f);
+    assert(fabsf(bad.split_flank_thresh - 1.00f) < 1e-5f);
+    assert(fabsf(bad.merge_depleted_frac - 0.50f) < 1e-5f);
+    assert(bad.cmd_squad_size == 5);
+    assert(bad.cmd_group_by == 6);
+    assert(fabsf(bad.cmd_hop_delay_s - 1.20f) < 1e-5f);
+
+    /* Genome knobs alter orders: Aggressive 5-rank PUSH vs Defensive high-brace BRACE */
+    World *w = world_create(160, 32);
+    assert(w != NULL);
+    world_seed(w, 61u);
+    world_enable_combat(w, 1);
+    world_set_evac_physics(w, 1, 2, 18.0f);
+    MobId b = mob_create(w, test_infantry());
+    MobId r = mob_create(w, test_infantry());
+    mob_spawn_rect(w, b, 50, region_rect(250.0f, 240.0f, 60.0f, 120.0f), 61u);
+    mob_spawn_rect(w, r, 40, region_rect(420.0f, 240.0f, 60.0f, 120.0f), 62u);
+    mob_set_faction(w, b, 1); mob_set_unit_type(w, b, UNIT_INFANTRY);
+    mob_set_faction(w, r, 2); mob_set_unit_type(w, r, UNIT_INFANTRY);
+    mob_set_doctrine(w, r, DRILL_PUSH);
+
+    GeneralGenome g_agg = ai_general_preset(GEN_AGGRESSIVE);
+    g_agg.inf_ranks = 5;
+    g_agg.randomness = 0.0f;
+    world_wego_clear_orders(w, 0);
+    world_wego_ai_plan_genome(w, 1, &g_agg, 0.0f);
+    WegoOrder oa;
+    assert(world_wego_order_count(w) == 1 && world_wego_order_info(w, 0, &oa));
+    assert(oa.doctrine == DRILL_PUSH && oa.target_ranks == 5);
+
+    GeneralGenome g_def = ai_general_preset(GEN_DEFENSIVE);
+    g_def.w_def = 1.90f;
+    g_def.w_agg = 0.45f;
+    g_def.brace_bias = 0.95f;
+    g_def.inf_ranks = 3;
+    g_def.randomness = 0.0f;
+    world_wego_clear_orders(w, 0);
+    world_wego_ai_plan_genome(w, 1, &g_def, 0.0f);
+    WegoOrder od;
+    assert(world_wego_order_count(w) == 1 && world_wego_order_info(w, 0, &od));
+    assert(od.doctrine == DRILL_BRACE && od.target_ranks == 3);
+    world_destroy(w);
+    printf("  OK GeneralGenome: presets, bounds clamping & genome-driven orders verified\n");
+}
+
+static void check_wego_deploy_and_hierarchy(void) {
+    World *w = world_create(400, 32);
+    assert(w != NULL);
+    world_seed(w, 91u);
+    world_enable_combat(w, 1);
+    world_set_evac_physics(w, 1, 2, 14.0f);
+    world_enable_terrain(w, 1, 0.72f, 0.90f);
+
+    /* Add a North-West archer ridge (z = 2.5m around x=240, y=115) */
+    int fw = world_flow_width();
+    int fh = world_flow_height();
+    for (int cy = 0; cy < fh; ++cy) {
+        for (int cx = 0; cx < fw; ++cx) {
+            float x = ((float)cx + 0.5f) * 8.0f;
+            float y = ((float)cy + 0.5f) * 8.0f;
+            float dx = (x - 240.0f) / 90.0f;
+            float dy = (y - 115.0f) / 60.0f;
+            world_set_height(w, cx, cy, 2.5f * expf(-(dx * dx + dy * dy)));
+        }
+    }
+
+    MobId b_main = mob_create(w, test_infantry());
+    MobId b_res  = mob_create(w, test_infantry());
+    MobId b_arc  = mob_create(w, test_infantry());
+    MobId b_cav  = mob_create(w, test_infantry());
+    mob_spawn_rect(w, b_main, 60, region_rect(120.0f, 200.0f, 90.0f, 160.0f), 91u);
+    mob_spawn_rect(w, b_res,  32, region_rect(90.0f,  240.0f, 60.0f, 100.0f), 92u);
+    mob_spawn_rect(w, b_arc,  24, region_rect(110.0f, 380.0f, 60.0f,  80.0f), 93u);
+    mob_spawn_rect(w, b_cav,  24, region_rect(130.0f, 280.0f, 70.0f,  80.0f), 94u);
+    mob_set_faction(w, b_main, 1); mob_set_unit_type(w, b_main, UNIT_INFANTRY);
+    mob_set_faction(w, b_res,  1); mob_set_unit_type(w, b_res,  UNIT_INFANTRY);
+    mob_set_faction(w, b_arc,  1); mob_set_unit_type(w, b_arc,  UNIT_ARCHER);
+    mob_set_faction(w, b_cav,  1); mob_set_unit_type(w, b_cav,  UNIT_CAVALRY);
+
+    MobId r_main = mob_create(w, test_infantry());
+    mob_spawn_rect(w, r_main, 60, region_rect(540.0f, 220.0f, 80.0f, 160.0f), 95u);
+    mob_set_faction(w, r_main, 2); mob_set_unit_type(w, r_main, UNIT_INFANTRY);
+
+    /* 1. Manual WEGO_DEPLOY repositioning & clean slot snapping */
+    world_wego_set_phase(w, WEGO_DEPLOY, 0, 0);
+    mob_deploy_formation(w, b_main, vec2(260.0f, 310.0f), 0.0f, FORM_LINE, 12.0f, 4, 0.80f);
+    Swarm *s = world_swarm(w);
+    float mx = 0.0f, my = 0.0f;
+    int mn = 0;
+    for (size_t a = 0; a < s->count; ++a) {
+        if (world_agent_mob(w, a) == b_main) {
+            assert(s->vx[a] == 0.0f && s->vy[a] == 0.0f);
+            assert(s->form_file[a] >= 0 && s->form_rank[a] >= 0);
+            mx += s->x[a]; my += s->y[a]; mn++;
+        }
+    }
+    assert(mn == 60);
+    mx /= (float)mn; my /= (float)mn;
+    assert(fabsf(my - 310.0f) < 6.0f && mx <= 265.0f && mx >= 210.0f);
+
+    /* 2. AI Deploy with North wing overload + high crest affinity + rear reserve */
+    GeneralGenome g_north = ai_general_preset(GEN_DEFENSIVE);
+    g_north.wing_asymmetry = -0.85f;
+    g_north.reserve_frac = 0.30f;
+    g_north.crest_affinity = 1.80f;
+    g_north.cmd_group_by = 2;
+    g_north.cmd_squad_size = 5;
+    g_north.cmd_hop_delay_s = 0.55f;
+    world_wego_ai_deploy_genome(w, 1, &g_north);
+
+    assert(mob_tactical_ai(w, b_res) == AI_RESERVE);
+    float arc_x = 0.0f, arc_y = 0.0f, cav_y_north = 0.0f;
+    int an = 0, cn = 0;
+    for (size_t a = 0; a < s->count; ++a) {
+        if (world_agent_mob(w, a) == b_arc) { arc_x += s->x[a]; arc_y += s->y[a]; an++; }
+        if (world_agent_mob(w, a) == b_cav) { cav_y_north += s->y[a]; cn++; }
+    }
+    arc_x /= (float)an; arc_y /= (float)an; cav_y_north /= (float)cn;
+    float arc_z = 0.0f;
+    world_sample_terrain(w, arc_x, arc_y, &arc_z, NULL, NULL);
+    assert(arc_z > 1.2f);          /* archers claimed elevated ridge */
+    assert(cav_y_north < 250.0f);  /* negative wing_asymmetry placed cavalry North */
+    assert(world_cmd_faction_count(w, 1) == 7); /* 1 Army + 2 Regiments + 4 Companies */
+    int deep_leaf = world_cmd_find_mob(w, b_main);
+    assert(deep_leaf != CMD_NONE);
+    float deep_delay = world_cmd_node_relay_delay(w, deep_leaf);
+    assert(fabsf(deep_delay - 1.10f) < 0.02f); /* 2 hops * 0.55s */
+
+    /* 3. Switch to Aggressive flat hierarchy + South overload -> fewer nodes, lower relay delay */
+    GeneralGenome g_south = ai_general_preset(GEN_AGGRESSIVE);
+    g_south.wing_asymmetry = 0.85f;
+    g_south.reserve_frac = 0.0f;
+    g_south.cmd_group_by = 1;
+    g_south.cmd_squad_size = 20;
+    g_south.cmd_hop_delay_s = 0.22f;
+    world_wego_ai_deploy_genome(w, 1, &g_south);
+
+    assert(mob_tactical_ai(w, b_res) == AI_HOLD_COUNTER);
+    float cav_y_south = 0.0f;
+    cn = 0;
+    for (size_t a = 0; a < s->count; ++a) {
+        if (world_agent_mob(w, a) == b_cav) { cav_y_south += s->y[a]; cn++; }
+    }
+    cav_y_south /= (float)cn;
+    assert(cav_y_south > 350.0f); /* positive wing_asymmetry placed cavalry South */
+    assert(world_cmd_faction_count(w, 1) == 5); /* 1 Army + 4 Companies (flat 2-tier) */
+    int flat_leaf = world_cmd_find_mob(w, b_main);
+    assert(flat_leaf != CMD_NONE);
+    float flat_delay = world_cmd_node_relay_delay(w, flat_leaf);
+    assert(fabsf(flat_delay - 0.22f) < 0.02f); /* 1 hop * 0.22s */
+
+    /* 4. Start Turn 1: AI plan routes orders through built cmd_node with hierarchy relay delay */
+    world_wego_set_phase(w, WEGO_PLAN_BLUE, 1, 0);
+    world_wego_clear_orders(w, 0);
+    world_wego_ai_plan_genome(w, 1, &g_south, 0.0f);
+    assert(world_wego_order_count(w) == 4);
+    WegoOrder o0;
+    assert(world_wego_order_info(w, 0, &o0));
+    assert(o0.cmd_node != CMD_NONE && o0.delay_s >= 0.21f);
+    world_wego_commit(w);
+    world_wego_set_phase(w, WEGO_RESOLVE, 1, 60);
+    for (int st = 0; st < 60; ++st) world_step(w);
+    assert(world_nan_events(w) == 0);
+    assert(world_wall_crossings(w) == 0);
+    assert(world_cmd_orders_executed(w, flat_leaf) >= 1u);
+
+    printf("  OK WEGO_DEPLOY & Hierarchy: ridge_z=%.2fm, cav_y(N=%.0f -> S=%.0f), deep(7 nodes, %.2fs) vs flat(5 nodes, %.2fs)\n",
+           arc_z, cav_y_north, cav_y_south, deep_delay, flat_delay);
+    world_destroy(w);
+}
+
 int main(void) {
     const int ns[] = {1, 7, 15, 50, 137, 250};
     const int shapes[] = {FORM_LINE, FORM_WEDGE, FORM_RING, FORM_SQUARE, FORM_SKIRMISH};
@@ -473,6 +700,9 @@ int main(void) {
     check_wego_queue();
     printf("=== Stage 5 Rule-Based AI General Tests ===\n");
     check_ai_general();
+    printf("=== Phase 1 & 2 GeneralGenome, WEGO_DEPLOY & Hierarchy Tests ===\n");
+    check_general_genome();
+    check_wego_deploy_and_hierarchy();
     printf("ALL FORMATION, DOCTRINE, HIERARCHY, WEGO & AI TESTS PASSED\n");
     return 0;
 }

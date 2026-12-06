@@ -3583,6 +3583,19 @@ void mob_set_formation_auto(World *w, MobId id, Vec2 anchor, float facing_rad,
     m->form_spacing_m = spacing_m > 0.35f ? spacing_m : 0.75f;
 }
 
+int mob_formation_info(const World *w, MobId id, Vec2 *anchor, float *facing_rad,
+                       int *shape, float *frontage_m, int *target_ranks, float *spacing_m) {
+    const Mob *m = mob_ptr_c(w, id);
+    if (!m) return 0;
+    if (anchor) *anchor = vec2(m->form_x, m->form_y);
+    if (facing_rad) *facing_rad = m->form_theta;
+    if (shape) *shape = m->form_shape;
+    if (frontage_m) *frontage_m = m->form_frontage_m;
+    if (target_ranks) *target_ranks = m->form_target_ranks;
+    if (spacing_m) *spacing_m = m->form_spacing_m;
+    return (m->mode == MODE_FORMATION) ? 1 : 0;
+}
+
 void mob_set_formation_shape(World *w, MobId id, int shape, int anchor_agent, float offset_m) {
     Mob *m = mob_ptr(w, id);
     if (!m) return;
@@ -3608,6 +3621,11 @@ void mob_set_tactical_ai(World *w, MobId id, int ai_mode) {
     Mob *m = mob_ptr(w, id);
     if (!m) return;
     m->ai_mode = ai_mode;
+}
+
+int mob_tactical_ai(const World *w, MobId id) {
+    const Mob *m = mob_ptr_c(w, id);
+    return m ? m->ai_mode : AI_NONE;
 }
 
 void mob_set_doctrine(World *w, MobId id, int doctrine) {
@@ -4328,6 +4346,300 @@ static void refresh_formations(World *w) {
     }
 
     free(heap_buf);
+}
+
+void mob_snap_formation(World *w, MobId id) {
+    Mob *m = mob_ptr(w, id);
+    if (!m || !w->swarm || !w->slot_x || !w->slot_y || !w->has_slot) return;
+    Swarm *s = w->swarm;
+    float S = w->px_per_meter > 0.1f ? w->px_per_meter : 25.0f;
+
+    if (m->form_anchor_agent >= 0 && (size_t)m->form_anchor_agent < s->count &&
+        s->state[(size_t)m->form_anchor_agent] == AGENT_ACTIVE) {
+        size_t anc = (size_t)m->form_anchor_agent;
+        float fx_a = cosf(m->form_theta);
+        float fy_a = sinf(m->form_theta);
+        m->form_x = s->x[anc] + fx_a * (m->form_offset_m * S);
+        m->form_y = s->y[anc] + fy_a * (m->form_offset_m * S);
+    }
+
+    int n = 0;
+    float max_r = 0.0f;
+    for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+        if (w->agent_mob[a] == id && s->state[a] == AGENT_ACTIVE) {
+            if (s->r[a] > max_r) max_r = s->r[a];
+            n++;
+        }
+    }
+    if (n <= 0) return;
+
+    FormEntry stack_buf[2048];
+    FormEntry *buf = stack_buf;
+    FormEntry *heap_buf = NULL;
+    if (n > 2048) {
+        heap_buf = malloc(sizeof(FormEntry) * (size_t)n);
+        if (!heap_buf) return;
+        buf = heap_buf;
+    }
+
+    memset(m->form_col_yield, 0, sizeof(m->form_col_yield));
+    float fx = cosf(m->form_theta);
+    float fy = sinf(m->form_theta);
+    float rx = -fy;
+    float ry = fx;
+    float sp_m = m->form_spacing_m > 0.35f ? m->form_spacing_m : 0.78f;
+    if (m->form_shape == FORM_SQUARE) sp_m = fminf(sp_m, 0.72f);
+    else if (m->form_shape == FORM_RING) sp_m = fminf(sp_m, 0.70f);
+    if (m->doctrine == DRILL_BRACE && (m->form_shape == FORM_LINE || m->form_shape == FORM_SQUARE)) {
+        sp_m *= 0.82f;
+    }
+    /* Guarantee non-overlapping clearance when snapping agents directly into slots */
+    float min_sp_m = (max_r > 0.0f) ? ((2.08f * max_r) / S) : 0.45f;
+    if (sp_m < min_sp_m) sp_m = min_sp_m;
+    float sp = sp_m * S;
+
+    if (m->form_shape == FORM_LINE || m->form_shape == FORM_SKIRMISH) {
+        float eff_sp_m = (m->form_shape == FORM_SKIRMISH) ? (sp_m * 2.0f) : sp_m;
+        float eff_sp = eff_sp_m * S;
+        int idx = 0;
+        for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+            if (w->agent_mob[a] != id || s->state[a] != AGENT_ACTIVE) continue;
+            buf[idx].agent = (uint32_t)a;
+            float dx = s->x[a] - m->form_x;
+            float dy = s->y[a] - m->form_y;
+            buf[idx].k1 = dx * rx + dy * ry;
+            buf[idx].k2 = -(dx * fx + dy * fy);
+            idx++;
+        }
+        int cols = resolve_line_cols(m, n, eff_sp_m);
+        qsort(buf, (size_t)n, sizeof(FormEntry), cmp_form_k1);
+        int base = n / cols;
+        int extra = n % cols;
+        int start_extra = (cols - extra) / 2;
+        int pos = 0;
+        for (int c = 0; c < cols; ++c) {
+            int sz = base + (c >= start_extra && c < start_extra + extra ? 1 : 0);
+            for (int i = 1; i < sz; ++i) {
+                FormEntry v = buf[pos + i];
+                int j = i;
+                while (j > 0 && (buf[pos + j - 1].k2 > v.k2 ||
+                                 (buf[pos + j - 1].k2 == v.k2 && buf[pos + j - 1].agent > v.agent))) {
+                    buf[pos + j] = buf[pos + j - 1];
+                    j--;
+                }
+                buf[pos + j] = v;
+            }
+            for (int r = 0; r < sz; ++r) {
+                uint32_t a = buf[pos + r].agent;
+                s->form_file[a] = (int16_t)c;
+                s->form_rank[a] = (int16_t)r;
+                float stagger = (m->form_shape == FORM_SKIRMISH && (r & 1)) ? (0.5f * eff_sp) : 0.0f;
+                float lateral = ((float)c - 0.5f * (float)(cols - 1)) * eff_sp + stagger;
+                float depth = -(float)r * eff_sp * 0.92f;
+                w->slot_x[a] = m->form_x + rx * lateral + fx * depth;
+                w->slot_y[a] = m->form_y + ry * lateral + fy * depth;
+                w->has_slot[a] = 1;
+            }
+            pos += sz;
+        }
+        m->form_active_cols = cols;
+        m->form_dirty = 0;
+    } else if (m->form_shape == FORM_WEDGE) {
+        int idx = 0;
+        for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+            if (w->agent_mob[a] != id || s->state[a] != AGENT_ACTIVE) continue;
+            buf[idx].agent = (uint32_t)a;
+            float dx = s->x[a] - m->form_x;
+            float dy = s->y[a] - m->form_y;
+            float dep = -(dx * fx + dy * fy);
+            if (s->role[a] == ROLE_LEADER || s->role[a] == ROLE_KING) dep -= 1.0e5f;
+            buf[idx].k1 = dep;
+            buf[idx].k2 = dx * rx + dy * ry;
+            idx++;
+        }
+        qsort(buf, (size_t)n, sizeof(FormEntry), cmp_form_k1);
+        int max_w = m->form_cols > 0 ? m->form_cols : n;
+        int row = 0;
+        int placed = 0;
+        int dep_off = (m->form_anchor_agent >= 0) ? 1 : 0;
+        while (placed < n) {
+            int row_cap = (m->form_anchor_agent >= 0) ? (2 + 2 * row) : (1 + 2 * row);
+            if (row_cap > max_w) row_cap = max_w;
+            int actual = n - placed;
+            if (actual > row_cap) actual = row_cap;
+            for (int i = 1; i < actual; ++i) {
+                FormEntry v = buf[placed + i];
+                int j = i;
+                while (j > 0 && buf[placed + j - 1].k2 > v.k2) {
+                    buf[placed + j] = buf[placed + j - 1];
+                    j--;
+                }
+                buf[placed + j] = v;
+            }
+            for (int c = 0; c < actual; ++c) {
+                uint32_t a = buf[placed + c].agent;
+                s->form_rank[a] = (int16_t)row;
+                s->form_file[a] = (int16_t)c;
+                float lateral = ((float)c - 0.5f * (float)(actual - 1)) * sp * 0.95f;
+                float depth = -(float)(row + dep_off) * sp * 0.88f;
+                w->slot_x[a] = m->form_x + rx * lateral + fx * depth;
+                w->slot_y[a] = m->form_y + ry * lateral + fy * depth;
+                w->has_slot[a] = 1;
+            }
+            placed += actual;
+            row++;
+        }
+        m->form_dirty = 0;
+    } else if (m->form_shape == FORM_RING) {
+        int idx = 0;
+        for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+            if (w->agent_mob[a] != id || s->state[a] != AGENT_ACTIVE) continue;
+            buf[idx].agent = (uint32_t)a;
+            float dx = s->x[a] - m->form_x;
+            float dy = s->y[a] - m->form_y;
+            buf[idx].k1 = atan2f(dy, dx);
+            buf[idx].k2 = dx * dx + dy * dy;
+            idx++;
+        }
+        qsort(buf, (size_t)n, sizeof(FormEntry), cmp_form_k1);
+        float base_r_m = (m->form_anchor_agent >= 0) ? 1.25f : 0.85f;
+        int placed = 0;
+        int ring = 0;
+        while (placed < n) {
+            float rad_m = base_r_m + (float)ring * sp_m;
+            int cap = (int)floorf((2.0f * 3.14159265f * rad_m) / sp_m);
+            if (cap < 6) cap = 6;
+            int cnt = n - placed;
+            if (cnt > cap) cnt = cap;
+            float phase = (ring & 1) ? 0.5f : 0.0f;
+            for (int j = 0; j < cnt; ++j) {
+                uint32_t a = buf[placed + j].agent;
+                float ang = (2.0f * 3.14159265f * ((float)j + phase)) / (float)cnt;
+                s->form_rank[a] = (int16_t)ring;
+                s->form_file[a] = (int16_t)j;
+                w->slot_x[a] = m->form_x + cosf(ang) * rad_m * S;
+                w->slot_y[a] = m->form_y + sinf(ang) * rad_m * S;
+                w->has_slot[a] = 1;
+            }
+            placed += cnt;
+            ring++;
+        }
+        m->form_dirty = 0;
+    } else if (m->form_shape == FORM_SQUARE) {
+        int idx = 0;
+        for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+            if (w->agent_mob[a] != id || s->state[a] != AGENT_ACTIVE) continue;
+            buf[idx].agent = (uint32_t)a;
+            float dx = s->x[a] - m->form_x;
+            float dy = s->y[a] - m->form_y;
+            buf[idx].k1 = atan2f(dy, dx);
+            buf[idx].k2 = -(dx * dx + dy * dy);
+            idx++;
+        }
+        qsort(buf, (size_t)n, sizeof(FormEntry), cmp_form_k1);
+        int depth = m->form_target_ranks > 0 ? m->form_target_ranks : 3;
+        if (n < 16 && depth > 1) depth = 1;
+        else if (n < 36 && depth > 2) depth = 2;
+        int outer_side = (n >= 24) ? (2 * depth + 1) : 2;
+        for (;;) {
+            int cap = 0;
+            for (int k = 0; k < depth; ++k) {
+                int sk = outer_side - 2 * k;
+                if (sk >= 1) cap += square_shell_cap(sk);
+            }
+            if (cap >= n) break;
+            outer_side++;
+        }
+        int placed = 0;
+        for (int k = 0; k < depth && placed < n; ++k) {
+            int sk = outer_side - 2 * k;
+            if (sk < 1) sk = 1;
+            int cap = square_shell_cap(sk);
+            int cnt = n - placed;
+            if (cnt > cap) cnt = cap;
+            for (int j = 0; j < cnt; ++j) {
+                uint32_t a = buf[placed + j].agent;
+                float lat = 0.0f, dep = 0.0f;
+                square_shell_xy(sk, j, cnt, sp, &lat, &dep);
+                s->form_rank[a] = (int16_t)k;
+                s->form_file[a] = (int16_t)j;
+                w->slot_x[a] = m->form_x + rx * lat + fx * dep;
+                w->slot_y[a] = m->form_y + ry * lat + fy * dep;
+                w->has_slot[a] = 1;
+            }
+            placed += cnt;
+        }
+        m->form_dirty = 0;
+    }
+
+    /* Snap every active agent cleanly onto its computed slot inside map bounds */
+    for (int i = 0; i < n; ++i) {
+        uint32_t a = buf[i].agent;
+        float margin = fmaxf(12.0f, s->r[a] + 4.0f);
+        float nx = w->slot_x[a];
+        float ny = w->slot_y[a];
+        if (nx < margin) nx = margin;
+        if (nx > (float)WIN_WIDTH - margin) nx = (float)WIN_WIDTH - margin;
+        if (ny < margin) ny = margin;
+        if (ny > (float)WIN_HEIGHT - margin) ny = (float)WIN_HEIGHT - margin;
+        s->x[a] = nx;
+        s->y[a] = ny;
+        w->slot_x[a] = nx;
+        w->slot_y[a] = ny;
+        s->vx[a] = 0.0f;
+        s->vy[a] = 0.0f;
+        s->theta[a] = m->form_theta;
+        if (w->terrain_enabled) {
+            float zg = 0.0f;
+            world_sample_terrain(w, nx, ny, &zg, NULL, NULL);
+            s->z[a] = zg;
+        }
+    }
+
+    free(heap_buf);
+}
+
+void mob_deploy_formation(World *w, MobId id, Vec2 anchor, float facing_rad,
+                          int shape, float frontage_m, int target_ranks, float spacing_m) {
+    Mob *m = mob_ptr(w, id);
+    if (!m || !w->swarm) return;
+    Swarm *s = w->swarm;
+
+    /* Check if this is a solo King mob -> preserve MODE_GOAL and move attached Royal Guard Ring with him */
+    int king_agent = -1;
+    int cnt = 0;
+    for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+        if (w->agent_mob[a] == id && s->state[a] == AGENT_ACTIVE) {
+            if (s->role[a] == ROLE_KING) king_agent = (int)a;
+            cnt++;
+        }
+    }
+    if (king_agent >= 0 && cnt == 1) {
+        float margin = fmaxf(16.0f, s->r[(size_t)king_agent] + 6.0f);
+        float kx = fmaxf(margin, fminf((float)WIN_WIDTH - margin, anchor.x));
+        float ky = fmaxf(margin, fminf((float)WIN_HEIGHT - margin, anchor.y));
+        s->x[(size_t)king_agent] = kx;
+        s->y[(size_t)king_agent] = ky;
+        s->vx[(size_t)king_agent] = 0.0f;
+        s->vy[(size_t)king_agent] = 0.0f;
+        s->theta[(size_t)king_agent] = facing_rad;
+        if (w->terrain_enabled) {
+            float zg = 0.0f;
+            world_sample_terrain(w, kx, ky, &zg, NULL, NULL);
+            s->z[(size_t)king_agent] = zg;
+        }
+        mob_set_goal(w, id, vec2(kx, ky));
+        for (int gm = 0; gm < MOB_MAX; ++gm) {
+            if (w->mobs[gm].alive && w->mobs[gm].form_anchor_agent == king_agent) {
+                mob_snap_formation(w, gm);
+            }
+        }
+        return;
+    }
+
+    mob_set_formation_auto(w, id, anchor, facing_rad, shape, frontage_m, target_ranks, spacing_m);
+    m->form_dirty = 1;
+    mob_snap_formation(w, id);
 }
 
 static void tick_combat(World *w) {
@@ -5115,6 +5427,7 @@ static int cmd_pick_leader(World *w, int node_id) {
         } else {
             if (!cmd_node_owns_mob(w, node_id, mid)) continue;
         }
+        if (s->role[a] == ROLE_KING) continue;
         if (cmd_agent_claimed(w, (int)a)) continue;
         float score = s->hp[a] + (s->role[a] == ROLE_LEADER ? 500.0f : 0.0f);
         if (score > best_score) {
@@ -5208,6 +5521,80 @@ int world_cmd_build_hierarchy(World *w, uint8_t faction, const MobId *mobs, int 
         }
     }
     return root_id;
+}
+
+void world_cmd_clear_faction(World *w, uint8_t faction) {
+    if (!w) return;
+    Swarm *s = w->swarm;
+    if (s) {
+        for (size_t a = 0; a < s->count; ++a) {
+            if (faction == 0 || s->faction[a] == faction) {
+                s->group_id[a] = -1;
+            }
+        }
+    }
+    if (faction == 0) {
+        w->cmd_count = 0;
+        for (int i = 0; i < w->wego_order_count; ++i) {
+            w->wego_orders[i].cmd_node = CMD_NONE;
+        }
+        return;
+    }
+    int remap[CMD_MAX];
+    int dst = 0;
+    for (int i = 0; i < w->cmd_count; ++i) {
+        if (w->cmd_nodes[i].alive && w->cmd_nodes[i].faction != faction) {
+            remap[i] = dst;
+            if (dst != i) w->cmd_nodes[dst] = w->cmd_nodes[i];
+            dst++;
+        } else {
+            remap[i] = CMD_NONE;
+        }
+    }
+    for (int i = 0; i < dst; ++i) {
+        int p = w->cmd_nodes[i].parent_id;
+        w->cmd_nodes[i].parent_id = (p >= 0 && p < w->cmd_count) ? remap[p] : CMD_NONE;
+    }
+    for (int i = 0; i < w->wego_order_count; ++i) {
+        int cn = w->wego_orders[i].cmd_node;
+        if (cn >= 0 && cn < w->cmd_count) {
+            w->wego_orders[i].cmd_node = remap[cn];
+        }
+    }
+    w->cmd_count = dst;
+}
+
+int world_cmd_find_mob(const World *w, MobId mob_id) {
+    if (!w || mob_id == MOB_NONE) return CMD_NONE;
+    for (int i = 0; i < w->cmd_count; ++i) {
+        if (w->cmd_nodes[i].alive && w->cmd_nodes[i].mob_id == mob_id) return i;
+    }
+    return CMD_NONE;
+}
+
+float world_cmd_node_relay_delay(const World *w, int node_id) {
+    if (!w || node_id < 0 || node_id >= w->cmd_count || !w->cmd_nodes[node_id].alive) return 0.0f;
+    float delay = 0.0f;
+    int cur = node_id;
+    int guard = 0;
+    while (cur != CMD_NONE && guard < CMD_MAX) {
+        const CommandNode *hop = &w->cmd_nodes[cur];
+        if (!hop->alive) break;
+        float mult = (hop->leader_agent < 0 || hop->succession_timer > 0.0f) ? 2.5f : 1.0f;
+        delay += hop->relay_delay_s * mult;
+        cur = hop->parent_id;
+        guard++;
+    }
+    return delay;
+}
+
+int world_cmd_faction_count(const World *w, uint8_t faction) {
+    if (!w) return 0;
+    int n = 0;
+    for (int i = 0; i < w->cmd_count; ++i) {
+        if (w->cmd_nodes[i].alive && (faction == 0 || w->cmd_nodes[i].faction == faction)) n++;
+    }
+    return n;
 }
 
 void world_cmd_issue_order(World *w, int node_id, Vec2 anchor, float facing_rad,
@@ -5381,6 +5768,21 @@ static void tick_command_hierarchy(World *w) {
                 }
             }
         }
+    }
+}
+
+void world_deploy_zone(const World *w, uint8_t faction, Region *out) {
+    (void)w;
+    if (!out) return;
+    float margin_x = 48.0f;
+    float margin_y = 56.0f;
+    float h = (float)WIN_HEIGHT - 2.0f * margin_y;
+    if (faction == 1) {
+        *out = region_rect(margin_x, margin_y, 360.0f - margin_x, h);
+    } else if (faction == 2) {
+        *out = region_rect(440.0f, margin_y, ((float)WIN_WIDTH - margin_x) - 440.0f, h);
+    } else {
+        *out = region_rect(margin_x, margin_y, (float)WIN_WIDTH - 2.0f * margin_x, h);
     }
 }
 
