@@ -1113,39 +1113,69 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
             }
         } else {
             /* UNIT_ARCHER */
-            /* Play 1: Kite & Screen when enemy melee closes within kite_dist_m */
+            int ammo_rem = mob_ammo_remaining(w, me->id);
             int near_edge = (me->cx < 85.0f || me->cx > (float)WIN_WIDTH - 85.0f ||
                              me->cy < 85.0f || me->cy > (float)WIN_HEIGHT - 85.0f);
-            int urgent_kite = !near_edge && ((d_any < g.kite_dist_m) || (e_cav >= 0 && d_cav < g.kite_dist_m + 4.0f));
-            float kite_score = urgent_kite ? (92.0f + fmaxf(0.0f, (g.kite_dist_m + 1.5f) - d_any) * 4.0f) : 14.0f;
-            Vec2 back_pt = vec2(me->cx - ux * 7.5f * S, me->cy - uy * 7.5f * S);
-            plays[np].score = kite_score;
-            plays[np].flex_m = 0.0f;
-            plays[np].order = make_ai_order(w, faction, me->id, back_pt, face_enemy,
-                                            FORM_SKIRMISH, 12.0f, 2, DRILL_SKIRMISH, 0.0f);
-            np++;
+            if (ammo_rem <= 0) {
+                /* Out of arrows: fall back behind friendly melee lines, or engage as light melee if alone/cornered */
+                float fx_sum = 0.0f, fy_sum = 0.0f;
+                int fn = 0;
+                for (int j = 0; j < slots; ++j) {
+                    const MobIntel *fm = &info[j];
+                    if (!fm->alive || fm->faction != faction || fm->unit_type == UNIT_ARCHER ||
+                        fm->alive_n <= 2) continue;
+                    fx_sum += fm->cx * (float)fm->alive_n;
+                    fy_sum += fm->cy * (float)fm->alive_n;
+                    fn += fm->alive_n;
+                }
+                if (fn > 0 && !near_edge) {
+                    Vec2 safe_pt = vec2(fx_sum / (float)fn - fwd * 9.0f * S, fy_sum / (float)fn);
+                    plays[np].score = 100.0f;
+                    plays[np].flex_m = 0.0f;
+                    plays[np].order = make_ai_order(w, faction, me->id, safe_pt, face_enemy,
+                                                    FORM_SKIRMISH, 10.0f, 2, DRILL_SKIRMISH, 0.0f);
+                    np++;
+                } else {
+                    plays[np].score = 100.0f;
+                    plays[np].flex_m = 0.0f;
+                    plays[np].order = make_ai_order(w, faction, me->id, vec2(target->cx, target->cy), face_enemy,
+                                                    FORM_LINE, 0.0f, 3, DRILL_NONE, 0.0f);
+                    np++;
+                }
+            } else {
+                /* Play 1: Kite & Screen when enemy melee closes within kite_dist_m */
+                int urgent_kite = !near_edge && ((d_any < g.kite_dist_m) || (e_cav >= 0 && d_cav < g.kite_dist_m + 4.0f));
+                float kite_score = urgent_kite ? (92.0f + fmaxf(0.0f, (g.kite_dist_m + 1.5f) - d_any) * 4.0f) : 14.0f;
+                Vec2 back_pt = vec2(me->cx - ux * 7.5f * S, me->cy - uy * 7.5f * S);
+                plays[np].score = kite_score;
+                plays[np].flex_m = 0.0f;
+                plays[np].order = make_ai_order(w, faction, me->id, back_pt, face_enemy,
+                                                FORM_SKIRMISH, 12.0f, 2, DRILL_SKIRMISH, 0.0f);
+                np++;
 
-            /* Play 2: Hold High Ground firing line (prioritize enemy Squares & Cavalry) */
-            int prio_t = (e_sq >= 0 && d_sq < 30.0f) ? e_sq :
-                         ((e_cav >= 0 && d_cav < 30.0f) ? e_cav : e_any);
-            float prio_face = atan2f(info[prio_t].cy - crest_y, info[prio_t].cx - crest_x);
-            float hill_score = (60.0f + (crest_z > my_z + 0.20f ? 18.0f * g.crest_affinity : 0.0f) +
-                                (e_sq >= 0 && d_sq < 30.0f ? 16.0f : 0.0f)) * w_def;
-            plays[np].score = hill_score;
-            plays[np].flex_m = 0.0f;
-            plays[np].order = make_ai_order(w, faction, me->id, vec2(crest_x, crest_y), prio_face,
-                                            FORM_SKIRMISH, 12.0f, 2, DRILL_SKIRMISH, 0.0f);
-            np++;
+                /* Play 2: Hold High Ground firing line (prioritize enemy Archers, Cavalry, then Squares) */
+                int prio_t = (e_arch >= 0 && d_arch < 30.0f) ? e_arch :
+                             ((e_cav >= 0 && d_cav < 30.0f) ? e_cav :
+                             ((e_sq >= 0 && d_sq < 30.0f) ? e_sq : e_any));
+                float prio_face = atan2f(info[prio_t].cy - crest_y, info[prio_t].cx - crest_x);
+                float hill_score = (60.0f + (crest_z > my_z + 0.20f ? 18.0f * g.crest_affinity : 0.0f) +
+                                    (e_arch >= 0 && d_arch < 30.0f ? 12.0f : 0.0f)) * w_def;
+                plays[np].score = hill_score;
+                plays[np].flex_m = 0.0f;
+                plays[np].order = make_ai_order(w, faction, me->id, vec2(crest_x, crest_y), prio_face,
+                                                FORM_SKIRMISH, 12.0f, 2, DRILL_SKIRMISH, 0.0f);
+                np++;
 
-            /* Play 3: Advance into preferred volley standoff (archer_standoff_m) */
-            float move_m = (d_any > g.archer_standoff_m + 2.0f) ? fminf(7.5f, d_any - g.archer_standoff_m) : 0.0f;
-            float adv_score = (d_any > g.archer_standoff_m + 3.0f ? 82.0f : 28.0f) * w_agg;
-            plays[np].score = adv_score;
-            plays[np].flex_m = 0.0f;
-            plays[np].order = make_ai_order(w, faction, me->id,
-                                            vec2(me->cx + ux * move_m * S, me->cy + uy * move_m * S),
-                                            face_enemy, FORM_SKIRMISH, 12.0f, 2, DRILL_SKIRMISH, 0.0f);
-            np++;
+                /* Play 3: Advance into preferred volley standoff (archer_standoff_m) */
+                float move_m = (d_any > g.archer_standoff_m + 2.0f) ? fminf(7.5f, d_any - g.archer_standoff_m) : 0.0f;
+                float adv_score = (d_any > g.archer_standoff_m + 3.0f ? 82.0f : 28.0f) * w_agg;
+                plays[np].score = adv_score;
+                plays[np].flex_m = 0.0f;
+                plays[np].order = make_ai_order(w, faction, me->id,
+                                                vec2(me->cx + ux * move_m * S, me->cy + uy * move_m * S),
+                                                face_enemy, FORM_SKIRMISH, 12.0f, 2, DRILL_SKIRMISH, 0.0f);
+                np++;
+            }
         }
 
         /* Add controlled seeded randomness and pick highest-scoring play */

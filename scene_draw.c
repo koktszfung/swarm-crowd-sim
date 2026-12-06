@@ -492,30 +492,48 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
 
     /* 8. Parabolic 3D ballistic arrow volleys & NATO-style Tactical Unit Banners */
     if (is_combat) {
+        float S = world_px_per_meter(world);
+        if (S < 0.1f) S = 10.0f;
+        float shaft_px  = 0.90f * S; /* ~0.90 m world-space arrow shaft */
+        float shadow_w  = fmaxf(0.32f, 0.042f * S);
+        float shaft_w   = fmaxf(0.50f, 0.060f * S);
+        float fletch_w  = fmaxf(0.65f, 0.080f * S);
+        float head_r    = fmaxf(0.42f, 0.052f * S);
         int an = world_arrow_count(world);
         for (int a = 0; a < an; ++a) {
             float x0, y0, x1, y1, prog = 0.5f;
             uint8_t fac = 0;
             if (!world_arrow_info(world, a, &x0, &y0, &x1, &y1, &prog, &fac)) continue;
-            float p1 = prog;
-            float p0 = prog - 0.18f;
-            if (p0 < 0.0f) p0 = 0.0f;
             float dx = x1 - x0;
             float dy = y1 - y0;
             float dist = sqrtf(dx * dx + dy * dy);
-            float arc_h = fminf(34.0f, dist * 0.16f);
+            if (dist < 1e-3f) continue;
+            float dp = fminf(0.22f, shaft_px / dist);
+            float p1 = prog;
+            float p0 = p1 - dp;
+            if (p0 < 0.0f) p0 = 0.0f;
+            float pf = p0 + (p1 - p0) * 0.30f; /* subtle tail fletching segment */
+            float arc_h = fminf(2.8f * S, dist * 0.14f);
             float gx0 = x0 + dx * p0;
             float gy0 = y0 + dy * p0;
+            float gxf = x0 + dx * pf;
+            float gyf = y0 + dy * pf;
             float gx1 = x0 + dx * p1;
             float gy1 = y0 + dy * p1;
             float lift0 = sinf(3.14159265f * p0) * arc_h;
+            float liftf = sinf(3.14159265f * pf) * arc_h;
             float lift1 = sinf(3.14159265f * p1) * arc_h;
-            ops->thick_line(ops->ctx, gx0, gy0, gx1, gy1, 1.0f, 115, 118, 108);
-            uint8_t ar = (fac == 1) ? 165 : 255;
-            uint8_t ag = (fac == 1) ? 215 : 210;
-            uint8_t ab = (fac == 1) ? 255 : 120;
-            ops->thick_line(ops->ctx, gx0, gy0 - lift0, gx1, gy1 - lift1, 1.6f, ar, ag, ab);
-            ops->disk(ops->ctx, gx1, gy1 - lift1, 1.6f, 255, 250, 220);
+            /* Ground shadow */
+            ops->thick_line(ops->ctx, gx0, gy0, gx1, gy1, shadow_w, 108, 112, 102);
+            /* Crisp wooden shaft */
+            ops->thick_line(ops->ctx, gx0, gy0 - lift0, gx1, gy1 - lift1, shaft_w, 224, 214, 188);
+            /* Subtle faction-colored fletching at tail */
+            uint8_t fr = (fac == 1) ? 145 : 255;
+            uint8_t fg = (fac == 1) ? 205 : 195;
+            uint8_t fb = (fac == 1) ? 255 : 110;
+            ops->thick_line(ops->ctx, gx0, gy0 - lift0, gxf, gyf - liftf, fletch_w, fr, fg, fb);
+            /* Small bright arrowhead tip */
+            ops->disk(ops->ctx, gx1, gy1 - lift1, head_r, 255, 250, 228);
         }
         if (swarm->count >= 350) {
             int bn = world_mob_banner_count(world);

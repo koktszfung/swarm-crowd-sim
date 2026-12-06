@@ -3743,15 +3743,31 @@ void mob_set_unit_type(World *w, MobId id, uint8_t unit_type) {
             if (s->r[a] < 0.35f * S) s->r[a] = 0.35f * S;
             if (s->v0[a] <= 0.0f || s->v0[a] > 4.0f * S) s->v0[a] = (3.30f + world_randf(w) * 0.35f) * S;
             if (s->role[a] == ROLE_SOLDIER && s->hp[a] < 190.0f) s->hp[a] = 190.0f;
+            s->ammo[a] = 0;
         } else if (unit_type == UNIT_ARCHER) {
             if (s->mass[a] < 50.0f) s->mass[a] = 70.0f + world_randf(w) * 10.0f;
             if (s->v0[a] <= 0.0f) s->v0[a] = (1.50f + world_randf(w) * 0.12f) * S;
             if (s->role[a] == ROLE_SOLDIER) s->hp[a] = 105.0f;
+            s->ammo[a] = 36;
         } else if (unit_type == UNIT_INFANTRY) {
             if (s->mass[a] < 50.0f) s->mass[a] = 85.0f + world_randf(w) * 10.0f;
             if (s->role[a] == ROLE_SOLDIER && s->hp[a] < 165.0f) s->hp[a] = 165.0f;
+            s->ammo[a] = 0;
         }
     }
+}
+
+int mob_ammo_remaining(const World *w, MobId id) {
+    const Mob *m = mob_ptr_c(w, id);
+    if (!m || !w || !w->swarm) return 0;
+    const Swarm *s = w->swarm;
+    int total = 0;
+    for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+        if (w->agent_mob[a] == id && s->state[a] == AGENT_ACTIVE && s->ammo[a] > 0) {
+            total += (int)s->ammo[a];
+        }
+    }
+    return total;
 }
 
 void mob_set_target_king(World *w, MobId id, uint8_t enemy_faction) {
@@ -4099,6 +4115,42 @@ static void refresh_formations(World *w) {
                         if (corner_dp > 0.0f) {
                             s->panic[a] = fminf(1.0f, s->panic[a] + corner_dp);
                         }
+                    }
+                }
+            } else if (m->unit_type == UNIT_ARCHER && m->target_mob == MOB_NONE &&
+                       mob_ammo_remaining(w, id) == 0) {
+                /* Dry archer mob falls back behind friendly melee lines when not ordered into melee */
+                float fx_sum = 0.0f, fy_sum = 0.0f;
+                int fn = 0;
+                for (int j = 0; j < MOB_MAX; ++j) {
+                    const Mob *fm = &w->mobs[j];
+                    if (!fm->alive || fm->faction != m->faction || fm->unit_type == UNIT_ARCHER ||
+                        fm->centroid_n <= 0) continue;
+                    fx_sum += fm->centroid_x * (float)fm->centroid_n;
+                    fy_sum += fm->centroid_y * (float)fm->centroid_n;
+                    fn += fm->centroid_n;
+                }
+                if (fn > 0) {
+                    float fcx = fx_sum / (float)fn;
+                    float fcy = fy_sum / (float)fn;
+                    float rx_dir = m->has_retreat ? (m->retreat_x - fcx) : (m->faction == 1 ? -1.0f : 1.0f);
+                    float ry_dir = m->has_retreat ? (m->retreat_y - fcy) : 0.0f;
+                    float rlen = hypotf(rx_dir, ry_dir);
+                    if (rlen > 1e-3f) { rx_dir /= rlen; ry_dir /= rlen; }
+                    else { rx_dir = (m->faction == 1 ? -1.0f : 1.0f); ry_dir = 0.0f; }
+                    float safe_x = fcx + rx_dir * (8.5f * S);
+                    float safe_y = fcy + ry_dir * (8.5f * S);
+                    if (safe_x < 44.0f) safe_x = 44.0f;
+                    if (safe_x > (float)WIN_WIDTH - 44.0f) safe_x = (float)WIN_WIDTH - 44.0f;
+                    if (safe_y < 44.0f) safe_y = 44.0f;
+                    if (safe_y > (float)WIN_HEIGHT - 44.0f) safe_y = (float)WIN_HEIGHT - 44.0f;
+                    float dx = safe_x - m->form_x;
+                    float dy = safe_y - m->form_y;
+                    float dist = hypotf(dx, dy);
+                    if (dist > 2.5f * S) {
+                        float step_px = fminf(dist, m->params.v0 * (5.0f * PHYSICS_DT) * 0.85f);
+                        m->form_x += (dx / dist) * step_px;
+                        m->form_y += (dy / dist) * step_px;
                     }
                 }
             }
@@ -5548,6 +5600,49 @@ static void tick_tactical_ai(World *w) {
     }
 }
 
+static int ranged_nearby_friendlies(const World *w, float tx, float ty, uint8_t my_fac,
+                                    float rad_px, size_t *out_closest) {
+    const Swarm *s = w->swarm;
+    int cw = w->csr_w;
+    int ch = w->csr_h;
+    float inv_cell = 1.0f / (w->csr_cell > 1.0f ? w->csr_cell : 20.0f);
+    int r_cells = (int)ceilf(rad_px * inv_cell);
+    if (r_cells < 1) r_cells = 1;
+    int cx = (int)(tx * inv_cell);
+    int cy = (int)(ty * inv_cell);
+    int y0 = cy - r_cells; if (y0 < 0) y0 = 0;
+    int y1 = cy + r_cells; if (y1 >= ch) y1 = ch - 1;
+    int x0 = cx - r_cells; if (x0 < 0) x0 = 0;
+    int x1 = cx + r_cells; if (x1 >= cw) x1 = cw - 1;
+    float rad2 = rad_px * rad_px;
+    int count = 0;
+    float best_d2 = 1e30f;
+    size_t best_b = s->count;
+    for (int gy = y0; gy <= y1; ++gy) {
+        int row = gy * cw;
+        for (int gx = x0; gx <= x1; ++gx) {
+            int end = w->csr_start[row + gx + 1];
+            for (int k = w->csr_start[row + gx]; k < end; ++k) {
+                if (w->csr_faction[k] != my_fac) continue;
+                size_t b = (size_t)w->csr_agents[k];
+                if (s->state[b] != AGENT_ACTIVE) continue;
+                float dx = w->csr_x[k] - tx;
+                float dy = w->csr_y[k] - ty;
+                float d2 = dx * dx + dy * dy;
+                if (d2 <= rad2) {
+                    count++;
+                    if (d2 < best_d2 || (d2 == best_d2 && b < best_b)) {
+                        best_d2 = d2;
+                        best_b = b;
+                    }
+                }
+            }
+        }
+    }
+    if (out_closest) *out_closest = best_b;
+    return count;
+}
+
 static void tick_ranged(World *w) {
     if (!w->combat_enabled) return;
 
@@ -5573,6 +5668,7 @@ static void tick_ranged(World *w) {
     float inv_cell = 1.0f / (w->csr_cell > 1.0f ? w->csr_cell : 20.0f);
     int trace_stride = s->count > 600 ? 3 : 1;
     int shot_seq = 0;
+    float ff_rad_px = 1.15f * S;
 
     for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
         if (s->state[a] != AGENT_ACTIVE || s->faction[a] == 0) continue;
@@ -5582,6 +5678,7 @@ static void tick_ranged(World *w) {
         int is_skirm_jav = (!is_archer && s->unit_type[a] == UNIT_INFANTRY &&
                             ma_rng && ma_rng->doctrine == DRILL_SKIRMISH);
         if (!is_archer && !is_skirm_jav) continue;
+        if (is_archer && s->ammo[a] <= 0) continue;
 
         float axp = s->x[a];
         float ayp = s->y[a];
@@ -5632,11 +5729,15 @@ static void tick_ranged(World *w) {
                 float mdy = em->centroid_y - ayp;
                 float md2 = mdx * mdx + mdy * mdy;
                 if (md2 >= min_r2_cur * 0.4f && md2 < max_r2 * 1.35f) {
-                    /* Prioritize dense Squares and large Cavalry targets over dispersed Skirmishers */
+                    /* Prefer unengaged archers/cavalry/reserves; strongly avoid friendly-locked melee */
                     float prio = -sqrtf(md2) / S;
-                    if (em->mode == MODE_FORMATION && em->form_shape == FORM_SQUARE) prio += 14.0f;
-                    if (em->unit_type == UNIT_CAVALRY) prio += 8.0f;
+                    if (em->unit_type == UNIT_ARCHER) prio += 6.0f;
+                    if (em->unit_type == UNIT_CAVALRY) prio += 7.0f;
+                    if (em->mode == MODE_FORMATION && em->form_shape == FORM_SQUARE) prio += 6.0f;
                     if (em->mode == MODE_FORMATION && em->form_shape == FORM_SKIRMISH) prio -= 8.0f;
+                    int mob_ff = ranged_nearby_friendlies(w, em->centroid_x, em->centroid_y,
+                                                          s->faction[a], 2.8f * S, NULL);
+                    if (mob_ff >= 2) prio -= 22.0f;
                     if (prio > best_score) {
                         best_score = prio;
                         best_mob = j;
@@ -5680,6 +5781,12 @@ static void tick_ranged(World *w) {
                     float dy = w->csr_y[k] - ayp;
                     float d2 = dx * dx + dy * dy;
                     if (d2 < min_r2_cur || d2 > max_r2) continue;
+                    /* Autonomous archer fire avoids shooting directly into dense friendly-occupied melee */
+                    if (is_archer && !explicit_target &&
+                        ranged_nearby_friendlies(w, w->csr_x[k], w->csr_y[k],
+                                                 s->faction[a], ff_rad_px, NULL) >= 2) {
+                        continue;
+                    }
                     seen++;
                     /* Reservoir sample deterministically across visible enemy ranks */
                     if (target == s->count || world_randf(w) * (float)seen < 1.0f) {
@@ -5704,10 +5811,26 @@ static void tick_ranged(World *w) {
         float nx = dx / d;
         float ny = dy / d;
 
-        /* Orient toward firing direction & reset reload cooldown */
+        /* Compute target facing & check melee-clash hold-fire / friendly-fire discipline */
+        float bfx = cosf(s->theta[target]);
+        float bfy = sinf(s->theta[target]);
+        float facing_dot = (-nx) * bfx + (-ny) * bfy;
+        size_t ff_agent = s->count;
+        int ff_near = is_archer ? ranged_nearby_friendlies(w, s->x[target], s->y[target],
+                                                           s->faction[a], ff_rad_px, &ff_agent) : 0;
+        if (is_archer && !explicit_target && ff_near > 0) {
+            if (ff_near >= 2) continue; /* hold fire into dense friendly melee */
+            if (facing_dot > 0.25f && world_randf(w) < 0.75f) continue; /* cautious over-shoulder fire */
+        }
+
+        /* Orient toward firing direction, consume quiver ammo & draw stamina, reset cooldown */
         s->theta[a] = atan2f(ny, nx);
         if (is_archer) {
-            s->attack_cd[a] = 1.55f + world_randf(w) * 0.50f;
+            if (s->ammo[a] > 0) s->ammo[a]--;
+            float draw_fat = (s->stamina[a] < 0.35f) ? 1.30f :
+                             ((s->stamina[a] < 0.60f) ? 1.12f : 1.0f);
+            s->attack_cd[a] = (1.60f + world_randf(w) * 0.50f) * draw_fat;
+            s->stamina[a] = fmaxf(0.15f, s->stamina[a] - 0.040f);
         } else {
             float jav_fat = (s->stamina[a] < 0.35f) ? 1.35f : 1.0f;
             s->attack_cd[a] = (2.15f + world_randf(w) * 0.60f) * jav_fat;
@@ -5734,60 +5857,91 @@ static void tick_ranged(World *w) {
         int t_shape = t_in_form ? mb->form_shape : -1;
 
         float dz = s->z[a] - s->z[target];
-        float hit_p = (is_archer ? 0.44f : 0.48f) + fmaxf(-0.10f, fminf(0.18f, dz * 0.08f)) - 0.14f * (d / max_r);
-        if (t_shape == FORM_SQUARE)        hit_p *= 1.55f; /* packed stationary box is an arrow magnet */
+        float hit_p = (is_archer ? 0.44f : 0.48f) + fmaxf(-0.10f, fminf(0.16f, dz * 0.07f)) - 0.14f * (d / max_r);
+        if (t_shape == FORM_SQUARE)        hit_p *= 1.35f; /* dense stationary box */
+        else if (t_shape == FORM_LINE || t_shape == FORM_WEDGE) hit_p *= 1.25f; /* packed ranks */
         else if (t_shape == FORM_SKIRMISH) hit_p *= 0.45f; /* loose staggered screen evades volleys */
-        if (s->unit_type[target] == UNIT_CAVALRY) hit_p *= 1.30f; /* horse + rider is a large target */
-        if (hit_p > 0.90f) hit_p = 0.90f;
+        if (s->unit_type[target] == UNIT_CAVALRY) hit_p *= 1.25f; /* horse + rider is a large target */
+        if (hit_p > 0.88f) hit_p = 0.88f;
         if (world_randf(w) > hit_p) continue;
 
-        /* Shield-wall / Testudo block vs. devastating flank/rear plunging volleys */
-        float bfx = cosf(s->theta[target]);
-        float bfy = sinf(s->theta[target]);
-        float facing_dot = (-nx) * bfx + (-ny) * bfy;
+        float elev_mult = 1.0f + fmaxf(-0.15f, fminf(0.30f, dz * 0.18f));
+        float base_dmg = 17.0f + world_randf(w) * 8.0f;
+
+        /* Friendly-fire risk when loosing arrows into friendly-occupied melee */
+        size_t victim = target;
         float arc_mult = 1.0f;
         float morale_shock = 0.025f;
-        if (t_shape == FORM_RING) {
-            /* 360-deg testudo/shield circle overhead cover */
-            arc_mult = 0.35f;
-            morale_shock = 0.010f;
-        } else if (t_shape == FORM_SKIRMISH) {
-            /* No shield wall in loose skirmish */
-            arc_mult = 1.00f;
-            morale_shock = 0.025f;
-        } else if (t_shape == FORM_SQUARE) {
-            /* Hollow square exposed to plunging overhead arrows */
-            arc_mult = 1.10f;
-            morale_shock = 0.045f;
-        } else if (facing_dot < -0.20f) {
-            arc_mult = 1.75f;
-            morale_shock = 0.075f;
-        } else if (facing_dot < 0.35f) {
-            arc_mult = 1.45f;
-            morale_shock = 0.050f;
-        } else if (t_in_form) {
-            /* Heavy javelins partially pierce/weigh down frontal shields better than light arrows */
-            arc_mult = is_archer ? 0.30f : 0.52f;
-            morale_shock = is_archer ? 0.012f : 0.022f;
+        int friendly_hit = 0;
+        if (is_archer && ff_near > 0 && ff_agent < s->count) {
+            float ff_prob = explicit_target
+                          ? fminf(0.42f, 0.14f * (float)ff_near)
+                          : ((facing_dot > 0.25f) ? 0.22f : 0.12f);
+            if (world_randf(w) < ff_prob) {
+                victim = ff_agent;
+                friendly_hit = 1;
+                arc_mult = 0.70f;
+                morale_shock = 0.040f;
+            }
         }
 
-        float elev_mult = 1.0f + fmaxf(-0.20f, fminf(0.45f, dz * 0.25f));
-        float dmg = (is_archer ? (23.0f + world_randf(w) * 10.0f) : (17.0f + world_randf(w) * 8.0f)) * arc_mult * elev_mult;
-        if (s->role[target] == ROLE_KING) {
-            /* Stray arrows cannot kill or capture the King from afar */
-            s->hp[target] = fmaxf(100.0f, s->hp[target] - dmg * 0.08f);
-        } else {
-            s->hp[target] -= dmg;
+        if (!friendly_hit) {
+            /* Sharp frontal shield-wall mitigation vs. full flank/rear/unshielded/cavalry lethality */
+            int t_shielded_inf = (t_in_form && s->unit_type[target] == UNIT_INFANTRY &&
+                                  t_shape != FORM_SKIRMISH);
+            int t_braced = (mb && mb->doctrine == DRILL_BRACE);
+            if (t_shielded_inf && t_shape == FORM_RING) {
+                /* 360-deg testudo/shield circle overhead cover (~82% mitigation for arrows) */
+                arc_mult = is_archer ? 0.18f : 0.42f;
+                morale_shock = is_archer ? 0.012f : 0.016f;
+            } else if (t_shielded_inf && t_shape == FORM_SQUARE) {
+                /* 4-faced shielded square (~80% mitigation for arrows, light suppression) */
+                arc_mult = is_archer ? 0.20f : 0.48f;
+                morale_shock = is_archer ? 0.018f : 0.026f;
+            } else if (facing_dot < -0.20f) {
+                /* Rear arc: unshielded back, devastating lethality & morale shock */
+                arc_mult = 1.85f;
+                morale_shock = 0.095f;
+            } else if (facing_dot < 0.35f) {
+                /* Flank arc: shields turned away, strong damage & morale shock */
+                arc_mult = 1.55f;
+                morale_shock = 0.070f;
+            } else if (t_shielded_inf) {
+                /* Frontal arc of shielded infantry: sharp arrow block + light suppression;
+                   heavy javelins partially pierce/weigh down frontal shields */
+                if (!is_archer) {
+                    arc_mult = 0.52f;
+                    morale_shock = 0.022f;
+                } else if (t_braced) {
+                    arc_mult = 0.16f;      /* 84% arrow mitigation in DRILL_BRACE */
+                    morale_shock = 0.014f;
+                } else {
+                    arc_mult = 0.26f;      /* 74% arrow mitigation in FORM_LINE */
+                    morale_shock = 0.016f;
+                }
+            } else {
+                /* Unshielded frontal targets: enemy archers, skirmishers, cavalry, or broken ranks */
+                arc_mult = 1.00f;
+                morale_shock = (s->unit_type[target] == UNIT_CAVALRY) ? 0.040f : 0.030f;
+            }
         }
-        s->panic[target] = fminf(1.0f, s->panic[target] + morale_shock * elev_mult);
-        if (s->hp[target] <= 0.0f && s->role[target] != ROLE_KING) {
-            s->hp[target] = 0.0f;
-            s->state[target] = AGENT_DEAD;
-            s->vx[target] = 0.0f;
-            s->vy[target] = 0.0f;
-            corpse_density_add(w, s->x[target], s->y[target]);
-            if (s->role[target] == ROLE_LEADER) {
-                Mob *mt_ldr = (target < w->map_cap) ? mob_ptr(w, w->agent_mob[target]) : NULL;
+
+        float dmg = base_dmg * arc_mult * elev_mult;
+        if (s->role[victim] == ROLE_KING) {
+            /* Stray arrows cannot kill or capture the King from afar */
+            s->hp[victim] = fmaxf(100.0f, s->hp[victim] - dmg * 0.08f);
+        } else {
+            s->hp[victim] -= dmg;
+        }
+        s->panic[victim] = fminf(1.0f, s->panic[victim] + morale_shock * elev_mult);
+        if (s->hp[victim] <= 0.0f && s->role[victim] != ROLE_KING) {
+            s->hp[victim] = 0.0f;
+            s->state[victim] = AGENT_DEAD;
+            s->vx[victim] = 0.0f;
+            s->vy[victim] = 0.0f;
+            corpse_density_add(w, s->x[victim], s->y[victim]);
+            if (s->role[victim] == ROLE_LEADER) {
+                Mob *mt_ldr = (victim < w->map_cap) ? mob_ptr(w, w->agent_mob[victim]) : NULL;
                 if (mt_ldr && mt_ldr->leader_shock_timer < 5.0f) mt_ldr->leader_shock_timer = 5.0f;
             }
         }
@@ -6503,7 +6657,7 @@ static void tick_target_pursuit(World *w) {
         }
         tx = clamp_on_map_x(tx);
         ty = clamp_on_map_y(ty);
-        if (m->unit_type == UNIT_ARCHER) {
+        if (m->unit_type == UNIT_ARCHER && mob_ammo_remaining(w, id) > 0) {
             if (m->mode == MODE_FORMATION && m->centroid_n > 0) {
                 float dx = tx - m->centroid_x;
                 float dy = ty - m->centroid_y;

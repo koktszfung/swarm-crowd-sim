@@ -236,6 +236,7 @@ void     mob_set_doctrine(World *world, MobId id, int doctrine);
 int      mob_doctrine(const World *world, MobId id);
 uint32_t mob_rotation_count(const World *world, MobId id);
 void     mob_set_unit_type(World *world, MobId id, uint8_t unit_type);
+int      mob_ammo_remaining(const World *world, MobId id);
 void     mob_set_target_king(World *world, MobId id, uint8_t enemy_faction);
 void     mob_set_target_mob(World *world, MobId id, MobId target_mob);
 MobId    mob_target_mob(const World *world, MobId id);

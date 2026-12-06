@@ -50,7 +50,7 @@ typedef struct {
     /* 2.5D terrain: vertical position & velocity (meters, m/s) for cliff falls */
     float *z;
     float *vz;
-    /* War-sim prototype: allegiance, health, stamina, melee cooldown, role, king capture, unit type */
+    /* War-sim prototype: allegiance, health, stamina, melee cooldown, role, king capture, unit type, ammo */
     uint8_t *faction;
     float *hp;
     float *stamina;
@@ -58,6 +58,7 @@ typedef struct {
     uint8_t *role;
     float *capture;
     uint8_t *unit_type;
+    int16_t *ammo;
     /* Stage 1 formations: persistent (file, rank) for file-closing & rank rotation */
     int16_t *form_file;
     int16_t *form_rank;

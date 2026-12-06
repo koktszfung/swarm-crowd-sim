@@ -208,7 +208,8 @@ static void issue_doctrine_turn_orders(World *w, float S,
     }
 
     if (na > 0) {
-        /* Archers maintain firing range (~16-21m) behind friendly screen or kite if rushed */
+        /* Archers maintain firing range (~16-21m) behind friendly screen or kite if rushed.
+           When dry of arrows, fall back behind friendly infantry or engage as light melee if alone. */
         float atx = nei > 0 ? eix : eax;
         float aty = nei > 0 ? eiy : eay;
         if (nea > 0 && nei > 0) {
@@ -223,17 +224,29 @@ static void issue_doctrine_turn_orders(World *w, float S,
         float uy = d > 1e-3f ? dy / d : 0.0f;
         float d_m = d / S;
         float face = atan2f(uy, ux);
-        Vec2 aanc;
-        if (d_m < 11.0f) {
-            aanc = clamp_arena(ax - ux * 6.5f * S, ay - uy * 6.5f * S);
-        } else if (d_m > 22.0f) {
-            float step = fminf(6.0f, d_m - 19.0f);
-            aanc = clamp_arena(ax + ux * step * S, ay + uy * step * S);
+        if (mob_ammo_remaining(w, my_arch) <= 0) {
+            if (ni > 0) {
+                Vec2 aanc = clamp_arena(ix + dir_home * 8.0f * S, iy);
+                mob_set_formation_auto(w, my_arch, aanc, face, FORM_SKIRMISH, 0.0f, 2, 0.80f);
+                mob_set_doctrine(w, my_arch, DRILL_SKIRMISH);
+            } else {
+                Vec2 aanc = clamp_arena(atx, aty);
+                mob_set_formation_auto(w, my_arch, aanc, face, FORM_LINE, 0.0f, 3, 0.80f);
+                mob_set_doctrine(w, my_arch, DRILL_NONE);
+            }
         } else {
-            aanc = clamp_arena(ax, ay);
+            Vec2 aanc;
+            if (d_m < 11.0f) {
+                aanc = clamp_arena(ax - ux * 6.5f * S, ay - uy * 6.5f * S);
+            } else if (d_m > 22.0f) {
+                float step = fminf(6.0f, d_m - 19.0f);
+                aanc = clamp_arena(ax + ux * step * S, ay + uy * step * S);
+            } else {
+                aanc = clamp_arena(ax, ay);
+            }
+            mob_set_formation_auto(w, my_arch, aanc, face, FORM_SKIRMISH, 0.0f, 2, 0.80f);
+            mob_set_doctrine(w, my_arch, DRILL_SKIRMISH);
         }
-        mob_set_formation_auto(w, my_arch, aanc, face, FORM_SKIRMISH, 0.0f, 2, 0.80f);
-        mob_set_doctrine(w, my_arch, DRILL_SKIRMISH);
     }
 }
 
@@ -361,6 +374,8 @@ enum CounterId {
     CTR_BRACE_VS_CAV_CHARGE,
     CTR_FLANK_VS_BRACE,
     CTR_SKIRMISH_VS_BRACE,
+    CTR_SHIELD_CAV_VS_ARCHERS,
+    CTR_ARCHERS_FLANK_INF,
     CTR_COUNT
 };
 
@@ -371,7 +386,9 @@ static const char *counter_names[CTR_COUNT] = {
     "Timed CAV+PUSH vs ROTATE",
     "BRACE vs CAV WEDGE+PUSH",
     "FLANK (2-wing) vs BRACE",
-    "SKIRMISH vs BRACE (ground)"
+    "SKIRMISH vs BRACE (ground)",
+    "BRACE+CAV vs Archer-Heavy",
+    "PIN+FLANK ARCHERS vs INF"
 };
 
 static const char *counter_expected[CTR_COUNT] = {
@@ -381,7 +398,9 @@ static const char *counter_expected[CTR_COUNT] = {
     "Blue(SHOCK) wins",
     "Blue(BRACE) wins",
     "Blue(FLANK) wins",
-    "No stall, concedes ground"
+    "No stall, concedes ground",
+    "Blue(BRACE+CAV) wins",
+    "Blue(FLANK ARC) wins"
 };
 
 static BattleResult run_counter_scenario(int cid, uint32_t seed, float max_time_s) {
@@ -396,8 +415,9 @@ static BattleResult run_counter_scenario(int cid, uint32_t seed, float max_time_
     MobParams b_cav_p = bench_params(3.45f * S, 0.85f, 0.35f * S, S, 0x1D4ED8u);
     MobParams r_cav_p = bench_params(3.45f * S, 0.85f, 0.35f * S, S, 0xB91C1Cu);
     MobParams b_arc_p = bench_params(1.55f * S, 0.55f, 0.22f * S, S, 0x38BDF8u);
+    MobParams r_arc_p = bench_params(1.55f * S, 0.55f, 0.22f * S, S, 0xF97316u);
 
-    MobId b1 = MOB_NONE, b2 = MOB_NONE, r1 = MOB_NONE;
+    MobId b1 = MOB_NONE, b2 = MOB_NONE, r1 = MOB_NONE, r2 = MOB_NONE;
     int init_b = 0, init_r = 0;
 
     if (cid == CTR_PUSH_VS_THIN_ROTATE) {
@@ -480,11 +500,45 @@ static BattleResult run_counter_scenario(int cid, uint32_t seed, float max_time_
         mob_set_faction(w, b2, 1); mob_set_unit_type(w, b2, UNIT_ARCHER);
         mob_set_faction(w, r1, 2); mob_set_unit_type(w, r1, UNIT_INFANTRY);
         init_b = 80; init_r = 80;
+    } else if (cid == CTR_SHIELD_CAV_VS_ARCHERS) {
+        /* Blue: 55 braced shielded infantry + 25 heavy cavalry vs Red: 20 screen inf + 60 archers */
+        b1 = mob_create(w, b_inf_p);
+        b2 = mob_create(w, b_cav_p);
+        r1 = mob_create(w, r_inf_p);
+        r2 = mob_create(w, r_arc_p);
+        mob_spawn_rect(w, b1, 55, region_rect(225.0f, 220.0f, 65.0f, 160.0f), seed * 13u + 1u);
+        mob_spawn_rect(w, b2, 25, region_rect(210.0f, 415.0f, 75.0f, 95.0f), seed * 13u + 2u);
+        mob_spawn_rect(w, r1, 20, region_rect(470.0f, 240.0f, 45.0f, 120.0f), seed * 13u + 3u);
+        mob_spawn_rect(w, r2, 60, region_rect(535.0f, 190.0f, 55.0f, 220.0f), seed * 13u + 4u);
+        mob_assign_masses(w, b1, 85.0f, 95.0f);
+        mob_assign_masses(w, r1, 80.0f, 90.0f);
+        mob_assign_masses(w, r2, 70.0f, 80.0f);
+        mob_set_faction(w, b1, 1); mob_set_unit_type(w, b1, UNIT_INFANTRY);
+        mob_set_faction(w, b2, 1); mob_set_unit_type(w, b2, UNIT_CAVALRY);
+        mob_set_faction(w, r1, 2); mob_set_unit_type(w, r1, UNIT_INFANTRY);
+        mob_set_faction(w, r2, 2); mob_set_unit_type(w, r2, UNIT_ARCHER);
+        init_b = 80; init_r = 80;
+    } else if (cid == CTR_ARCHERS_FLANK_INF) {
+        /* Blue: 65 pinning braced infantry (West) + 35 rear-flank archers (East) vs Red: 100 line infantry */
+        b1 = mob_create(w, b_inf_p);
+        b2 = mob_create(w, b_arc_p);
+        r1 = mob_create(w, r_inf_p);
+        mob_spawn_rect(w, b1, 65, region_rect(260.0f, 200.0f, 60.0f, 200.0f), seed * 13u + 1u);
+        mob_spawn_rect(w, b2, 35, region_rect(615.0f, 215.0f, 55.0f, 170.0f), seed * 13u + 2u);
+        mob_spawn_rect(w, r1, 100, region_rect(385.0f, 200.0f, 75.0f, 200.0f), seed * 13u + 3u);
+        mob_assign_masses(w, b1, 85.0f, 95.0f);
+        mob_assign_masses(w, b2, 70.0f, 80.0f);
+        mob_assign_masses(w, r1, 85.0f, 95.0f);
+        mob_set_faction(w, b1, 1); mob_set_unit_type(w, b1, UNIT_INFANTRY);
+        mob_set_faction(w, b2, 1); mob_set_unit_type(w, b2, UNIT_ARCHER);
+        mob_set_faction(w, r1, 2); mob_set_unit_type(w, r1, UNIT_INFANTRY);
+        init_b = 100; init_r = 100;
     }
 
     if (b1 != MOB_NONE) mob_set_retreat(w, b1, vec2(30.0f, 300.0f));
     if (b2 != MOB_NONE) mob_set_retreat(w, b2, vec2(30.0f, 300.0f));
     if (r1 != MOB_NONE) mob_set_retreat(w, r1, vec2(770.0f, 300.0f));
+    if (r2 != MOB_NONE) mob_set_retreat(w, r2, vec2(770.0f, 300.0f));
 
     Swarm *sw = world_swarm(w);
     for (size_t a = 0; a < sw->count; ++a) sw->theta[a] = (sw->faction[a] == 1) ? 0.0f : PI_F;
@@ -499,10 +553,11 @@ static BattleResult run_counter_scenario(int cid, uint32_t seed, float max_time_
     for (int step = 0; step < max_steps; ++step) {
         if ((step % WEGO_TURN_STEPS) == 0) {
             int turn = step / WEGO_TURN_STEPS;
-            float b1x = 300, b1y = 300, b2x = 250, b2y = 300, r1x = 500, r1y = 300;
+            float b1x = 300, b1y = 300, b2x = 250, b2y = 300, r1x = 500, r1y = 300, r2x = 560, r2y = 300;
             int nb1 = (b1 != MOB_NONE) ? mob_centroid_alive(w, b1, &b1x, &b1y) : 0;
             int nb2 = (b2 != MOB_NONE) ? mob_centroid_alive(w, b2, &b2x, &b2y) : 0;
             int nr1 = (r1 != MOB_NONE) ? mob_centroid_alive(w, r1, &r1x, &r1y) : 0;
+            int nr2 = (r2 != MOB_NONE) ? mob_centroid_alive(w, r2, &r2x, &r2y) : 0;
 
             if (cid == CTR_PUSH_VS_THIN_ROTATE) {
                 mob_set_formation_auto(w, b1, vec2(r1x + 15.0f, r1y), 0.0f, FORM_LINE, 0.0f, 4, 0.78f);
@@ -584,6 +639,71 @@ static BattleResult run_counter_scenario(int cid, uint32_t seed, float max_time_
                     Vec2 rdst = clamp_arena(r1x + ux * fminf(5.5f, d_m) * S, r1y + uy * fminf(5.5f, d_m) * S);
                     mob_set_formation_auto(w, r1, rdst, atan2f(uy, ux), FORM_LINE, 0.0f, 4, 0.78f);
                     mob_set_doctrine(w, r1, DRILL_BRACE);
+                }
+            } else if (cid == CTR_SHIELD_CAV_VS_ARCHERS) {
+                /* Blue braced shield line advances steadily; cavalry swings south into Red archers */
+                if (nb1 > 0) {
+                    float tx = nr1 > 0 ? r1x : r2x;
+                    float ty = nr1 > 0 ? r1y : r2y;
+                    float d_m = hypotf(tx - b1x, ty - b1y) / S;
+                    float ux = d_m > 1e-3f ? (tx - b1x) / (d_m * S) : 1.0f;
+                    float uy = d_m > 1e-3f ? (ty - b1y) / (d_m * S) : 0.0f;
+                    Vec2 bdst = clamp_arena(b1x + ux * fminf(6.0f, d_m) * S, b1y + uy * fminf(6.0f, d_m) * S);
+                    mob_set_formation_auto(w, b1, bdst, atan2f(uy, ux), FORM_LINE, 0.0f, 4, 0.76f);
+                    mob_set_doctrine(w, b1, DRILL_BRACE);
+                }
+                if (nb2 > 0) {
+                    float tx = nr2 > 0 ? r2x : r1x;
+                    float ty = nr2 > 0 ? r2y : r1y;
+                    Vec2 cdst = (turn == 0) ? clamp_arena(tx - 15.0f, 470.0f) : clamp_arena(tx + 15.0f, ty);
+                    float cface = atan2f(cdst.y - b2y, cdst.x - b2x);
+                    mob_set_formation_auto(w, b2, cdst, cface, FORM_WEDGE, 0.0f, 0, 0.95f);
+                    mob_set_doctrine(w, b2, DRILL_PUSH);
+                }
+                if (nr1 > 0) {
+                    float tx = nb1 > 0 ? b1x : b2x;
+                    mob_set_formation_auto(w, r1, vec2(0.5f * (tx + r1x) + 20.0f, 300.0f), PI_F, FORM_LINE, 0.0f, 2, 0.80f);
+                    mob_set_doctrine(w, r1, DRILL_NONE);
+                }
+                if (nr2 > 0) {
+                    float tx = nb2 > 0 ? b2x : b1x;
+                    float ty = nb2 > 0 ? b2y : b1y;
+                    float face_b = atan2f(ty - r2y, tx - r2x);
+                    if (mob_ammo_remaining(w, r2) > 0) {
+                        float d_m = hypotf(tx - r2x, ty - r2y) / S;
+                        float shift = (d_m < 14.0f) ? 6.0f : 0.0f;
+                        Vec2 adst = clamp_arena(r2x + shift * S, 270.0f);
+                        mob_set_formation_auto(w, r2, adst, face_b, FORM_SKIRMISH, 0.0f, 2, 0.80f);
+                        mob_set_doctrine(w, r2, DRILL_SKIRMISH);
+                    } else {
+                        mob_set_formation_auto(w, r2, vec2(tx, ty), face_b, FORM_LINE, 0.0f, 3, 0.80f);
+                        mob_set_doctrine(w, r2, DRILL_NONE);
+                    }
+                }
+            } else if (cid == CTR_ARCHERS_FLANK_INF) {
+                /* Blue b1 pins Red front; Blue b2 archers pour enfilade volleys into Red's rear-flank */
+                if (nb1 > 0) {
+                    mob_set_formation_auto(w, b1, vec2(r1x - 16.0f, r1y), 0.0f, FORM_LINE, 0.0f, 3, 0.78f);
+                    mob_set_doctrine(w, b1, DRILL_BRACE);
+                }
+                if (nb2 > 0) {
+                    float fface = atan2f(r1y - b2y, r1x - b2x);
+                    if (mob_ammo_remaining(w, b2) > 0) {
+                        Vec2 adst = clamp_arena(r1x + 14.0f * S, r1y);
+                        mob_set_formation_auto(w, b2, adst, fface, FORM_SKIRMISH, 0.0f, 2, 0.82f);
+                        mob_set_doctrine(w, b2, DRILL_NONE);
+                    } else {
+                        mob_set_formation_auto(w, b2, vec2(r1x, r1y), fface, FORM_LINE, 0.0f, 3, 0.80f);
+                        mob_set_doctrine(w, b2, DRILL_NONE);
+                    }
+                }
+                if (nr1 > 0) {
+                    /* Red fights pinned front facing West, exposing its flank/rear to Blue archers */
+                    float tx = nb1 > 0 ? b1x + 14.0f : b2x;
+                    float ty = nb1 > 0 ? b1y : b2y;
+                    float rface = nb1 > 0 ? PI_F : atan2f(ty - r1y, tx - r1x);
+                    mob_set_formation_auto(w, r1, vec2(tx, ty), rface, FORM_LINE, 0.0f, 4, 0.78f);
+                    mob_set_doctrine(w, r1, DRILL_NONE);
                 }
             }
         }

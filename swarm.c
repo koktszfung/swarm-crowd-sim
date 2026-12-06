@@ -76,6 +76,7 @@ Swarm* swarm_create(size_t initial_capacity) {
     swarm->role        = malloc(sizeof(*swarm->role) * initial_capacity);
     swarm->capture     = malloc(sizeof(*swarm->capture) * initial_capacity);
     swarm->unit_type   = malloc(sizeof(*swarm->unit_type) * initial_capacity);
+    swarm->ammo        = malloc(sizeof(*swarm->ammo) * initial_capacity);
     swarm->form_file   = malloc(sizeof(*swarm->form_file) * initial_capacity);
     swarm->form_rank   = malloc(sizeof(*swarm->form_rank) * initial_capacity);
     if (!swarm->r || !swarm->mass || !swarm->x || !swarm->y || !swarm->vx || !swarm->vy ||
@@ -84,7 +85,7 @@ Swarm* swarm_create(size_t initial_capacity) {
         !swarm->panic || !swarm->group_id || !swarm->exit_choice || !swarm->familiarity ||
         !swarm->z || !swarm->vz || !swarm->faction || !swarm->hp || !swarm->stamina ||
         !swarm->attack_cd || !swarm->role || !swarm->capture || !swarm->unit_type ||
-        !swarm->form_file || !swarm->form_rank) {
+        !swarm->ammo || !swarm->form_file || !swarm->form_rank) {
         fprintf(stderr, "Failed to allocate memory for Swarm property\n");
         swarm_destroy(swarm);
         return NULL;
@@ -130,6 +131,7 @@ bool swarm_reserve(Swarm *swarm, size_t extra_capacity) {
         !grow_u8_array(&swarm->role, new_capacity) ||
         !grow_float_array(&swarm->capture, new_capacity) ||
         !grow_u8_array(&swarm->unit_type, new_capacity) ||
+        !grow_i16_array(&swarm->ammo, new_capacity) ||
         !grow_i16_array(&swarm->form_file, new_capacity) ||
         !grow_i16_array(&swarm->form_rank, new_capacity)) {
         fprintf(stderr, "Failed to grow Swarm\n");
@@ -175,6 +177,7 @@ void swarm_add(Swarm *swarm, float r, float x, float y, float vx, float vy, floa
     swarm->role[i]        = ROLE_SOLDIER;
     swarm->capture[i]     = 0.0f;
     swarm->unit_type[i]   = UNIT_INFANTRY;
+    swarm->ammo[i]        = 0;
     swarm->form_file[i]   = -1;
     swarm->form_rank[i]   = -1;
 
@@ -215,6 +218,7 @@ void swarm_remove(Swarm *swarm, size_t i) {
         swarm->role[i]        = swarm->role[last];
         swarm->capture[i]     = swarm->capture[last];
         swarm->unit_type[i]   = swarm->unit_type[last];
+        swarm->ammo[i]        = swarm->ammo[last];
         swarm->form_file[i]   = swarm->form_file[last];
         swarm->form_rank[i]   = swarm->form_rank[last];
     }
@@ -252,6 +256,7 @@ void swarm_destroy(Swarm *swarm) {
     free(swarm->role);
     free(swarm->capture);
     free(swarm->unit_type);
+    free(swarm->ammo);
     free(swarm->form_file);
     free(swarm->form_rank);
 
