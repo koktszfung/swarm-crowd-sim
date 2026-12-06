@@ -21,11 +21,13 @@ static const uint8_t *baked_terrain_rgb(World *world, int w, int h,
     static float t_sig = -1.0f;
     UNUSED(bg_r); UNUSED(bg_g); UNUSED(bg_b);
 
-    float z0 = 0.0f, z1 = 0.0f, z2 = 0.0f;
+    float z0 = 0.0f, z1 = 0.0f, z2 = 0.0f, z3 = 0.0f, z4 = 0.0f;
     world_sample_terrain(world, 200.0f, 300.0f, &z0, NULL, NULL);
     world_sample_terrain(world, 400.0f, 300.0f, &z1, NULL, NULL);
     world_sample_terrain(world, 600.0f, 300.0f, &z2, NULL, NULL);
-    float sig = z0 * 13.0f + z1 * 37.0f + z2 * 71.0f;
+    world_sample_terrain(world, 520.0f, 175.0f, &z3, NULL, NULL);
+    world_sample_terrain(world, 520.0f, 430.0f, &z4, NULL, NULL);
+    float sig = z0 * 13.0f + z1 * 37.0f + z2 * 71.0f + z3 * 113.0f + z4 * 157.0f;
 
     if (!t_cache || t_w != w || t_h != h || t_world != world || fabsf(t_sig - sig) > 1e-4f) {
         uint8_t *nb = realloc(t_cache, (size_t)w * (size_t)h * 3u);
@@ -170,6 +172,52 @@ static const uint8_t *compose_smoke_rgb(World *world, int w, int h,
     return s_buf;
 }
 
+static const uint8_t *compose_deploy_rgb(World *world, int w, int h,
+                                         const uint8_t *base_rgb,
+                                         uint8_t bg_r, uint8_t bg_g, uint8_t bg_b) {
+    static uint8_t *d_buf = NULL;
+    static int d_w = 0, d_h = 0;
+    if (!d_buf || d_w != w || d_h != h) {
+        uint8_t *nb = realloc(d_buf, (size_t)w * (size_t)h * 3u);
+        if (!nb) return base_rgb;
+        d_buf = nb; d_w = w; d_h = h;
+    }
+    if (base_rgb) {
+        memcpy(d_buf, base_rgb, (size_t)w * (size_t)h * 3u);
+    } else {
+        for (int i = 0; i < w * h; ++i) {
+            d_buf[(size_t)i * 3u]     = bg_r;
+            d_buf[(size_t)i * 3u + 1] = bg_g;
+            d_buf[(size_t)i * 3u + 2] = bg_b;
+        }
+    }
+    for (uint8_t fac = 1; fac <= 2; ++fac) {
+        Region z;
+        world_deploy_zone(world, fac, &z);
+        int x0 = (int)floorf(z.x);
+        int y0 = (int)floorf(z.y);
+        int x1 = (int)ceilf(z.x + z.w);
+        int y1 = (int)ceilf(z.y + z.h);
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > w) x1 = w;
+        if (y1 > h) y1 = h;
+        uint8_t tr = (fac == 1) ? 58  : 220;
+        uint8_t tg = (fac == 1) ? 142 : 78;
+        uint8_t tb = (fac == 1) ? 245 : 74;
+        float alpha = (fac == 1) ? 0.14f : 0.07f;
+        for (int y = y0; y < y1; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                /* Subtle diagonal hatch on player (Blue) zone for crisp readability */
+                float a = alpha;
+                if (fac == 1 && (((x + y) % 16) == 0)) a += 0.06f;
+                scene_rgb_blend(d_buf, w, h, x, y, tr, tg, tb, a);
+            }
+        }
+    }
+    return d_buf;
+}
+
 void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario, int colour_mode) {
     if (!ops || !world) return;
     int w = WIN_WIDTH;
@@ -178,13 +226,16 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
 
     if (ops->fill_bg) ops->fill_bg(ops->ctx, bg_r, bg_g, bg_b);
 
-    /* 1. 2.5D terrain & smoke RGB backdrop */
+    /* 1. 2.5D terrain, smoke & WEGO_DEPLOY zone RGB backdrop */
     const uint8_t *bg_layer = NULL;
     if (world_terrain_enabled(world)) {
         bg_layer = baked_terrain_rgb(world, w, h, bg_r, bg_g, bg_b);
     }
     if (world_smoke_enabled(world)) {
         bg_layer = compose_smoke_rgb(world, w, h, bg_layer, bg_r, bg_g, bg_b);
+    }
+    if (world_wego_phase(world) == WEGO_DEPLOY) {
+        bg_layer = compose_deploy_rgb(world, w, h, bg_layer, bg_r, bg_g, bg_b);
     }
     if (bg_layer && ops->blit_rgb) {
         ops->blit_rgb(ops->ctx, bg_layer, w, h);
@@ -602,10 +653,22 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
                 ops->thick_line(ops->ctx, front_x, y, front_x, y_end, 2.2f, zr, zg, zb);
             }
             /* Subtle outer zone perimeter */
-            ops->thick_line(ops->ctx, x0, y0, x1, y0, 1.2f, zr, zg, zb);
-            ops->thick_line(ops->ctx, x0, y1, x1, y1, 1.2f, zr, zg, zb);
+            float perim_w = (fac == 1) ? 1.5f : 1.1f;
+            ops->thick_line(ops->ctx, x0, y0, x1, y0, perim_w, zr, zg, zb);
+            ops->thick_line(ops->ctx, x0, y1, x1, y1, perim_w, zr, zg, zb);
             float back_x = (fac == 1) ? x0 : x1;
-            ops->thick_line(ops->ctx, back_x, y0, back_x, y1, 1.2f, zr, zg, zb);
+            ops->thick_line(ops->ctx, back_x, y0, back_x, y1, perim_w, zr, zg, zb);
+            /* Crisp corner L-brackets highlighting exact deployment bounds */
+            float bl = fminf(18.0f, 0.2f * fminf(z.w, z.h));
+            float bw = (fac == 1) ? 2.6f : 1.8f;
+            ops->thick_line(ops->ctx, x0, y0, x0 + bl, y0, bw, zr, zg, zb);
+            ops->thick_line(ops->ctx, x0, y0, x0, y0 + bl, bw, zr, zg, zb);
+            ops->thick_line(ops->ctx, x1, y0, x1 - bl, y0, bw, zr, zg, zb);
+            ops->thick_line(ops->ctx, x1, y0, x1, y0 + bl, bw, zr, zg, zb);
+            ops->thick_line(ops->ctx, x0, y1, x0 + bl, y1, bw, zr, zg, zb);
+            ops->thick_line(ops->ctx, x0, y1, x0, y1 - bl, bw, zr, zg, zb);
+            ops->thick_line(ops->ctx, x1, y1, x1 - bl, y1, bw, zr, zg, zb);
+            ops->thick_line(ops->ctx, x1, y1, x1, y1 - bl, bw, zr, zg, zb);
         }
     }
     if (wego_ph != WEGO_OFF && wego_ph != WEGO_DEPLOY) {

@@ -264,6 +264,7 @@ static void find_zone_crest(const World *w, Region zone, float pref_x, float pre
     }
     for (float y = y0; y <= y1; y += 20.0f) {
         for (float x = x0; x <= x1; x += 20.0f) {
+            if (world_point_near_wall(w, x, y, 22.0f)) continue;
             float z = 0.0f;
             world_sample_terrain(w, x, y, &z, NULL, NULL);
             if (z > *best_z + 0.05f) {
@@ -443,10 +444,13 @@ void world_wego_ai_deploy_genome(World *w, uint8_t faction, const GeneralGenome 
         inf_mobs[j + 1] = key;
     }
 
-    /* Zone depth bands */
+    /* Zone depth bands & vertical center */
+    float zone_cy = zone.y + 0.5f * zone.h;
+    float mid_off  = fminf(95.0f,  zone.w * 0.34f);
+    float rear_off = fminf(155.0f, zone.w * 0.56f);
     float front_x = (faction == 1) ? (zone.x + zone.w - 34.0f) : (zone.x + 34.0f);
-    float mid_x   = front_x - fwd * 95.0f;
-    float rear_x  = front_x - fwd * 155.0f;
+    float mid_x   = front_x - fwd * mid_off;
+    float rear_x  = front_x - fwd * rear_off;
     /* Defensive posture starts slightly deeper inside deployment zone */
     if (g.w_def > g.w_agg + 0.15f) {
         front_x -= fwd * 22.0f;
@@ -454,7 +458,7 @@ void world_wego_ai_deploy_genome(World *w, uint8_t faction, const GeneralGenome 
         front_x += fwd * 10.0f;
     }
 
-    float wing_shift_y = g.wing_asymmetry * 72.0f; /* -North / +South */
+    float wing_shift_y = g.wing_asymmetry * fminf(72.0f, zone.h * 0.16f); /* -North / +South */
     float overload_fwd = fabsf(g.wing_asymmetry) * 28.0f;
     float crest_blend  = clampf_val(g.crest_affinity * 0.50f, 0.0f, 1.0f);
 
@@ -489,7 +493,7 @@ void world_wego_ai_deploy_genome(World *w, uint8_t faction, const GeneralGenome 
         if (i == 0) {
             /* Main center battle line */
             float ax = front_x;
-            float ay = 300.0f + wing_shift_y * 0.45f;
+            float ay = zone_cy + wing_shift_y * 0.45f;
             anchor = clamp_zone(ax, ay, zone);
             if (world_terrain_enabled(w) && g.crest_affinity > 0.50f) {
                 float cx = anchor.x, cy = anchor.y, cz = 0.0f, z0 = 0.0f;
@@ -507,7 +511,7 @@ void world_wego_ai_deploy_genome(World *w, uint8_t faction, const GeneralGenome 
         } else if (is_reserve[i]) {
             /* Rear reserve behind center/refused wing */
             float ax = rear_x;
-            float ay = 300.0f - wing_shift_y * 0.35f;
+            float ay = zone_cy - wing_shift_y * 0.35f;
             anchor = clamp_zone(ax, ay, zone);
             front_m = clampf_val(g.inf_frontage_m * 0.85f, 7.0f, 18.0f);
             doc = DRILL_ELASTIC_HOLD;
@@ -518,7 +522,7 @@ void world_wego_ai_deploy_genome(World *w, uint8_t faction, const GeneralGenome 
             if (flank_idx & 1) side = -side;
             flank_idx++;
             float ax = front_x - fwd * 14.0f + fwd * overload_fwd * 0.55f;
-            float ay = 300.0f + side * (125.0f + fabsf(g.wing_asymmetry) * 30.0f);
+            float ay = zone_cy + side * (fminf(125.0f, zone.h * 0.28f) + fabsf(g.wing_asymmetry) * 30.0f);
             anchor = clamp_zone(ax, ay, zone);
             front_m = clampf_val(g.inf_frontage_m * 0.90f, 7.0f, 18.0f);
             doc = (g.w_agg >= 1.15f) ? DRILL_PUSH : DRILL_ELASTIC_HOLD;
@@ -526,12 +530,11 @@ void world_wego_ai_deploy_genome(World *w, uint8_t faction, const GeneralGenome 
         }
 
         separate_anchor(&anchor, placed, n_placed, zone, 58.0f);
-        anchor = world_clamp_formation_anchor(w, mid, anchor, base_face, FORM_LINE, front_m, ranks, 0.78f, 4.5f);
-        anchor = clamp_zone(anchor.x, anchor.y, zone);
-        placed[n_placed++] = anchor;
-
         mob_set_doctrine(w, mid, doc);
         mob_set_formation_flex(w, mid, (doc == DRILL_ELASTIC_HOLD) ? g.elastic_flex_m : 0.0f);
+        anchor = world_clamp_formation_anchor_rect(w, mid, anchor, base_face, FORM_LINE,
+                                                   front_m, ranks, 0.78f, zone, 2.5f, 1.5f);
+        placed[n_placed++] = anchor;
         mob_deploy_formation(w, mid, anchor, base_face, FORM_LINE, front_m, ranks, 0.78f);
     }
 
@@ -541,14 +544,23 @@ void world_wego_ai_deploy_genome(World *w, uint8_t faction, const GeneralGenome 
         float default_side = (g.wing_asymmetry < -0.35f) ? 1.0f : -1.0f; /* usually North ridge unless North overloaded */
         if (i & 1) default_side = -default_side;
         float ax = mid_x + fwd * 30.0f;
-        float ay = (default_side < 0.0f) ? 128.0f : 472.0f;
+        float ay = zone_cy + default_side * fminf(172.0f, zone.h * 0.35f);
         Vec2 anchor = clamp_zone(ax, ay, zone);
 
         if (world_terrain_enabled(w) && g.crest_affinity > 0.20f) {
             float cx = anchor.x, cy = anchor.y, cz = 0.0f, z0 = 0.0f;
             world_sample_terrain(w, anchor.x, anchor.y, &z0, NULL, NULL);
-            /* Full-zone ridge scan so hilltop archers reliably claim the best crest */
-            find_zone_crest(w, zone, anchor.x, anchor.y, 0.0f, &cx, &cy, &cz);
+            /* Split multi-archer batteries across North/South zone halves so each claims its own ridge */
+            Region scan_zone = zone;
+            if (n_arch >= 2) {
+                if (default_side < 0.0f) {
+                    scan_zone.h = 0.5f * zone.h;
+                } else {
+                    scan_zone.y = zone_cy;
+                    scan_zone.h = 0.5f * zone.h;
+                }
+            }
+            find_zone_crest(w, scan_zone, anchor.x, anchor.y, 0.0f, &cx, &cy, &cz);
             if (cz > z0 + 0.15f || cz > 0.8f) {
                 float w_c = clampf_val(g.crest_affinity * 0.65f, 0.0f, 1.0f);
                 anchor = clamp_zone(anchor.x + (cx - anchor.x) * w_c,
@@ -558,13 +570,14 @@ void world_wego_ai_deploy_genome(World *w, uint8_t faction, const GeneralGenome 
 
         separate_anchor(&anchor, placed, n_placed, zone, 54.0f);
         float aface = atan2f(300.0f - anchor.y, 400.0f - anchor.x);
-        anchor = world_clamp_formation_anchor(w, mid, anchor, aface, FORM_SKIRMISH, 12.0f, 2, 0.80f, 4.5f);
-        anchor = clamp_zone(anchor.x, anchor.y, zone);
-        aface = atan2f(300.0f - anchor.y, 400.0f - anchor.x);
-        placed[n_placed++] = anchor;
-
         mob_set_doctrine(w, mid, DRILL_SKIRMISH);
         mob_set_formation_flex(w, mid, 0.0f);
+        anchor = world_clamp_formation_anchor_rect(w, mid, anchor, aface, FORM_SKIRMISH,
+                                                   12.0f, 2, 0.80f, zone, 2.5f, 1.5f);
+        aface = atan2f(300.0f - anchor.y, 400.0f - anchor.x);
+        anchor = world_clamp_formation_anchor_rect(w, mid, anchor, aface, FORM_SKIRMISH,
+                                                   12.0f, 2, 0.80f, zone, 2.5f, 1.5f);
+        placed[n_placed++] = anchor;
         mob_deploy_formation(w, mid, anchor, aface, FORM_SKIRMISH, 12.0f, 2, 0.80f);
     }
 
@@ -575,16 +588,15 @@ void world_wego_ai_deploy_genome(World *w, uint8_t faction, const GeneralGenome 
         if (i & 1) cav_side = -cav_side;
         float ax = (g.w_agg >= 1.15f) ? (front_x - fwd * 28.0f) : (mid_x + fwd * 36.0f);
         ax += fwd * overload_fwd * 0.45f;
-        float ay = 300.0f + cav_side * (165.0f + fabsf(g.wing_asymmetry) * 30.0f);
+        float ay = zone_cy + cav_side * (fminf(165.0f, zone.h * 0.34f) + fabsf(g.wing_asymmetry) * 30.0f);
         Vec2 anchor = clamp_zone(ax, ay, zone);
 
         separate_anchor(&anchor, placed, n_placed, zone, 58.0f);
-        anchor = world_clamp_formation_anchor(w, mid, anchor, base_face, FORM_WEDGE, 0.0f, 0, 1.05f, 4.5f);
-        anchor = clamp_zone(anchor.x, anchor.y, zone);
-        placed[n_placed++] = anchor;
-
         mob_set_doctrine(w, mid, DRILL_NONE);
         mob_set_formation_flex(w, mid, 0.0f);
+        anchor = world_clamp_formation_anchor_rect(w, mid, anchor, base_face, FORM_WEDGE,
+                                                   0.0f, 0, 1.05f, zone, 2.5f, 1.5f);
+        placed[n_placed++] = anchor;
         mob_deploy_formation(w, mid, anchor, base_face, FORM_WEDGE, 0.0f, 0, 1.05f);
     }
 
@@ -603,10 +615,32 @@ void world_wego_ai_deploy_genome(World *w, uint8_t faction, const GeneralGenome 
             if (kpad > 0.32f * (float)WIN_HEIGHT) kpad = 0.32f * (float)WIN_HEIGHT;
             Vec2 kpos = vec2(clampf_val(cmx - fwd * 12.0f * S, kpad, (float)WIN_WIDTH - kpad),
                              clampf_val(cmy, kpad, (float)WIN_HEIGHT - kpad));
-            kpos = clamp_zone(kpos.x, kpos.y, zone);
-            kpos.x = clampf_val(kpos.x, kpad, (float)WIN_WIDTH - kpad);
-            kpos.y = clampf_val(kpos.y, kpad, (float)WIN_HEIGHT - kpad);
+            /* Find Royal Guard ring mob if attached so its full ring footprint stays in-zone & wall-clear */
+            MobId gmob = MOB_NONE;
+            for (int i = 0; i < slots; ++i) {
+                const MobIntel *mi = &info[i];
+                if (mi->alive && mi->faction == faction && mi->id != kmob && mi->shape == FORM_RING) {
+                    gmob = mi->id;
+                    break;
+                }
+            }
+            Region kzone = zone;
+            float kx0 = fmaxf(kzone.x, kpad);
+            float ky0 = fmaxf(kzone.y, kpad);
+            float kx1 = fminf(kzone.x + kzone.w, (float)WIN_WIDTH - kpad);
+            float ky1 = fminf(kzone.y + kzone.h, (float)WIN_HEIGHT - kpad);
+            if (kx1 > kx0 + 8.0f && ky1 > ky0 + 8.0f) {
+                kzone = region_rect(kx0, ky0, kx1 - kx0, ky1 - ky0);
+            }
+            if (gmob != MOB_NONE) {
+                kpos = world_clamp_formation_anchor_rect(w, gmob, kpos, base_face, FORM_RING,
+                                                         0.0f, 0, 0.70f, kzone, 3.5f, 2.0f);
+            } else {
+                kpos = world_clamp_formation_anchor_rect(w, kmob, kpos, base_face, FORM_LINE,
+                                                         0.0f, 1, 0.80f, kzone, 3.5f, 2.0f);
+            }
             mob_set_retreat(w, kmob, kpos);
+            if (gmob != MOB_NONE) mob_set_retreat(w, gmob, kpos);
             mob_deploy_formation(w, kmob, kpos, base_face, FORM_LINE, 0.0f, 1, 0.80f);
         }
     }

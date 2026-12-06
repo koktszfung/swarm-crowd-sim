@@ -300,6 +300,11 @@ struct World {
     float rear_x[3];
     float rear_y[3];
     int has_rear[3];
+    /* Phase 3A: scenario deployment rectangles, faction roles & asymmetric timeout winner */
+    int has_deploy_zone[3];
+    Region deploy_zone[3];
+    int faction_role[3];
+    int timeout_winner;
 };
 
 static int mob_ok(const World *w, MobId id) {
@@ -734,6 +739,74 @@ static int overlaps_any(const Swarm *s, float x, float y, float r) {
     return 0;
 }
 
+static float point_seg_dist_sq(float px, float py, float x1, float y1, float x2, float y2,
+                               float *out_cx, float *out_cy) {
+    float dx = x2 - x1;
+    float dy = y2 - y1;
+    float len2 = dx * dx + dy * dy;
+    float t = 0.0f;
+    if (len2 > 1.0e-8f) {
+        t = ((px - x1) * dx + (py - y1) * dy) / len2;
+        if (t < 0.0f) t = 0.0f;
+        else if (t > 1.0f) t = 1.0f;
+    }
+    float cx = x1 + t * dx;
+    float cy = y1 + t * dy;
+    if (out_cx) *out_cx = cx;
+    if (out_cy) *out_cy = cy;
+    float ex = px - cx;
+    float ey = py - cy;
+    return ex * ex + ey * ey;
+}
+
+static int point_near_any_wall(const Walls *walls, float x, float y, float clearance_px) {
+    if (!walls || walls->count == 0) return 0;
+    float c2 = clearance_px * clearance_px;
+    for (size_t i = 0; i < walls->count; ++i) {
+        if (point_seg_dist_sq(x, y, walls->x1[i], walls->y1[i], walls->x2[i], walls->y2[i],
+                              NULL, NULL) < c2) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void push_point_from_walls(const Walls *walls, float *x, float *y, float clearance_px) {
+    if (!walls || walls->count == 0 || !x || !y) return;
+    float c2 = clearance_px * clearance_px;
+    for (int iter = 0; iter < 4; ++iter) {
+        int pushed = 0;
+        for (size_t i = 0; i < walls->count; ++i) {
+            float cx = 0.0f, cy = 0.0f;
+            float d2 = point_seg_dist_sq(*x, *y, walls->x1[i], walls->y1[i],
+                                         walls->x2[i], walls->y2[i], &cx, &cy);
+            if (d2 < c2) {
+                float d = sqrtf(d2);
+                float nx, ny;
+                if (d > 1.0e-4f) {
+                    nx = (*x - cx) / d;
+                    ny = (*y - cy) / d;
+                } else {
+                    float wx = walls->x2[i] - walls->x1[i];
+                    float wy = walls->y2[i] - walls->y1[i];
+                    float wl = sqrtf(wx * wx + wy * wy);
+                    nx = (wl > 1.0e-4f) ? (-wy / wl) : 1.0f;
+                    ny = (wl > 1.0e-4f) ? ( wx / wl) : 0.0f;
+                }
+                *x = cx + nx * (clearance_px + 0.5f);
+                *y = cy + ny * (clearance_px + 0.5f);
+                pushed = 1;
+            }
+        }
+        if (!pushed) break;
+    }
+}
+
+int world_point_near_wall(const World *w, float x, float y, float clearance_px) {
+    if (!w || !w->walls || w->walls->count == 0) return 0;
+    return point_near_any_wall(w->walls, x, y, clearance_px);
+}
+
 static size_t spawn_agents(World *w, MobId id, size_t n, Region region, int disc, uint32_t seed) {
     Mob *m = mob_ptr(w, id);
     if (!m || n == 0) return 0;
@@ -742,6 +815,7 @@ static size_t spawn_agents(World *w, MobId id, size_t n, Region region, int disc
     int attempts = 0;
     int limit = (int)n * 80;
     if (limit < 200) limit = 200;
+    int has_walls = (w->walls && w->walls->count > 0);
     while (placed < n && attempts < limit) {
         attempts++;
         float u = rng_unit(&rng);
@@ -759,6 +833,7 @@ static size_t spawn_agents(World *w, MobId id, size_t n, Region region, int disc
         if (!point_in_region(region, disc, x, y, radius)) continue;
         if (x - radius < 0.0f || y - radius < 0.0f ||
             x + radius > (float)WIN_WIDTH || y + radius > (float)WIN_HEIGHT) continue;
+        if (has_walls && point_near_any_wall(w->walls, x, y, radius + 3.0f)) continue;
         if (overlaps_any(w->swarm, x, y, radius)) continue;
         size_t before = w->swarm->count;
         swarm_add(w->swarm, radius, x, y, 0.0f, 0.0f, 0.0f, 0.0f);
@@ -4508,19 +4583,18 @@ static void refresh_formations(World *w) {
     free(heap_buf);
 }
 
-Vec2 world_clamp_formation_anchor(const World *w, MobId id, Vec2 anchor, float facing_rad,
-                                  int shape, float frontage_m, int target_ranks, float spacing_m,
-                                  float edge_margin_m) {
-    if (!w) return anchor;
-    float S = w->px_per_meter > 0.1f ? w->px_per_meter : 18.0f;
-    float margin_px = fmaxf(24.0f, (edge_margin_m > 0.0f ? edge_margin_m : 4.5f) * S);
-    float max_m = 0.25f * (float)(WIN_HEIGHT < WIN_WIDTH ? WIN_HEIGHT : WIN_WIDTH);
-    if (margin_px > max_m) margin_px = max_m;
-
+static void compute_formation_extents(const World *w, MobId id, int shape,
+                                      float frontage_m, int target_ranks, float spacing_m,
+                                      int enforce_min_snap_sp,
+                                      float *out_lat_min, float *out_lat_max,
+                                      float *out_dep_min, float *out_dep_max,
+                                      float *out_max_r) {
+    float S = (w && w->px_per_meter > 0.1f) ? w->px_per_meter : 18.0f;
     int n = 0;
     int anchor_agent = -1;
     int form_cols = 0;
     int doctrine = DRILL_NONE;
+    float max_r = 2.5f;
     if (mob_ok(w, id)) {
         const Mob *m = &w->mobs[id];
         anchor_agent = m->form_anchor_agent;
@@ -4529,11 +4603,17 @@ Vec2 world_clamp_formation_anchor(const World *w, MobId id, Vec2 anchor, float f
         const Swarm *s = w->swarm;
         if (s) {
             for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
-                if (w->agent_mob[a] == id && s->state[a] == AGENT_ACTIVE) n++;
+                if (w->agent_mob[a] == id && s->state[a] == AGENT_ACTIVE) {
+                    if (s->r[a] > max_r) max_r = s->r[a];
+                    n++;
+                }
             }
             if (n == 0) {
                 for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
-                    if (w->agent_mob[a] == id && s->state[a] != AGENT_DEAD) n++;
+                    if (w->agent_mob[a] == id && s->state[a] != AGENT_DEAD) {
+                        if (s->r[a] > max_r) max_r = s->r[a];
+                        n++;
+                    }
                 }
             }
         }
@@ -4545,6 +4625,10 @@ Vec2 world_clamp_formation_anchor(const World *w, MobId id, Vec2 anchor, float f
     else if (shape == FORM_RING) sp_m = fminf(sp_m, 0.70f);
     if (doctrine == DRILL_BRACE && (shape == FORM_LINE || shape == FORM_SQUARE)) {
         sp_m *= 0.82f;
+    }
+    if (enforce_min_snap_sp) {
+        float min_sp_m = (max_r > 0.0f) ? ((2.08f * max_r) / S) : 0.45f;
+        if (sp_m < min_sp_m) sp_m = min_sp_m;
     }
     float sp = sp_m * S;
 
@@ -4623,12 +4707,25 @@ Vec2 world_clamp_formation_anchor(const World *w, MobId id, Vec2 anchor, float f
         dep_min = -half; dep_max = half;
     }
 
+    if (out_lat_min) *out_lat_min = lat_min;
+    if (out_lat_max) *out_lat_max = lat_max;
+    if (out_dep_min) *out_dep_min = dep_min;
+    if (out_dep_max) *out_dep_max = dep_max;
+    if (out_max_r)   *out_max_r   = max_r;
+}
+
+static void rotate_extents_aabb(float facing_rad,
+                                float lat_min, float lat_max,
+                                float dep_min, float dep_max,
+                                float pad_px,
+                                float *out_dx_min, float *out_dx_max,
+                                float *out_dy_min, float *out_dy_max) {
     float fx = cosf(facing_rad);
     float fy = sinf(facing_rad);
     float rx = -fy;
     float ry = fx;
-    const float lats[2] = {lat_min, lat_max};
-    const float deps[2] = {dep_min, dep_max};
+    const float lats[2] = {lat_min - pad_px, lat_max + pad_px};
+    const float deps[2] = {dep_min - pad_px, dep_max + pad_px};
     float dx_min = 1e9f, dx_max = -1e9f, dy_min = 1e9f, dy_max = -1e9f;
     for (int il = 0; il < 2; ++il) {
         for (int idp = 0; idp < 2; ++idp) {
@@ -4640,6 +4737,141 @@ Vec2 world_clamp_formation_anchor(const World *w, MobId id, Vec2 anchor, float f
             if (dy > dy_max) dy_max = dy;
         }
     }
+    *out_dx_min = dx_min;
+    *out_dx_max = dx_max;
+    *out_dy_min = dy_min;
+    *out_dy_max = dy_max;
+}
+
+/* Exact Liang-Barsky segment-vs-AABB intersection test in 2D */
+static int seg_hits_aabb(float x0, float y0, float x1, float y1,
+                         float minx, float maxx, float miny, float maxy) {
+    float dx = x1 - x0;
+    float dy = y1 - y0;
+    float t0 = 0.0f, t1 = 1.0f;
+    const float p[4] = {-dx, dx, -dy, dy};
+    const float q[4] = {x0 - minx, maxx - x0, y0 - miny, maxy - y0};
+    for (int i = 0; i < 4; ++i) {
+        if (fabsf(p[i]) < 1.0e-8f) {
+            if (q[i] < 0.0f) return 0;
+        } else {
+            float r = q[i] / p[i];
+            if (p[i] < 0.0f) {
+                if (r > t1) return 0;
+                if (r > t0) t0 = r;
+            } else {
+                if (r < t0) return 0;
+                if (r < t1) t1 = r;
+            }
+        }
+    }
+    return t0 <= t1;
+}
+
+static int formation_obb_hits_wall(const Walls *walls, Vec2 anchor, float facing_rad,
+                                   float lat_min, float lat_max, float dep_min, float dep_max,
+                                   float wall_pad_px) {
+    if (!walls || walls->count == 0) return 0;
+    float fx = cosf(facing_rad);
+    float fy = sinf(facing_rad);
+    float rx = -fy;
+    float ry = fx;
+    float umin = lat_min - wall_pad_px;
+    float umax = lat_max + wall_pad_px;
+    float vmin = dep_min - wall_pad_px;
+    float vmax = dep_max + wall_pad_px;
+    for (size_t i = 0; i < walls->count; ++i) {
+        float ax1 = walls->x1[i] - anchor.x;
+        float ay1 = walls->y1[i] - anchor.y;
+        float ax2 = walls->x2[i] - anchor.x;
+        float ay2 = walls->y2[i] - anchor.y;
+        float u1 = ax1 * rx + ay1 * ry;
+        float v1 = ax1 * fx + ay1 * fy;
+        float u2 = ax2 * rx + ay2 * ry;
+        float v2 = ax2 * fx + ay2 * fy;
+        if (seg_hits_aabb(u1, v1, u2, v2, umin, umax, vmin, vmax)) return 1;
+    }
+    return 0;
+}
+
+static Vec2 find_wall_clear_anchor(const Walls *walls, Vec2 anchor, float facing_rad,
+                                   float lat_min, float lat_max, float dep_min, float dep_max,
+                                   float x_lo, float x_hi, float y_lo, float y_hi,
+                                   float wall_pad_px, float min_pad_px) {
+    if (!walls || walls->count == 0) return anchor;
+    if (!formation_obb_hits_wall(walls, anchor, facing_rad, lat_min, lat_max, dep_min, dep_max, wall_pad_px)) {
+        return anchor;
+    }
+    float pads[2] = {wall_pad_px, min_pad_px};
+    const float radii[10] = {8.0f, 16.0f, 24.0f, 36.0f, 48.0f, 64.0f, 84.0f, 110.0f, 140.0f, 180.0f};
+    for (int pi = 0; pi < 2; ++pi) {
+        float pad = pads[pi];
+        int found = 0;
+        Vec2 best = anchor;
+        float best_d2 = 1.0e30f;
+        /* Concentric ring search around clamped anchor */
+        for (int ri = 0; ri < 10 && !found; ++ri) {
+            float rad = radii[ri];
+            for (int ai = 0; ai < 16; ++ai) {
+                float ang = (float)ai * (6.2831853f / 16.0f);
+                float cx = anchor.x + cosf(ang) * rad;
+                float cy = anchor.y + sinf(ang) * rad;
+                if (cx < x_lo) cx = x_lo;
+                if (cx > x_hi) cx = x_hi;
+                if (cy < y_lo) cy = y_lo;
+                if (cy > y_hi) cy = y_hi;
+                Vec2 cand = vec2(cx, cy);
+                if (!formation_obb_hits_wall(walls, cand, facing_rad, lat_min, lat_max, dep_min, dep_max, pad)) {
+                    float d2 = (cx - anchor.x) * (cx - anchor.x) + (cy - anchor.y) * (cy - anchor.y);
+                    if (d2 < best_d2) {
+                        best_d2 = d2;
+                        best = cand;
+                        found = 1;
+                    }
+                }
+            }
+        }
+        /* Coarse fallback grid across valid anchor box */
+        if (!found) {
+            for (int gy = 0; gy <= 8; ++gy) {
+                float ty = (float)gy / 8.0f;
+                float cy = y_lo + (y_hi - y_lo) * ty;
+                for (int gx = 0; gx <= 8; ++gx) {
+                    float tx = (float)gx / 8.0f;
+                    float cx = x_lo + (x_hi - x_lo) * tx;
+                    Vec2 cand = vec2(cx, cy);
+                    if (!formation_obb_hits_wall(walls, cand, facing_rad, lat_min, lat_max, dep_min, dep_max, pad)) {
+                        float d2 = (cx - anchor.x) * (cx - anchor.x) + (cy - anchor.y) * (cy - anchor.y);
+                        if (d2 < best_d2) {
+                            best_d2 = d2;
+                            best = cand;
+                            found = 1;
+                        }
+                    }
+                }
+            }
+        }
+        if (found) return best;
+    }
+    return anchor;
+}
+
+Vec2 world_clamp_formation_anchor(const World *w, MobId id, Vec2 anchor, float facing_rad,
+                                  int shape, float frontage_m, int target_ranks, float spacing_m,
+                                  float edge_margin_m) {
+    if (!w) return anchor;
+    float S = w->px_per_meter > 0.1f ? w->px_per_meter : 18.0f;
+    float margin_px = fmaxf(24.0f, (edge_margin_m > 0.0f ? edge_margin_m : 4.5f) * S);
+    float max_m = 0.25f * (float)(WIN_HEIGHT < WIN_WIDTH ? WIN_HEIGHT : WIN_WIDTH);
+    if (margin_px > max_m) margin_px = max_m;
+
+    float lat_min = 0.0f, lat_max = 0.0f, dep_min = 0.0f, dep_max = 0.0f, max_r = 2.5f;
+    compute_formation_extents(w, id, shape, frontage_m, target_ranks, spacing_m, 0,
+                              &lat_min, &lat_max, &dep_min, &dep_max, &max_r);
+
+    float dx_min = 0.0f, dx_max = 0.0f, dy_min = 0.0f, dy_max = 0.0f;
+    rotate_extents_aabb(facing_rad, lat_min, lat_max, dep_min, dep_max, 0.0f,
+                        &dx_min, &dx_max, &dy_min, &dy_max);
 
     float x_lo = margin_px - dx_min;
     float x_hi = ((float)WIN_WIDTH - margin_px) - dx_max;
@@ -4647,17 +4879,99 @@ Vec2 world_clamp_formation_anchor(const World *w, MobId id, Vec2 anchor, float f
     float y_hi = ((float)WIN_HEIGHT - margin_px) - dy_max;
     float cx = anchor.x;
     float cy = anchor.y;
-    if (x_lo > x_hi) cx = 0.5f * (x_lo + x_hi);
-    else {
+    if (x_lo > x_hi) {
+        cx = 0.5f * (x_lo + x_hi);
+        x_lo = x_hi = cx;
+    } else {
         if (cx < x_lo) cx = x_lo;
         if (cx > x_hi) cx = x_hi;
     }
-    if (y_lo > y_hi) cy = 0.5f * (y_lo + y_hi);
-    else {
+    if (y_lo > y_hi) {
+        cy = 0.5f * (y_lo + y_hi);
+        y_lo = y_hi = cy;
+    } else {
         if (cy < y_lo) cy = y_lo;
         if (cy > y_hi) cy = y_hi;
     }
-    return vec2(cx, cy);
+    Vec2 res = vec2(cx, cy);
+    if (w->walls && w->walls->count > 0) {
+        float wpad = fmaxf(max_r + 5.0f, 1.0f * S);
+        res = find_wall_clear_anchor(w->walls, res, facing_rad, lat_min, lat_max, dep_min, dep_max,
+                                     x_lo, x_hi, y_lo, y_hi, wpad, max_r + 3.0f);
+    }
+    return res;
+}
+
+Vec2 world_clamp_formation_anchor_rect(const World *w, MobId id, Vec2 anchor, float facing_rad,
+                                       int shape, float frontage_m, int target_ranks, float spacing_m,
+                                       Region bounds, float border_margin_m, float wall_margin_m) {
+    if (!w) return anchor;
+    float S = w->px_per_meter > 0.1f ? w->px_per_meter : 18.0f;
+    float bm = fmaxf(20.0f, (border_margin_m > 0.0f ? border_margin_m : 2.5f) * S);
+    float max_bm = 0.25f * (float)(WIN_HEIGHT < WIN_WIDTH ? WIN_HEIGHT : WIN_WIDTH);
+    if (bm > max_bm) bm = max_bm;
+
+    float rx0 = bounds.x;
+    float rx1 = bounds.x + bounds.w;
+    float ry0 = bounds.y;
+    float ry1 = bounds.y + bounds.h;
+    if (rx0 < bm) rx0 = bm;
+    if (rx1 > (float)WIN_WIDTH - bm) rx1 = (float)WIN_WIDTH - bm;
+    if (ry0 < bm) ry0 = bm;
+    if (ry1 > (float)WIN_HEIGHT - bm) ry1 = (float)WIN_HEIGHT - bm;
+    if (rx0 > rx1) { rx0 = rx1 = 0.5f * (rx0 + rx1); }
+    if (ry0 > ry1) { ry0 = ry1 = 0.5f * (ry0 + ry1); }
+
+    float lat_min = 0.0f, lat_max = 0.0f, dep_min = 0.0f, dep_max = 0.0f, max_r = 2.5f;
+    compute_formation_extents(w, id, shape, frontage_m, target_ranks, spacing_m, 1,
+                              &lat_min, &lat_max, &dep_min, &dep_max, &max_r);
+
+    float dx_min = 0.0f, dx_max = 0.0f, dy_min = 0.0f, dy_max = 0.0f;
+    rotate_extents_aabb(facing_rad, lat_min, lat_max, dep_min, dep_max, max_r + 2.0f,
+                        &dx_min, &dx_max, &dy_min, &dy_max);
+
+    float x_lo = rx0 - dx_min;
+    float x_hi = rx1 - dx_max;
+    float y_lo = ry0 - dy_min;
+    float y_hi = ry1 - dy_max;
+    float cx = anchor.x;
+    float cy = anchor.y;
+    if (x_lo > x_hi) {
+        cx = 0.5f * (x_lo + x_hi);
+        if (cx < rx0) cx = rx0;
+        if (cx > rx1) cx = rx1;
+        x_lo = x_hi = cx;
+    } else {
+        if (cx < x_lo) cx = x_lo;
+        if (cx > x_hi) cx = x_hi;
+    }
+    if (y_lo > y_hi) {
+        cy = 0.5f * (y_lo + y_hi);
+        if (cy < ry0) cy = ry0;
+        if (cy > ry1) cy = ry1;
+        y_lo = y_hi = cy;
+    } else {
+        if (cy < y_lo) cy = y_lo;
+        if (cy > y_hi) cy = y_hi;
+    }
+
+    Vec2 res = vec2(cx, cy);
+    if (w->walls && w->walls->count > 0) {
+        float wpad = fmaxf(max_r + 5.0f, (wall_margin_m > 0.0f ? wall_margin_m : 1.2f) * S);
+        res = find_wall_clear_anchor(w->walls, res, facing_rad, lat_min, lat_max, dep_min, dep_max,
+                                     x_lo, x_hi, y_lo, y_hi, wpad, max_r + 3.0f);
+    }
+    return res;
+}
+
+Vec2 world_clamp_formation_in_zone(const World *w, uint8_t faction, MobId id, Vec2 anchor,
+                                   float facing_rad, int shape, float frontage_m,
+                                   int target_ranks, float spacing_m,
+                                   float border_margin_m, float wall_margin_m) {
+    Region z;
+    world_deploy_zone(w, faction, &z);
+    return world_clamp_formation_anchor_rect(w, id, anchor, facing_rad, shape, frontage_m,
+                                             target_ranks, spacing_m, z, border_margin_m, wall_margin_m);
 }
 
 void mob_snap_formation(World *w, MobId id) {
@@ -4884,12 +5198,32 @@ void mob_snap_formation(World *w, MobId id) {
         m->form_dirty = 0;
     }
 
-    /* Snap every active agent cleanly onto its computed slot inside map bounds */
+    /* Snap every active agent cleanly onto its computed slot inside map bounds (and clear of walls) */
+    int has_walls = (w->walls && w->walls->count > 0);
     for (int i = 0; i < n; ++i) {
         uint32_t a = buf[i].agent;
         float margin = fmaxf(12.0f, s->r[a] + 4.0f);
         float nx = w->slot_x[a];
         float ny = w->slot_y[a];
+        if (has_walls) {
+            if (!walls_los_clear(w->walls, m->form_x, m->form_y, nx, ny)) {
+                float lo = 0.0f, hi = 1.0f;
+                for (int it = 0; it < 10; ++it) {
+                    float mid = 0.5f * (lo + hi);
+                    float px = m->form_x + (nx - m->form_x) * mid;
+                    float py = m->form_y + (ny - m->form_y) * mid;
+                    if (walls_los_clear(w->walls, m->form_x, m->form_y, px, py) &&
+                        !point_near_any_wall(w->walls, px, py, s->r[a] + 3.0f)) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                nx = m->form_x + (nx - m->form_x) * lo;
+                ny = m->form_y + (ny - m->form_y) * lo;
+            }
+            push_point_from_walls(w->walls, &nx, &ny, s->r[a] + 3.0f);
+        }
         if (nx < margin) nx = margin;
         if (nx > (float)WIN_WIDTH - margin) nx = (float)WIN_WIDTH - margin;
         if (ny < margin) ny = margin;
@@ -4930,6 +5264,11 @@ void mob_deploy_formation(World *w, MobId id, Vec2 anchor, float facing_rad,
         float margin = fmaxf(16.0f, s->r[(size_t)king_agent] + 6.0f);
         float kx = fmaxf(margin, fminf((float)WIN_WIDTH - margin, anchor.x));
         float ky = fmaxf(margin, fminf((float)WIN_HEIGHT - margin, anchor.y));
+        if (w->walls && w->walls->count > 0) {
+            push_point_from_walls(w->walls, &kx, &ky, s->r[(size_t)king_agent] + 8.0f);
+            kx = fmaxf(margin, fminf((float)WIN_WIDTH - margin, kx));
+            ky = fmaxf(margin, fminf((float)WIN_HEIGHT - margin, ky));
+        }
         s->x[(size_t)king_agent] = kx;
         s->y[(size_t)king_agent] = ky;
         s->vx[(size_t)king_agent] = 0.0f;
@@ -6327,9 +6666,19 @@ static void tick_command_hierarchy(World *w) {
     }
 }
 
+void world_set_deploy_zone(World *w, uint8_t faction, Region zone) {
+    if (!w || (faction != 1 && faction != 2)) return;
+    if (zone.w < 1.0f || zone.h < 1.0f) return;
+    w->deploy_zone[faction] = zone;
+    w->has_deploy_zone[faction] = 1;
+}
+
 void world_deploy_zone(const World *w, uint8_t faction, Region *out) {
-    (void)w;
     if (!out) return;
+    if (w && (faction == 1 || faction == 2) && w->has_deploy_zone[faction]) {
+        *out = w->deploy_zone[faction];
+        return;
+    }
     float margin_x = 48.0f;
     float margin_y = 56.0f;
     float h = (float)WIN_HEIGHT - 2.0f * margin_y;
@@ -6340,6 +6689,79 @@ void world_deploy_zone(const World *w, uint8_t faction, Region *out) {
     } else {
         *out = region_rect(margin_x, margin_y, (float)WIN_WIDTH - 2.0f * margin_x, h);
     }
+}
+
+void world_set_faction_role(World *w, uint8_t faction, int role) {
+    if (!w || (faction != 1 && faction != 2)) return;
+    if (role != FACTION_ROLE_SYMMETRIC && role != FACTION_ROLE_ATTACKER && role != FACTION_ROLE_DEFENDER) {
+        role = FACTION_ROLE_SYMMETRIC;
+    }
+    w->faction_role[faction] = role;
+}
+
+int world_faction_role(const World *w, uint8_t faction) {
+    if (!w || (faction != 1 && faction != 2)) return FACTION_ROLE_SYMMETRIC;
+    return w->faction_role[faction];
+}
+
+void world_set_timeout_winner(World *w, int faction) {
+    if (!w) return;
+    if (faction != 0 && faction != 1 && faction != 2) faction = 0;
+    w->timeout_winner = faction;
+}
+
+int world_timeout_winner(const World *w) {
+    return w ? w->timeout_winner : 0;
+}
+
+int world_battle_winner(const World *w, int timed_out, int *out_outcome) {
+    if (out_outcome) *out_outcome = OUTCOME_ONGOING;
+    if (!w) return 0;
+
+    if (world_king_captured(w, 2)) {
+        if (out_outcome) *out_outcome = OUTCOME_KING_CAPTURE;
+        return 1;
+    }
+    if (world_king_captured(w, 1)) {
+        if (out_outcome) *out_outcome = OUTCOME_KING_CAPTURE;
+        return 2;
+    }
+
+    int b_combat = 0, r_combat = 0, b_total = 0, r_total = 0;
+    if (w->swarm) {
+        const Swarm *s = w->swarm;
+        for (size_t a = 0; a < s->count; ++a) {
+            if (s->faction[a] == 1) {
+                if (s->role[a] != ROLE_KING) {
+                    b_total++;
+                    if (s->state[a] == AGENT_ACTIVE) b_combat++;
+                }
+            } else if (s->faction[a] == 2) {
+                if (s->role[a] != ROLE_KING) {
+                    r_total++;
+                    if (s->state[a] == AGENT_ACTIVE) r_combat++;
+                }
+            }
+        }
+    }
+    if (r_total > 0 && r_combat == 0 && b_combat > 0) {
+        if (out_outcome) *out_outcome = OUTCOME_ARMY_WIPE;
+        return 1;
+    }
+    if (b_total > 0 && b_combat == 0 && r_combat > 0) {
+        if (out_outcome) *out_outcome = OUTCOME_ARMY_WIPE;
+        return 2;
+    }
+
+    if (timed_out) {
+        if (w->timeout_winner == 1 || w->timeout_winner == 2) {
+            if (out_outcome) *out_outcome = OUTCOME_TIMEOUT_DEFENDER;
+            return w->timeout_winner;
+        }
+        if (out_outcome) *out_outcome = OUTCOME_TIMEOUT_DRAW;
+        return 0;
+    }
+    return 0;
 }
 
 void world_wego_set_phase(World *w, int phase, int turn_number, int steps_left) {

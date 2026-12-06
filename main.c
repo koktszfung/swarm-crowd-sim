@@ -79,17 +79,19 @@ static void camera_zoom_at(Camera *cam, float sx, float sy, float factor) {
 static void usage(void) {
     fprintf(stderr,
             "usage:\n"
-            "  ./main [--wego] [--seed S]\n"
-            "  ./main --headless --scenario war_shukai --seed S --steps N --csv out.csv [--frames dir] [--stride K]\n"
+            "  ./main [--scenario NAME] [--wego] [--seed S] [--steps N]\n"
+            "  ./main --headless --scenario NAME --seed S --steps N [--wego] [--csv out.csv] [--frames dir] [--stride K]\n"
             "  ./main --bench\n"
-            "  ./main --record war_shukai --seed S --out file.mp4\n"
-            "  ./main --shot war_shukai --seed S --out file.ppm\n"
+            "  ./main --record NAME --seed S --out file.mp4\n"
+            "  ./main --shot NAME --seed S --out file.ppm\n"
+            "scenarios:\n"
+            "  war_shukai  |  war_ridge_assault  |  war_choke_pass  |  war_hammer_anvil\n"
             "controls:\n"
             "  Wheel / - =: zoom to cursor   WASD / Middle-Drag / Alt+Drag: pan   R/Home: fit map   F: focus unit\n"
             "  Left-Click / Box-Drag / 1-8: select friendly units (Shift: multi-select)   Tab: next unordered unit\n"
             "  Right-Click: move / attack enemy   Right-Drag: deploy formation front line\n"
             "  Backspace/Esc: cancel order   Q: formation   E: doctrine   T: ranks (deploy)   X: delay   Y: auto-deploy\n"
-            "  Enter: start battle / commit turn   V: WEGO/Live   Space: pause   [ ]: speed   F5: restart   F1: debug\n");
+            "  Enter: start battle / commit turn   V: WEGO/Live   Space: pause   [ ]: speed   F5: restart   F6: next map   F1: debug\n");
 }
 
 typedef struct {
@@ -142,7 +144,7 @@ static int parse_cli(int argc, char **argv, Cli *cli) {
     }
     if (!seed_set) cli->seed = cli->headless ? 1u : 0u;
     if (cli->bench || cli->record || cli->shot) return 1;
-    if (cli->headless && (!cli->scenario || !cli->csv || cli->steps <= 0)) {
+    if (cli->headless && (!cli->scenario || cli->steps <= 0)) {
         usage();
         return 0;
     }
@@ -164,20 +166,28 @@ static int run_headless(const Cli *cli) {
         world_destroy(world);
         return 1;
     }
-    FILE *csv = fopen(cli->csv, "w");
-    if (!csv) {
-        fprintf(stderr, "Failed to open %s\n", cli->csv);
-        scenario_free(scenario);
-        world_destroy(world);
-        return 1;
+    FILE *csv = NULL;
+    if (cli->csv && cli->csv[0]) {
+        csv = fopen(cli->csv, "w");
+        if (!csv) {
+            fprintf(stderr, "Failed to open %s\n", cli->csv);
+            scenario_free(scenario);
+            world_destroy(world);
+            return 1;
+        }
+        scenario_csv_header(scenario, csv);
     }
-    scenario_csv_header(scenario, csv);
     if (cli->frames && cli->frames[0]) {
 #ifdef _WIN32
         _mkdir(cli->frames);
 #else
         mkdir(cli->frames, 0755);
 #endif
+    }
+    if (cli->wego) {
+        world_wego_set_phase(world, WEGO_DEPLOY, 0, 0);
+        world_wego_ai_deploy(world, 1, GEN_TACTICIAN);
+        world_wego_ai_deploy(world, 2, GEN_AGGRESSIVE);
     }
     for (int step = 0; step < cli->steps; ++step) {
         if (cli->wego && (step % 400) == 0) {
@@ -192,22 +202,33 @@ static int run_headless(const Cli *cli) {
         }
         world_step(world);
         scenario_after_step(scenario, world, step);
-        scenario_csv_row(scenario, world, step, csv);
+        if (csv) scenario_csv_row(scenario, world, step, csv);
         if (cli->frames && cli->frames[0] && (step % cli->stride) == 0) {
             char path[512];
             snprintf(path, sizeof(path), "%s/frame_%04d.ppm", cli->frames, step / cli->stride);
             if (!frame_write_ppm(path, world, scenario, step)) fprintf(stderr, "Failed to write %s\n", path);
         }
-        if (cli->wego && (world_king_captured(world, 1) || world_king_captured(world, 2))) {
-            fprintf(stdout, "KING_CAPTURED step=%d t=%.2fs blue_kcap=%.2f red_kcap=%.2f\n",
-                    step + 1, (step + 1) * PHYSICS_DT,
-                    world_king_capture(world, 1), world_king_capture(world, 2));
-            break;
+        if (cli->wego) {
+            int outcome = OUTCOME_ONGOING;
+            int winner = scenario_battle_winner(scenario, world, 0, &outcome);
+            if (winner != 0) {
+                if (outcome == OUTCOME_KING_CAPTURE) {
+                    fprintf(stdout, "KING_CAPTURED step=%d t=%.2fs winner=%d blue_kcap=%.2f red_kcap=%.2f\n",
+                            step + 1, (step + 1) * PHYSICS_DT, winner,
+                            world_king_capture(world, 1), world_king_capture(world, 2));
+                } else {
+                    fprintf(stdout, "ARMY_WIPED step=%d t=%.2fs winner=%d\n",
+                            step + 1, (step + 1) * PHYSICS_DT, winner);
+                }
+                break;
+            }
         }
     }
     scenario_report(scenario, world, stdout);
-    scenario_report(scenario, world, csv);
-    fclose(csv);
+    if (csv) {
+        scenario_report(scenario, world, csv);
+        fclose(csv);
+    }
     scenario_free(scenario);
     world_destroy(world);
     return 0;
@@ -900,10 +921,10 @@ static void deploy_reslot_selected(World *w, const MobSel *sel, uint8_t fac,
             if (mob_centroid_info(w, mid, &cx, &cy, NULL, NULL) <= 0) continue;
             anchor = vec2(cx, cy);
         }
-        anchor = clamp_to_deploy_zone(w, fac, anchor.x, anchor.y);
         float sp = (shape == FORM_WEDGE) ? 1.00f : 0.80f;
         mob_set_doctrine(w, mid, drill);
         mob_set_formation_flex(w, mid, (drill == DRILL_ELASTIC_HOLD) ? 5.0f : 0.0f);
+        anchor = world_clamp_formation_in_zone(w, fac, mid, anchor, facing, shape, frontage_m, ranks, sp, 2.5f, 1.5f);
         mob_deploy_formation(w, mid, anchor, facing, shape, frontage_m, ranks, sp);
     }
 }
@@ -1358,10 +1379,13 @@ int main(int argc, char **argv) {
                                     if (mob_centroid_info(world, mid, &ux, &uy, NULL, NULL) <= 0) continue;
                                     float ox = sel.count > 1 ? (ux - gcx) * 0.75f : 0.0f;
                                     float oy = sel.count > 1 ? (uy - gcy) * 0.75f : 0.0f;
-                                    Vec2 anc = clamp_to_deploy_zone(world, active_fac, dst_c.x + ox, dst_c.y + oy);
                                     float sp = (wego_shape == FORM_WEDGE) ? 1.00f : 0.80f;
                                     mob_set_doctrine(world, mid, wego_drill);
                                     mob_set_formation_flex(world, mid, (wego_drill == DRILL_ELASTIC_HOLD) ? 5.0f : 0.0f);
+                                    Vec2 anc = world_clamp_formation_in_zone(world, active_fac, mid,
+                                                                             vec2(dst_c.x + ox, dst_c.y + oy),
+                                                                             def_face, wego_shape, 0.0f, wego_ranks,
+                                                                             sp, 2.5f, 1.5f);
                                     mob_deploy_formation(world, mid, anc, def_face, wego_shape, 0.0f, wego_ranks, sp);
                                 }
                             } else {
@@ -1376,13 +1400,16 @@ int main(int argc, char **argv) {
                                 for (int si = 0; si < k; ++si) {
                                     MobId mid = sel.ids[si];
                                     float frac = ((float)si + 0.5f) / (float)k;
-                                    Vec2 anchor = clamp_to_deploy_zone(world, active_fac, p0.x + dx * frac, p0.y + dy * frac);
                                     float slot_m = (total_len / (float)k) / S;
                                     if (slot_m < 4.0f) slot_m = 4.0f;
                                     if (slot_m > 28.0f) slot_m = 28.0f;
                                     float sp = (wego_shape == FORM_WEDGE) ? 1.00f : 0.80f;
                                     mob_set_doctrine(world, mid, wego_drill);
                                     mob_set_formation_flex(world, mid, (wego_drill == DRILL_ELASTIC_HOLD) ? 5.0f : 0.0f);
+                                    Vec2 anchor = world_clamp_formation_in_zone(world, active_fac, mid,
+                                                                                vec2(p0.x + dx * frac, p0.y + dy * frac),
+                                                                                facing, wego_shape, slot_m, wego_ranks,
+                                                                                sp, 2.5f, 1.5f);
                                     mob_deploy_formation(world, mid, anchor, facing, wego_shape, slot_m, wego_ranks, sp);
                                 }
                             }
@@ -1573,32 +1600,64 @@ int main(int argc, char **argv) {
                 }
             }
         }
-        /* F5 restarts war_shukai cleanly */
-        if (curr_keys[SDL_SCANCODE_F5] && !prev_keys[SDL_SCANCODE_F5]) {
-            World *rebuilt = world_create(4096, 256);
-            if (rebuilt) {
-                world_seed(rebuilt, cli.seed);
-                Scenario *next = scenario_begin(rebuilt, scenario_name, cli.seed);
-                if (next) {
-                    scenario_free(scenario);
-                    world_destroy(world);
-                    world = rebuilt;
-                    scenario = next;
-                    mobsel_clear(&sel);
-                    UiRosterCard init_cards[UI_MAX_CARDS];
-                    int n0 = ui_collect_roster(world, 1, init_cards, UI_MAX_CARDS);
-                    if (n0 > 0) mobsel_set_one(&sel, init_cards[0].id);
-                    accumulator = 0.0f;
-                    sim_step = 0;
-                    wego_turn = 1;
-                    wego_steps_left = 0;
-                    if (wego_mode) {
-                        enter_wego_deploy(world, &paused, &wego_turn, &wego_steps_left,
-                                          wego_ai_vs_ai, wego_blue_style, wego_red_style);
+        /* F5 restarts current scenario; F6 cycles through all registered scenarios */
+        {
+            int do_reload = 0;
+            if (curr_keys[SDL_SCANCODE_F5] && !prev_keys[SDL_SCANCODE_F5]) {
+                do_reload = 1;
+            } else if (curr_keys[SDL_SCANCODE_F6] && !prev_keys[SDL_SCANCODE_F6]) {
+                int sc_n = scenario_count();
+                if (sc_n > 0) {
+                    int cur_idx = 0;
+                    for (int i = 0; i < sc_n; ++i) {
+                        const char *sn = scenario_name_at(i);
+                        if (sn && strcmp(sn, scenario_name) == 0) { cur_idx = i; break; }
                     }
-                    camera_fit_world(world_camera, win_w, win_h, UI_TOP_H, UI_BOT_H);
-                } else {
-                    world_destroy(rebuilt);
+                    const char *nxt = scenario_name_at((cur_idx + 1) % sc_n);
+                    if (nxt) {
+                        snprintf(scenario_name, sizeof(scenario_name), "%s", nxt);
+                        do_reload = 1;
+                    }
+                }
+            }
+            if (do_reload) {
+                World *rebuilt = world_create(4096, 256);
+                if (rebuilt) {
+                    world_seed(rebuilt, cli.seed);
+                    Scenario *next = scenario_begin(rebuilt, scenario_name, cli.seed);
+                    if (next) {
+                        scenario_free(scenario);
+                        world_destroy(world);
+                        world = rebuilt;
+                        scenario = next;
+                        mobsel_clear(&sel);
+                        UiRosterCard init_cards[UI_MAX_CARDS];
+                        int n0 = ui_collect_roster(world, 1, init_cards, UI_MAX_CARDS);
+                        if (n0 > 0) mobsel_set_one(&sel, init_cards[0].id);
+                        accumulator = 0.0f;
+                        sim_step = 0;
+                        wego_turn = 1;
+                        wego_steps_left = 0;
+                        if (wego_mode) {
+                            enter_wego_deploy(world, &paused, &wego_turn, &wego_steps_left,
+                                              wego_ai_vs_ai, wego_blue_style, wego_red_style);
+                        }
+                        camera_fit_world(world_camera, win_w, win_h, UI_TOP_H, UI_BOT_H);
+                        const ScenarioMeta *sm = scenario_meta(scenario);
+                        if (sm && sm->timeout_winner == 2) {
+                            snprintf(toast_text, sizeof(toast_text),
+                                     "Loaded %s  (Red Defender wins on timeout)", scenario_name);
+                        } else if (sm && sm->timeout_winner == 1) {
+                            snprintf(toast_text, sizeof(toast_text),
+                                     "Loaded %s  (Blue Defender wins on timeout)", scenario_name);
+                        } else {
+                            snprintf(toast_text, sizeof(toast_text), "Loaded %s", scenario_name);
+                        }
+                        toast_kind = 0;
+                        toast_timer = 3.5f;
+                    } else {
+                        world_destroy(rebuilt);
+                    }
                 }
             }
         }
@@ -1787,9 +1846,34 @@ int main(int argc, char **argv) {
             world_step(world);
             scenario_after_step(scenario, world, sim_step++);
             substeps++;
+            int max_reached = (cli.steps > 0 && sim_step >= cli.steps);
+            if (!wego_mode && max_reached) {
+                int outcome = OUTCOME_ONGOING;
+                int winner = scenario_battle_winner(scenario, world, 1, &outcome);
+                if (outcome == OUTCOME_KING_CAPTURE) {
+                    snprintf(toast_text, sizeof(toast_text), "%s VICTORY — KING CAPTURED!",
+                             winner == 1 ? "BLUE" : "RED");
+                    toast_kind = winner;
+                } else if (outcome == OUTCOME_ARMY_WIPE) {
+                    snprintf(toast_text, sizeof(toast_text), "%s VICTORY — ENEMY ARMY WIPED!",
+                             winner == 1 ? "BLUE" : "RED");
+                    toast_kind = winner;
+                } else if (outcome == OUTCOME_TIMEOUT_DEFENDER) {
+                    snprintf(toast_text, sizeof(toast_text), "TIME LIMIT: %s DEFENDER VICTORY!",
+                             winner == 1 ? "BLUE" : "RED");
+                    toast_kind = winner;
+                } else {
+                    snprintf(toast_text, sizeof(toast_text), "TIME LIMIT: BATTLE DRAW");
+                    toast_kind = 0;
+                }
+                toast_timer = 6.0f;
+                paused = 1;
+                accumulator = 0.0f;
+                break;
+            }
             if (wego_mode && world_wego_phase(world) == WEGO_RESOLVE) {
                 wego_steps_left--;
-                if (wego_steps_left <= 0) {
+                if (wego_steps_left <= 0 || max_reached) {
                     int a1 = 0, r1 = 0, d1 = 0, a2 = 0, r2 = 0, d2 = 0;
                     world_faction_stats(world, 1, &a1, &r1, &d1);
                     world_faction_stats(world, 2, &a2, &r2, &d2);
@@ -1797,25 +1881,44 @@ int main(int argc, char **argv) {
                     int r_lost = d2 - turn_start_rd;
                     if (b_lost < 0) b_lost = 0;
                     if (r_lost < 0) r_lost = 0;
-                    if (world_king_captured(world, 2)) {
+                    int outcome = OUTCOME_ONGOING;
+                    int winner = scenario_battle_winner(scenario, world, max_reached, &outcome);
+                    if (outcome == OUTCOME_KING_CAPTURE) {
                         snprintf(toast_text, sizeof(toast_text),
-                                 "TURN %d: RED KING CAPTURED!  (Blue -%d  |  Red -%d)", wego_turn, b_lost, r_lost);
-                        toast_kind = 1;
-                    } else if (world_king_captured(world, 1)) {
+                                 "TURN %d: %s KING CAPTURED!  (Blue -%d  |  Red -%d)",
+                                 wego_turn, winner == 1 ? "RED" : "BLUE", b_lost, r_lost);
+                        toast_kind = winner;
+                    } else if (outcome == OUTCOME_ARMY_WIPE) {
                         snprintf(toast_text, sizeof(toast_text),
-                                 "TURN %d: BLUE KING CAPTURED!  (Blue -%d  |  Red -%d)", wego_turn, b_lost, r_lost);
-                        toast_kind = 2;
+                                 "TURN %d: %s VICTORY (ARMY WIPED)!  (Blue -%d  |  Red -%d)",
+                                 wego_turn, winner == 1 ? "BLUE" : "RED", b_lost, r_lost);
+                        toast_kind = winner;
+                    } else if (outcome == OUTCOME_TIMEOUT_DEFENDER) {
+                        snprintf(toast_text, sizeof(toast_text),
+                                 "TIME LIMIT: %s DEFENDER VICTORY!  (Blue -%d  |  Red -%d)",
+                                 winner == 1 ? "BLUE" : "RED", b_lost, r_lost);
+                        toast_kind = winner;
+                    } else if (outcome == OUTCOME_TIMEOUT_DRAW) {
+                        snprintf(toast_text, sizeof(toast_text),
+                                 "TIME LIMIT: BATTLE DRAW  (Blue -%d  |  Red -%d)", b_lost, r_lost);
+                        toast_kind = 0;
                     } else {
                         snprintf(toast_text, sizeof(toast_text),
                                  "Turn %d Complete   |   Blue -%d   |   Red -%d", wego_turn, b_lost, r_lost);
                         toast_kind = 0;
                     }
-                    toast_timer = 4.5f;
+                    toast_timer = (outcome != OUTCOME_ONGOING) ? 6.0f : 4.5f;
                     turn_start_bd = d1;
                     turn_start_rd = d2;
 
                     wego_turn++;
-                    if (wego_ai_vs_ai && wego_auto_advance) {
+                    if (max_reached || outcome != OUTCOME_ONGOING) {
+                        wego_steps_left = 0;
+                        world_wego_set_phase(world, WEGO_PLAN_BLUE, wego_turn, 0);
+                        paused = 1;
+                        accumulator = 0.0f;
+                        break;
+                    } else if (wego_ai_vs_ai && wego_auto_advance) {
                         world_wego_clear_orders(world, 0);
                         world_wego_ai_plan(world, 1, wego_blue_style, 0.25f);
                         world_wego_ai_plan(world, 2, wego_red_style, 0.25f);
@@ -2032,13 +2135,19 @@ int main(int argc, char **argv) {
                     float ux = 0.0f, uy = 0.0f;
                     if (mob_centroid_info(world, sel.ids[si], &ux, &uy, NULL, NULL) <= 0) continue;
                     float facing = is_deploy_drag ? (active_fac == 1 ? 0.0f : 3.14159265f) : atan2f(ty - uy, tx - ux);
+                    Vec2 dst_pt = vec2(tx, ty);
+                    if (is_deploy_drag) {
+                        float sp = (wego_shape == FORM_WEDGE) ? 1.00f : 0.80f;
+                        dst_pt = world_clamp_formation_in_zone(world, active_fac, sel.ids[si], dst_pt,
+                                                               facing, wego_shape, 0.0f, wego_ranks, sp, 2.5f, 1.5f);
+                    }
                     float v_eff = 0.0f;
                     float reach = is_deploy_drag ? 0.0f : mob_estimate_turn_reach_px(world, sel.ids[si], CMD_NONE,
                                                              wego_shape, eff_drill, cur_delay, &v_eff);
-                    float dist = hypotf(tx - ux, ty - uy);
+                    float dist = hypotf(dst_pt.x - ux, dst_pt.y - uy);
                     float eta = is_deploy_drag ? 0.0f : estimate_order_eta_turns(dist, reach, v_eff, cur_delay);
                     if (eta > max_eta) max_eta = eta;
-                    draw_ghost_formation_sdl(renderer, world_camera, ux, uy, vec2(tx, ty), facing,
+                    draw_ghost_formation_sdl(renderer, world_camera, ux, uy, dst_pt, facing,
                                              wego_shape, 7.0f, wego_ranks, S, reach, cr, cg, cb);
                 }
                 if (is_deploy_drag) {
@@ -2075,6 +2184,11 @@ int main(int argc, char **argv) {
                     if (mob_centroid_info(world, sel.ids[si], &ux, &uy, NULL, NULL) <= 0) continue;
                     float frac = ((float)si + 0.5f) / (float)k;
                     Vec2 anchor = vec2(x0 + dx * frac, y0 + dy * frac);
+                    if (is_deploy_drag) {
+                        float sp = (wego_shape == FORM_WEDGE) ? 1.00f : 0.80f;
+                        anchor = world_clamp_formation_in_zone(world, active_fac, sel.ids[si], anchor,
+                                                               facing, wego_shape, slot_m, wego_ranks, sp, 2.5f, 1.5f);
+                    }
                     float v_eff = 0.0f;
                     float reach = is_deploy_drag ? 0.0f : mob_estimate_turn_reach_px(world, sel.ids[si], CMD_NONE,
                                                              wego_shape, wego_drill, cur_delay, &v_eff);

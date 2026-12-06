@@ -902,6 +902,85 @@ static void check_bounds_and_corner_pinning(void) {
            min_y, max_y, t_open * 0.01f, t_corner * 0.01f, pin_corner);
 }
 
+static void check_phase3a_deploy_and_timeout(void) {
+    World *w = world_create(320, 32);
+    assert(w != NULL);
+    world_seed(w, 141u);
+    world_enable_combat(w, 1);
+    world_set_evac_physics(w, 1, 2, 10.0f);
+    world_enable_terrain(w, 1, 0.72f, 0.90f);
+
+    /* Central stone bastion wall (x=380..420, y=150..450) */
+    world_add_wall(w, 380.0f, 150.0f, 420.0f, 150.0f);
+    world_add_wall(w, 420.0f, 150.0f, 420.0f, 450.0f);
+    world_add_wall(w, 420.0f, 450.0f, 380.0f, 450.0f);
+    world_add_wall(w, 380.0f, 450.0f, 380.0f, 150.0f);
+
+    /* Custom asymmetric deployment rectangles (intentionally overlapping wall margin on test edge) */
+    Region b_zone = region_rect(60.0f, 70.0f, 280.0f, 460.0f);  /* x=[60..340], y=[70..530] */
+    Region r_zone = region_rect(460.0f, 70.0f, 280.0f, 460.0f); /* x=[460..740], y=[70..530] */
+    world_set_deploy_zone(w, 1, b_zone);
+    world_set_deploy_zone(w, 2, r_zone);
+    world_set_faction_role(w, 1, FACTION_ROLE_ATTACKER);
+    world_set_faction_role(w, 2, FACTION_ROLE_DEFENDER);
+    world_set_timeout_winner(w, 2);
+    assert(world_faction_role(w, 1) == FACTION_ROLE_ATTACKER);
+    assert(world_faction_role(w, 2) == FACTION_ROLE_DEFENDER);
+    assert(world_timeout_winner(w) == 2);
+
+    MobId b_inf = mob_create(w, test_infantry());
+    MobId b_cav = mob_create(w, test_infantry());
+    MobId r_inf = mob_create(w, test_infantry());
+    mob_spawn_rect(w, b_inf, 64, region_rect(100.0f, 180.0f, 140.0f, 200.0f), 141u);
+    mob_spawn_rect(w, b_cav, 24, region_rect(100.0f, 400.0f, 120.0f, 90.0f),  142u);
+    mob_spawn_rect(w, r_inf, 48, region_rect(500.0f, 200.0f, 140.0f, 200.0f), 143u);
+    mob_set_faction(w, b_inf, 1); mob_set_unit_type(w, b_inf, UNIT_INFANTRY);
+    mob_set_faction(w, b_cav, 1); mob_set_unit_type(w, b_cav, UNIT_CAVALRY);
+    mob_set_faction(w, r_inf, 2); mob_set_unit_type(w, r_inf, UNIT_INFANTRY);
+
+    /* 1. Footprint + wall clamping keeps formation strictly inside custom deployment rect & clear of wall */
+    Region wall_overlap_rect = region_rect(300.0f, 100.0f, 140.0f, 400.0f); /* straddles x=380..420 wall */
+    Vec2 cl = world_clamp_formation_anchor_rect(w, b_inf, vec2(400.0f, 300.0f), 0.0f,
+                                                FORM_LINE, 16.0f, 4, 0.80f, wall_overlap_rect, 2.5f, 1.5f);
+    mob_deploy_formation(w, b_inf, cl, 0.0f, FORM_LINE, 16.0f, 4, 0.80f);
+    Swarm *s = world_swarm(w);
+    for (size_t a = 0; a < s->count; ++a) {
+        if (world_agent_mob(w, a) == b_inf) {
+            assert(!world_point_near_wall(w, s->x[a], s->y[a], s->r[a] + 1.0f));
+        }
+    }
+
+    /* 2. AI deploy respects custom per-faction deployment rects with zero wall clips or crossings */
+    world_wego_set_phase(w, WEGO_DEPLOY, 0, 0);
+    world_wego_ai_deploy(w, 1, GEN_AGGRESSIVE);
+    world_wego_ai_deploy(w, 2, GEN_DEFENSIVE);
+    for (size_t a = 0; a < s->count; ++a) {
+        Region z;
+        world_deploy_zone(w, s->faction[a], &z);
+        assert(s->x[a] >= z.x - 1.0f && s->x[a] <= z.x + z.w + 1.0f);
+        assert(s->y[a] >= z.y - 1.0f && s->y[a] <= z.y + z.h + 1.0f);
+        assert(!world_point_near_wall(w, s->x[a], s->y[a], s->r[a] + 1.0f));
+    }
+    for (int st = 0; st < 60; ++st) world_step(w);
+    assert(world_wall_crossings(w) == 0);
+    assert(world_nan_events(w) == 0);
+
+    /* 3. Timeout winner rule: Defender wins on timeout, Draw on symmetric, Wipe overrides timeout */
+    int out_code = OUTCOME_ONGOING;
+    assert(world_battle_winner(w, 0, &out_code) == 0 && out_code == OUTCOME_ONGOING);
+    assert(world_battle_winner(w, 1, &out_code) == 2 && out_code == OUTCOME_TIMEOUT_DEFENDER);
+    world_set_timeout_winner(w, 0);
+    assert(world_battle_winner(w, 1, &out_code) == 0 && out_code == OUTCOME_TIMEOUT_DRAW);
+    world_set_timeout_winner(w, 2);
+    for (size_t a = 0; a < s->count; ++a) {
+        if (s->faction[a] == 2) s->state[a] = AGENT_DEAD;
+    }
+    assert(world_battle_winner(w, 1, &out_code) == 1 && out_code == OUTCOME_ARMY_WIPE);
+
+    printf("  OK Phase 3A Deploy Rects, Wall Clamping & Timeout Winner: all assertions passed\n");
+    world_destroy(w);
+}
+
 int main(void) {
     const int ns[] = {1, 7, 15, 50, 137, 250};
     const int shapes[] = {FORM_LINE, FORM_WEDGE, FORM_RING, FORM_SQUARE, FORM_SKIRMISH};
@@ -931,6 +1010,8 @@ int main(void) {
     check_king_surrender();
     check_target_fleeing_soldiers();
     check_bounds_and_corner_pinning();
+    printf("=== Phase 3A Asymmetric Deploy Rects, Wall Clamping & Timeout Tests ===\n");
+    check_phase3a_deploy_and_timeout();
     printf("ALL FORMATION, DOCTRINE, HIERARCHY, WEGO & AI TESTS PASSED\n");
     return 0;
 }

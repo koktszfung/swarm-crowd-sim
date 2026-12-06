@@ -225,6 +225,13 @@ void     mob_deploy_formation(World *world, MobId id, Vec2 anchor, float facing_
 Vec2     world_clamp_formation_anchor(const World *world, MobId id, Vec2 anchor, float facing_rad,
                                       int shape, float frontage_m, int target_ranks, float spacing_m,
                                       float edge_margin_m);
+Vec2     world_clamp_formation_anchor_rect(const World *world, MobId id, Vec2 anchor, float facing_rad,
+                                           int shape, float frontage_m, int target_ranks, float spacing_m,
+                                           Region bounds, float border_margin_m, float wall_margin_m);
+Vec2     world_clamp_formation_in_zone(const World *world, uint8_t faction, MobId id, Vec2 anchor,
+                                       float facing_rad, int shape, float frontage_m,
+                                       int target_ranks, float spacing_m,
+                                       float border_margin_m, float wall_margin_m);
 int      mob_formation_info(const World *world, MobId id, Vec2 *anchor, float *facing_rad,
                             int *shape, float *frontage_m, int *target_ranks, float *spacing_m);
 void     mob_set_formation_shape(World *world, MobId id, int shape, int anchor_agent, float offset_m);
@@ -287,7 +294,24 @@ uint32_t world_cmd_leader_losses(const World *world, int node_id);
 #define WEGO_RESOLVE   3
 #define WEGO_DEPLOY    4
 
+#define FACTION_ROLE_SYMMETRIC 0
+#define FACTION_ROLE_ATTACKER  1
+#define FACTION_ROLE_DEFENDER  2
+
+#define OUTCOME_ONGOING          0
+#define OUTCOME_KING_CAPTURE     1
+#define OUTCOME_ARMY_WIPE        2
+#define OUTCOME_TIMEOUT_DRAW     3
+#define OUTCOME_TIMEOUT_DEFENDER 4
+
+void  world_set_deploy_zone(World *world, uint8_t faction, Region zone);
 void  world_deploy_zone(const World *world, uint8_t faction, Region *out);
+void  world_set_faction_role(World *world, uint8_t faction, int role);
+int   world_faction_role(const World *world, uint8_t faction);
+void  world_set_timeout_winner(World *world, int faction);
+int   world_timeout_winner(const World *world);
+int   world_battle_winner(const World *world, int timed_out, int *out_outcome);
+int   world_point_near_wall(const World *world, float x, float y, float clearance_px);
 
 typedef struct {
     int active;
