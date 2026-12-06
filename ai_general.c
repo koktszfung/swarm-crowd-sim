@@ -1,7 +1,10 @@
 #include "ai_general.h"
 #include "common.h"
 
+#include <ctype.h>
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define PI_F 3.14159265f
@@ -62,8 +65,31 @@ const char *ai_general_style_name(GeneralStyle style) {
         case GEN_TACTICIAN:  return "Tactician";
         case GEN_AGGRESSIVE: return "Aggressive";
         case GEN_DEFENSIVE:  return "Defensive";
+        case GEN_CHAMPION:   return "Champion";
         default:             return "Tactician";
     }
+}
+
+static int ci_eq(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+int ai_general_parse_style(const char *name, GeneralStyle *out) {
+    if (!name || !out) return 0;
+    if (ci_eq(name, "tactician") || ci_eq(name, "tac"))  { *out = GEN_TACTICIAN;  return 1; }
+    if (ci_eq(name, "aggressive") || ci_eq(name, "agg")) { *out = GEN_AGGRESSIVE; return 1; }
+    if (ci_eq(name, "defensive") || ci_eq(name, "def"))  { *out = GEN_DEFENSIVE;  return 1; }
+    if (ci_eq(name, "champion") || ci_eq(name, "champ") || ci_eq(name, "evolved")) {
+        *out = GEN_CHAMPION;
+        return 1;
+    }
+    return 0;
 }
 
 void ai_general_clamp_genome(GeneralGenome *g) {
@@ -173,6 +199,39 @@ GeneralGenome ai_general_preset(GeneralStyle style) {
             g.order_delay_s          = 0.00f;
             break;
 
+        case GEN_CHAMPION:
+            /* Phase 4 GA-evolved Champion general (75% win / 75% King capture vs baselines + HoF) */
+            g.w_agg                  = 1.607f;
+            g.w_def                  = 1.153f;
+            g.w_tac                  = 1.210f;
+            g.randomness             = 0.023f;
+            g.wing_asymmetry         = -0.011f;
+            g.reserve_frac           = 0.194f;
+            g.crest_affinity         = 0.564f;
+            g.inf_frontage_m         = 11.910f;
+            g.inf_ranks              = 2;
+            g.elastic_flex_m         = 6.090f;
+            g.brace_bias             = 0.702f;
+            g.rotate_stamina_thresh  = 0.950f;
+            g.cav_delay_prob         = 0.026f;
+            g.cav_delay_s            = 0.000f;
+            g.cleanup_broken_frac    = 0.267f;
+            g.king_guard_radius_m    = 7.466f;
+            g.retreat_panic_thresh   = 0.701f;
+            g.archer_standoff_m      = 19.863f;
+            g.kite_dist_m            = 12.831f;
+            g.split_flank_thresh     = 1.000f;
+            g.merge_depleted_frac    = 0.199f;
+            g.cmd_squad_size         = 14;
+            g.cmd_group_by           = 2;
+            g.cmd_hop_delay_s        = 0.264f;
+            g.defender_posture_shift = 0.153f;
+            g.inf_wedge_bias         = 0.130f;
+            g.focus_fire_bias        = 0.477f;
+            g.split_echelon_bias     = 0.208f;
+            g.order_delay_s          = 0.325f;
+            break;
+
         case GEN_TACTICIAN:
         default:
             g.w_agg                  = 1.00f;
@@ -208,6 +267,76 @@ GeneralGenome ai_general_preset(GeneralStyle style) {
     }
     ai_general_clamp_genome(&g);
     return g;
+}
+
+int ai_general_load_genome(const char *path, GeneralGenome *out) {
+    if (!path || !out) return 0;
+    FILE *fp = fopen(path, "r");
+    if (!fp) return 0;
+
+    GeneralGenome g = ai_general_preset(GEN_TACTICIAN);
+    char line[256];
+    int parsed = 0;
+
+    while (fgets(line, sizeof(line), fp)) {
+        char *p = line;
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (*p == '\0' || *p == '#' || (*p == '/' && (p[1] == '/' || p[1] == '*'))) continue;
+        if (*p == '.') p++;
+        char key[64];
+        size_t ki = 0;
+        while (*p && (isalnum((unsigned char)*p) || *p == '_') && ki + 1 < sizeof(key)) {
+            key[ki++] = *p++;
+        }
+        key[ki] = '\0';
+        if (ki == 0) continue;
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (*p != '=') continue;
+        p++;
+        while (*p && isspace((unsigned char)*p)) p++;
+        char *endp = NULL;
+        float val = strtof(p, &endp);
+        if (endp == p) continue;
+
+        int matched = 1;
+        if      (strcmp(key, "w_agg") == 0)                  g.w_agg = val;
+        else if (strcmp(key, "w_def") == 0)                  g.w_def = val;
+        else if (strcmp(key, "w_tac") == 0)                  g.w_tac = val;
+        else if (strcmp(key, "randomness") == 0)             g.randomness = val;
+        else if (strcmp(key, "wing_asymmetry") == 0)         g.wing_asymmetry = val;
+        else if (strcmp(key, "reserve_frac") == 0)           g.reserve_frac = val;
+        else if (strcmp(key, "crest_affinity") == 0)         g.crest_affinity = val;
+        else if (strcmp(key, "inf_frontage_m") == 0)         g.inf_frontage_m = val;
+        else if (strcmp(key, "inf_ranks") == 0)              g.inf_ranks = (int)lroundf(val);
+        else if (strcmp(key, "elastic_flex_m") == 0)         g.elastic_flex_m = val;
+        else if (strcmp(key, "brace_bias") == 0)             g.brace_bias = val;
+        else if (strcmp(key, "rotate_stamina_thresh") == 0)  g.rotate_stamina_thresh = val;
+        else if (strcmp(key, "cav_delay_prob") == 0)         g.cav_delay_prob = val;
+        else if (strcmp(key, "cav_delay_s") == 0)            g.cav_delay_s = val;
+        else if (strcmp(key, "cleanup_broken_frac") == 0)    g.cleanup_broken_frac = val;
+        else if (strcmp(key, "king_guard_radius_m") == 0)    g.king_guard_radius_m = val;
+        else if (strcmp(key, "retreat_panic_thresh") == 0)   g.retreat_panic_thresh = val;
+        else if (strcmp(key, "archer_standoff_m") == 0)      g.archer_standoff_m = val;
+        else if (strcmp(key, "kite_dist_m") == 0)            g.kite_dist_m = val;
+        else if (strcmp(key, "split_flank_thresh") == 0)     g.split_flank_thresh = val;
+        else if (strcmp(key, "merge_depleted_frac") == 0)    g.merge_depleted_frac = val;
+        else if (strcmp(key, "cmd_squad_size") == 0)         g.cmd_squad_size = (int)lroundf(val);
+        else if (strcmp(key, "cmd_group_by") == 0)           g.cmd_group_by = (int)lroundf(val);
+        else if (strcmp(key, "cmd_hop_delay_s") == 0)        g.cmd_hop_delay_s = val;
+        else if (strcmp(key, "defender_posture_shift") == 0) g.defender_posture_shift = val;
+        else if (strcmp(key, "inf_wedge_bias") == 0)         g.inf_wedge_bias = val;
+        else if (strcmp(key, "focus_fire_bias") == 0)        g.focus_fire_bias = val;
+        else if (strcmp(key, "split_echelon_bias") == 0)     g.split_echelon_bias = val;
+        else if (strcmp(key, "order_delay_s") == 0)          g.order_delay_s = val;
+        else matched = 0;
+
+        if (matched) parsed++;
+    }
+    fclose(fp);
+    if (parsed == 0) return 0;
+    ai_general_clamp_genome(&g);
+    *out = g;
+    return 1;
 }
 
 static WegoOrder make_ai_order_margin(const World *w, uint8_t fac, MobId mob, Vec2 anchor, float facing,

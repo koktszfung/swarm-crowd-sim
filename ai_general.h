@@ -4,9 +4,11 @@
 #include "mob.h"
 
 typedef enum {
-    GEN_TACTICIAN  = 0, /* Riboku-style: flank/trap discipline, anti-cav squares, delayed wings */
-    GEN_AGGRESSIVE = 1, /* Duke Hyou-style: bold wedge charges, shock push, high unpredictability */
-    GEN_DEFENSIVE  = 2  /* Roman-style: high ground, Roman rank rotation, early shield squares */
+    GEN_TACTICIAN   = 0, /* Riboku-style: flank/trap discipline, anti-cav squares, delayed wings */
+    GEN_AGGRESSIVE  = 1, /* Duke Hyou-style: bold wedge charges, shock push, high unpredictability */
+    GEN_DEFENSIVE   = 2, /* Roman-style: high ground, Roman rank rotation, early shield squares */
+    GEN_CHAMPION    = 3, /* GA-evolved Champion general (Phase 4 trained genome) */
+    GEN_STYLE_COUNT = 4
 } GeneralStyle;
 
 /* Flat, bounded parametric personality for rule-based and GA-evolved AI generals. */
@@ -56,8 +58,11 @@ typedef struct {
 } GeneralGenome;
 
 const char   *ai_general_style_name(GeneralStyle style);
+int           ai_general_parse_style(const char *name, GeneralStyle *out);
 GeneralGenome ai_general_preset(GeneralStyle style);
 void          ai_general_clamp_genome(GeneralGenome *genome);
+/* Load a GeneralGenome from a C initializer file emitted by train_general --out (or key=value text). */
+int           ai_general_load_genome(const char *path, GeneralGenome *out);
 
 /* Build (or rebuild) a faction's command hierarchy via world_cmd_build_hierarchy using genome knobs.
    Returns the Army root CommandNode id (or CMD_NONE if no combat mobs exist). */

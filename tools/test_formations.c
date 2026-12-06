@@ -1195,6 +1195,30 @@ static void check_phase3b_split_merge(void) {
         assert(saw_wedge == 1);
         assert(saw_target_lock == 1);
         world_destroy(wk);
+
+        /* Verify GEN_CHAMPION preset, style parser, and runtime genome loader */
+        GeneralStyle ps = GEN_TACTICIAN;
+        assert(ai_general_parse_style("champion", &ps) == 1 && ps == GEN_CHAMPION);
+        assert(strcmp(ai_general_style_name(GEN_CHAMPION), "Champion") == 0);
+        GeneralGenome ch = ai_general_preset(GEN_CHAMPION);
+        assert(ch.w_agg > 1.50f && ch.split_flank_thresh >= 0.99f);
+
+        const char *tmp_gpath = "/tmp/test_evolved_genome.h";
+        FILE *gfp = fopen(tmp_gpath, "w");
+        assert(gfp != NULL);
+        fprintf(gfp, "/* test genome */\nstatic const GeneralGenome GEN_TEST = {\n"
+                     "    .w_agg = 1.77f,\n"
+                     "    .inf_ranks = 5,\n"
+                     "    .cmd_squad_size = 17,\n"
+                     "    .defender_posture_shift = 0.65f\n"
+                     "};\n");
+        fclose(gfp);
+        GeneralGenome loaded;
+        assert(ai_general_load_genome(tmp_gpath, &loaded) == 1);
+        assert(fabsf(loaded.w_agg - 1.77f) < 1e-3f);
+        assert(loaded.inf_ranks == 5 && loaded.cmd_squad_size == 17);
+        assert(fabsf(loaded.defender_posture_shift - 0.65f) < 1e-3f);
+        remove(tmp_gpath);
     }
 
     printf("  OK Phase 3B/4 Split/Merge & Expanded AI Knobs: guardrails, cooldown, sync, wedge, focus-fire & role shift verified\n");

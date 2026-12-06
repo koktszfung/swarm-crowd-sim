@@ -79,20 +79,103 @@ static void camera_zoom_at(Camera *cam, float sx, float sy, float factor) {
 static void usage(void) {
     fprintf(stderr,
             "usage:\n"
-            "  ./main [--scenario NAME] [--wego] [--seed S] [--steps N]\n"
+            "  ./main [--scenario NAME] [--wego] [--ai-vs-ai] [--seed S] [--steps N]\n"
+            "         [--blue-general STYLE] [--red-general STYLE]\n"
+            "         [--blue-genome FILE]   [--red-genome FILE]\n"
             "  ./main --headless --scenario NAME --seed S --steps N [--wego] [--csv out.csv] [--frames dir] [--stride K]\n"
             "  ./main --bench\n"
             "  ./main --record NAME --seed S --out file.mp4\n"
             "  ./main --shot NAME --seed S --out file.ppm\n"
             "scenarios:\n"
             "  war_shukai  |  war_ridge_assault  |  war_choke_pass  |  war_hammer_anvil\n"
+            "general styles:\n"
+            "  tactician  |  aggressive  |  defensive  |  champion  (or load any train_general --out file via --*-genome)\n"
             "controls:\n"
             "  Wheel / - =: zoom to cursor   WASD / Middle-Drag / Alt+Drag: pan   R/Home: fit map   F: focus unit\n"
             "  Left-Click / Box-Drag / 1-8: select friendly units (Shift: multi-select)   Tab: next unordered unit\n"
             "  Right-Click: move / attack enemy   Right-Drag: deploy formation front line\n"
             "  U: split unit (Shift+U: echelon)   M: merge 2 adjacent same-type units\n"
+            "  B: AI vs AI   N: Auto-Advance   J/K: cycle Blue/Red general\n"
             "  Backspace/Esc: cancel order   Q: formation   E: doctrine   T: ranks (deploy)   X: delay   Y: auto-deploy\n"
             "  Enter: start battle / commit turn   V: WEGO/Live   Space: pause   [ ]: speed   F5: restart   F6: next map   F1: debug\n");
+}
+
+typedef struct {
+    GeneralStyle style;
+    int has_custom;
+    int use_custom;
+    GeneralGenome custom;
+    char label[24];
+} GeneralSlot;
+
+static void general_slot_init(GeneralSlot *gs, GeneralStyle st) {
+    memset(gs, 0, sizeof(*gs));
+    gs->style = st;
+}
+
+static const char *general_slot_name(const GeneralSlot *gs) {
+    if (!gs) return "Tactician";
+    if (gs->has_custom && gs->use_custom) {
+        return gs->label[0] ? gs->label : "Custom";
+    }
+    return ai_general_style_name(gs->style);
+}
+
+static void general_slot_cycle(GeneralSlot *gs) {
+    if (!gs) return;
+    if (gs->has_custom) {
+        if (gs->use_custom) {
+            gs->use_custom = 0;
+            gs->style = GEN_TACTICIAN;
+        } else if ((int)gs->style + 1 >= (int)GEN_STYLE_COUNT) {
+            gs->use_custom = 1;
+        } else {
+            gs->style = (GeneralStyle)((int)gs->style + 1);
+        }
+    } else {
+        gs->style = (GeneralStyle)(((int)gs->style + 1) % (int)GEN_STYLE_COUNT);
+    }
+}
+
+static void general_slot_deploy(World *w, uint8_t fac, const GeneralSlot *gs) {
+    if (gs && gs->has_custom && gs->use_custom) {
+        world_wego_ai_deploy_genome(w, fac, &gs->custom);
+    } else {
+        world_wego_ai_deploy(w, fac, gs ? gs->style : GEN_TACTICIAN);
+    }
+}
+
+static void general_slot_build_hierarchy(World *w, uint8_t fac, const GeneralSlot *gs) {
+    if (gs && gs->has_custom && gs->use_custom) {
+        world_wego_ai_build_hierarchy_genome(w, fac, &gs->custom);
+    } else {
+        world_wego_ai_build_hierarchy(w, fac, gs ? gs->style : GEN_TACTICIAN);
+    }
+}
+
+static void general_slot_plan(World *w, uint8_t fac, const GeneralSlot *gs) {
+    if (gs && gs->has_custom && gs->use_custom) {
+        world_wego_ai_plan_genome(w, fac, &gs->custom, -1.0f);
+    } else if (gs && gs->style == GEN_CHAMPION) {
+        GeneralGenome g = ai_general_preset(GEN_CHAMPION);
+        world_wego_ai_plan_genome(w, fac, &g, -1.0f);
+    } else {
+        world_wego_ai_plan(w, fac, gs ? gs->style : GEN_TACTICIAN, 0.25f);
+    }
+}
+
+static void extract_genome_label(const char *path, char *out, size_t cap) {
+    const char *base = path;
+    for (const char *p = path; p && *p; ++p) {
+        if (*p == '/' || *p == '\\') base = p + 1;
+    }
+    size_t i = 0;
+    while (base && base[i] && base[i] != '.' && i + 1 < cap && i < 14) {
+        out[i] = base[i];
+        i++;
+    }
+    out[i] = '\0';
+    if (i == 0) snprintf(out, cap, "Custom");
 }
 
 typedef struct {
@@ -107,17 +190,23 @@ typedef struct {
     int record;
     int shot;
     int wego;
+    int ai_vs_ai;
     const char *out;
+    GeneralSlot blue_gen;
+    GeneralSlot red_gen;
 } Cli;
 
 static int parse_cli(int argc, char **argv, Cli *cli) {
     memset(cli, 0, sizeof(*cli));
     cli->stride = 5;
     cli->seed = 0;
+    general_slot_init(&cli->blue_gen, GEN_TACTICIAN);
+    general_slot_init(&cli->red_gen,  GEN_AGGRESSIVE);
     int seed_set = 0;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--headless") == 0) cli->headless = 1;
         else if (strcmp(argv[i], "--wego") == 0) cli->wego = 1;
+        else if (strcmp(argv[i], "--ai-vs-ai") == 0) { cli->ai_vs_ai = 1; cli->wego = 1; }
         else if (strcmp(argv[i], "--scenario") == 0 && i + 1 < argc) cli->scenario = argv[++i];
         else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
             cli->seed = (uint32_t)strtoul(argv[++i], NULL, 10);
@@ -134,7 +223,41 @@ static int parse_cli(int argc, char **argv, Cli *cli) {
             cli->shot = 1;
             cli->scenario = argv[++i];
         } else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) cli->out = argv[++i];
-        else if (strcmp(argv[i], "--help") == 0) {
+        else if (strcmp(argv[i], "--blue-general") == 0 && i + 1 < argc) {
+            const char *nm = argv[++i];
+            if (!ai_general_parse_style(nm, &cli->blue_gen.style)) {
+                fprintf(stderr, "Unknown --blue-general style: %s\n", nm);
+                usage();
+                return 0;
+            }
+            cli->blue_gen.use_custom = 0;
+        } else if (strcmp(argv[i], "--red-general") == 0 && i + 1 < argc) {
+            const char *nm = argv[++i];
+            if (!ai_general_parse_style(nm, &cli->red_gen.style)) {
+                fprintf(stderr, "Unknown --red-general style: %s\n", nm);
+                usage();
+                return 0;
+            }
+            cli->red_gen.use_custom = 0;
+        } else if (strcmp(argv[i], "--blue-genome") == 0 && i + 1 < argc) {
+            const char *path = argv[++i];
+            if (!ai_general_load_genome(path, &cli->blue_gen.custom)) {
+                fprintf(stderr, "Failed to load --blue-genome file: %s\n", path);
+                return 0;
+            }
+            cli->blue_gen.has_custom = 1;
+            cli->blue_gen.use_custom = 1;
+            extract_genome_label(path, cli->blue_gen.label, sizeof(cli->blue_gen.label));
+        } else if (strcmp(argv[i], "--red-genome") == 0 && i + 1 < argc) {
+            const char *path = argv[++i];
+            if (!ai_general_load_genome(path, &cli->red_gen.custom)) {
+                fprintf(stderr, "Failed to load --red-genome file: %s\n", path);
+                return 0;
+            }
+            cli->red_gen.has_custom = 1;
+            cli->red_gen.use_custom = 1;
+            extract_genome_label(path, cli->red_gen.label, sizeof(cli->red_gen.label));
+        } else if (strcmp(argv[i], "--help") == 0) {
             usage();
             return 0;
         } else {
@@ -187,17 +310,17 @@ static int run_headless(const Cli *cli) {
     }
     if (cli->wego) {
         world_wego_set_phase(world, WEGO_DEPLOY, 0, 0);
-        world_wego_ai_deploy(world, 1, GEN_TACTICIAN);
-        world_wego_ai_deploy(world, 2, GEN_AGGRESSIVE);
+        general_slot_deploy(world, 1, &cli->blue_gen);
+        general_slot_deploy(world, 2, &cli->red_gen);
     }
     for (int step = 0; step < cli->steps; ++step) {
         if (cli->wego && (step % 400) == 0) {
             int turn = step / 400 + 1;
             world_wego_clear_orders(world, 0);
             world_wego_set_phase(world, WEGO_PLAN_BLUE, turn, 0);
-            world_wego_ai_plan(world, 1, GEN_TACTICIAN, 0.25f);
+            general_slot_plan(world, 1, &cli->blue_gen);
             world_wego_set_phase(world, WEGO_PLAN_RED, turn, 0);
-            world_wego_ai_plan(world, 2, GEN_AGGRESSIVE, 0.25f);
+            general_slot_plan(world, 2, &cli->red_gen);
             world_wego_commit(world);
             world_wego_set_phase(world, WEGO_RESOLVE, turn, 400);
         }
@@ -1037,17 +1160,17 @@ static void player_try_merge_selected(World *w, MobSel *sel,
 }
 
 static void enter_wego_deploy(World *w, int *paused, int *wego_turn, int *wego_steps_left,
-                              int wego_ai_vs_ai, GeneralStyle b_style, GeneralStyle r_style) {
+                              int wego_ai_vs_ai, const GeneralSlot *b_gen, const GeneralSlot *r_gen) {
     *paused = 1;
     *wego_turn = 0;
     *wego_steps_left = 0;
     world_wego_clear_orders(w, 0);
     world_wego_set_phase(w, WEGO_DEPLOY, 0, 0);
-    world_wego_ai_deploy(w, 2, r_style);
+    general_slot_deploy(w, 2, r_gen);
     if (wego_ai_vs_ai) {
-        world_wego_ai_deploy(w, 1, b_style);
+        general_slot_deploy(w, 1, b_gen);
     } else {
-        world_wego_ai_build_hierarchy(w, 1, b_style);
+        general_slot_build_hierarchy(w, 1, b_gen);
     }
 }
 
@@ -1055,20 +1178,20 @@ static void handle_wego_commit_action(World *w, MobSel *sel,
                                       int *paused, float *accumulator,
                                       int *wego_turn, int *wego_steps_left,
                                       int wego_ai_vs_ai, int wego_hotseat,
-                                      GeneralStyle b_style, GeneralStyle r_style,
+                                      const GeneralSlot *b_gen, const GeneralSlot *r_gen,
                                       int *turn_start_bd, int *turn_start_rd) {
     int wph = world_wego_phase(w);
     if (wph == WEGO_DEPLOY) {
-        if (world_cmd_faction_count(w, 1) == 0) world_wego_ai_build_hierarchy(w, 1, b_style);
-        if (world_cmd_faction_count(w, 2) == 0) world_wego_ai_build_hierarchy(w, 2, r_style);
+        if (world_cmd_faction_count(w, 1) == 0) general_slot_build_hierarchy(w, 1, b_gen);
+        if (world_cmd_faction_count(w, 2) == 0) general_slot_build_hierarchy(w, 2, r_gen);
         *wego_turn = 1;
         if (wego_ai_vs_ai) {
             int a1, r1, a2, r2;
             world_faction_stats(w, 1, &a1, &r1, turn_start_bd);
             world_faction_stats(w, 2, &a2, &r2, turn_start_rd);
             world_wego_clear_orders(w, 0);
-            world_wego_ai_plan(w, 1, b_style, 0.25f);
-            world_wego_ai_plan(w, 2, r_style, 0.25f);
+            general_slot_plan(w, 1, b_gen);
+            general_slot_plan(w, 2, r_gen);
             world_wego_commit(w);
             *wego_steps_left = 400;
             world_wego_set_phase(w, WEGO_RESOLVE, *wego_turn, *wego_steps_left);
@@ -1087,8 +1210,8 @@ static void handle_wego_commit_action(World *w, MobSel *sel,
         world_faction_stats(w, 1, &a1, &r1, turn_start_bd);
         world_faction_stats(w, 2, &a2, &r2, turn_start_rd);
         world_wego_clear_orders(w, 0);
-        world_wego_ai_plan(w, 1, b_style, 0.25f);
-        world_wego_ai_plan(w, 2, r_style, 0.25f);
+        general_slot_plan(w, 1, b_gen);
+        general_slot_plan(w, 2, r_gen);
         world_wego_commit(w);
         *wego_steps_left = 400;
         world_wego_set_phase(w, WEGO_RESOLVE, *wego_turn, *wego_steps_left);
@@ -1103,7 +1226,7 @@ static void handle_wego_commit_action(World *w, MobSel *sel,
         world_faction_stats(w, 2, &a2, &r2, turn_start_rd);
         if (!wego_hotseat && wph == WEGO_PLAN_BLUE) {
             world_wego_clear_orders(w, 2);
-            world_wego_ai_plan(w, 2, r_style, 0.25f);
+            general_slot_plan(w, 2, r_gen);
         }
         world_wego_commit(w);
         *wego_steps_left = 400;
@@ -1162,16 +1285,16 @@ int main(int argc, char **argv) {
     int colour_mode = 0;
     int wego_mode = cli.wego;
     int wego_hotseat = 0;
-    int wego_ai_vs_ai = 0;
-    int wego_auto_advance = 0;
+    int wego_ai_vs_ai = cli.ai_vs_ai;
+    int wego_auto_advance = cli.ai_vs_ai;
     int wego_turn = 1;
     int wego_steps_left = 0;
     int wego_shape = FORM_LINE;
     int wego_drill = DRILL_YIELD;
     int wego_ranks = 4;
     int wego_delay_idx = 0;
-    GeneralStyle wego_blue_style = GEN_TACTICIAN;
-    GeneralStyle wego_red_style  = GEN_AGGRESSIVE;
+    GeneralSlot wego_blue_gen = cli.blue_gen;
+    GeneralSlot wego_red_gen  = cli.red_gen;
     int rdragging = 0;
     float rdrag_x0 = 0.0f, rdrag_y0 = 0.0f, rdrag_x1 = 0.0f, rdrag_y1 = 0.0f;
     const float wego_delays[3] = {0.0f, 1.5f, 3.0f};
@@ -1242,7 +1365,14 @@ int main(int argc, char **argv) {
     }
     if (wego_mode) {
         enter_wego_deploy(world, &paused, &wego_turn, &wego_steps_left,
-                          wego_ai_vs_ai, wego_blue_style, wego_red_style);
+                          wego_ai_vs_ai, &wego_blue_gen, &wego_red_gen);
+        if (wego_ai_vs_ai) {
+            snprintf(toast_text, sizeof(toast_text),
+                     "AI vs AI: Blue %s vs Red %s  —  Press [Enter] to start",
+                     general_slot_name(&wego_blue_gen), general_slot_name(&wego_red_gen));
+            toast_kind = 0;
+            toast_timer = 5.0f;
+        }
     }
 
     const char *log_path = getenv("SWARM_LOG");
@@ -1372,18 +1502,18 @@ int main(int argc, char **argv) {
                                     }
                                 }
                                 if (ui_in_sdl_rect(mx, my, L.btn_k)) {
-                                    wego_red_style = (GeneralStyle)(((int)wego_red_style + 1) % 3);
-                                    if (wph == WEGO_DEPLOY) world_wego_ai_deploy(world, 2, wego_red_style);
+                                    general_slot_cycle(&wego_red_gen);
+                                    if (wph == WEGO_DEPLOY) general_slot_deploy(world, 2, &wego_red_gen);
                                 }
                             } else if (wego_mode && wego_ai_vs_ai) {
                                 if (ui_in_sdl_rect(mx, my, L.btn_n)) wego_auto_advance = !wego_auto_advance;
                                 if (ui_in_sdl_rect(mx, my, L.btn_ai_j)) {
-                                    wego_blue_style = (GeneralStyle)(((int)wego_blue_style + 1) % 3);
-                                    if (wph == WEGO_DEPLOY) world_wego_ai_deploy(world, 1, wego_blue_style);
+                                    general_slot_cycle(&wego_blue_gen);
+                                    if (wph == WEGO_DEPLOY) general_slot_deploy(world, 1, &wego_blue_gen);
                                 }
                                 if (ui_in_sdl_rect(mx, my, L.btn_ai_k)) {
-                                    wego_red_style = (GeneralStyle)(((int)wego_red_style + 1) % 3);
-                                    if (wph == WEGO_DEPLOY) world_wego_ai_deploy(world, 2, wego_red_style);
+                                    general_slot_cycle(&wego_red_gen);
+                                    if (wph == WEGO_DEPLOY) general_slot_deploy(world, 2, &wego_red_gen);
                                 }
                             }
                             if (ui_in_sdl_rect(mx, my, L.btn_mode)) {
@@ -1391,7 +1521,7 @@ int main(int argc, char **argv) {
                                 if (wego_mode) {
                                     if (sim_step == 0) {
                                         enter_wego_deploy(world, &paused, &wego_turn, &wego_steps_left,
-                                                          wego_ai_vs_ai, wego_blue_style, wego_red_style);
+                                                          wego_ai_vs_ai, &wego_blue_gen, &wego_red_gen);
                                     } else {
                                         paused = 1; wego_turn = 1; wego_steps_left = 0;
                                         world_wego_clear_orders(world, 0);
@@ -1408,7 +1538,7 @@ int main(int argc, char **argv) {
                                 if (wego_ai_vs_ai) {
                                     wego_hotseat = 0;
                                     if (world_wego_phase(world) == WEGO_DEPLOY) {
-                                        world_wego_ai_deploy(world, 1, wego_blue_style);
+                                        general_slot_deploy(world, 1, &wego_blue_gen);
                                     }
                                 }
                             }
@@ -1416,7 +1546,7 @@ int main(int argc, char **argv) {
                                 handle_wego_commit_action(world, &sel, &paused, &accumulator,
                                                           &wego_turn, &wego_steps_left,
                                                           wego_ai_vs_ai, wego_hotseat,
-                                                          wego_blue_style, wego_red_style,
+                                                          &wego_blue_gen, &wego_red_gen,
                                                           &turn_start_bd, &turn_start_rd);
                             }
                         } else {
@@ -1775,7 +1905,7 @@ int main(int argc, char **argv) {
                         wego_steps_left = 0;
                         if (wego_mode) {
                             enter_wego_deploy(world, &paused, &wego_turn, &wego_steps_left,
-                                              wego_ai_vs_ai, wego_blue_style, wego_red_style);
+                                              wego_ai_vs_ai, &wego_blue_gen, &wego_red_gen);
                         }
                         camera_fit_world(world_camera, win_w, win_h, UI_TOP_H, UI_BOT_H);
                         const ScenarioMeta *sm = scenario_meta(scenario);
@@ -1887,7 +2017,7 @@ int main(int argc, char **argv) {
             if (wego_mode) {
                 if (sim_step == 0) {
                     enter_wego_deploy(world, &paused, &wego_turn, &wego_steps_left,
-                                      wego_ai_vs_ai, wego_blue_style, wego_red_style);
+                                      wego_ai_vs_ai, &wego_blue_gen, &wego_red_gen);
                 } else {
                     paused = 1;
                     wego_turn = 1;
@@ -1911,22 +2041,22 @@ int main(int argc, char **argv) {
                 wego_ai_vs_ai = !wego_ai_vs_ai;
                 if (wego_ai_vs_ai) {
                     wego_hotseat = 0;
-                    if (wph_k == WEGO_DEPLOY) world_wego_ai_deploy(world, 1, wego_blue_style);
+                    if (wph_k == WEGO_DEPLOY) general_slot_deploy(world, 1, &wego_blue_gen);
                 }
             }
             if (curr_keys[SDL_SCANCODE_N] && !prev_keys[SDL_SCANCODE_N]) {
                 wego_auto_advance = !wego_auto_advance;
             }
             if (curr_keys[SDL_SCANCODE_J] && !prev_keys[SDL_SCANCODE_J]) {
-                wego_blue_style = (GeneralStyle)(((int)wego_blue_style + 1) % 3);
+                general_slot_cycle(&wego_blue_gen);
                 if (wph_k == WEGO_DEPLOY) {
-                    if (wego_ai_vs_ai) world_wego_ai_deploy(world, 1, wego_blue_style);
-                    else               world_wego_ai_build_hierarchy(world, 1, wego_blue_style);
+                    if (wego_ai_vs_ai) general_slot_deploy(world, 1, &wego_blue_gen);
+                    else               general_slot_build_hierarchy(world, 1, &wego_blue_gen);
                 }
             }
             if (curr_keys[SDL_SCANCODE_K] && !prev_keys[SDL_SCANCODE_K]) {
-                wego_red_style = (GeneralStyle)(((int)wego_red_style + 1) % 3);
-                if (wph_k == WEGO_DEPLOY) world_wego_ai_deploy(world, 2, wego_red_style);
+                general_slot_cycle(&wego_red_gen);
+                if (wph_k == WEGO_DEPLOY) general_slot_deploy(world, 2, &wego_red_gen);
             }
             if (curr_keys[SDL_SCANCODE_Q] && !prev_keys[SDL_SCANCODE_Q]) {
                 wego_shape = (wego_shape + 1) % 5;
@@ -1947,15 +2077,15 @@ int main(int argc, char **argv) {
                 }
             }
             if (curr_keys[SDL_SCANCODE_Y] && !prev_keys[SDL_SCANCODE_Y] && wph_k == WEGO_DEPLOY) {
-                GeneralStyle st = (active_fac == 1) ? wego_blue_style : wego_red_style;
-                world_wego_ai_deploy(world, active_fac, st);
+                const GeneralSlot *gs = (active_fac == 1) ? &wego_blue_gen : &wego_red_gen;
+                general_slot_deploy(world, active_fac, gs);
             }
             if (curr_keys[SDL_SCANCODE_X] && !prev_keys[SDL_SCANCODE_X]) wego_delay_idx = (wego_delay_idx + 1) % 3;
             if (curr_keys[SDL_SCANCODE_RETURN] && !prev_keys[SDL_SCANCODE_RETURN]) {
                 handle_wego_commit_action(world, &sel, &paused, &accumulator,
                                           &wego_turn, &wego_steps_left,
                                           wego_ai_vs_ai, wego_hotseat,
-                                          wego_blue_style, wego_red_style,
+                                          &wego_blue_gen, &wego_red_gen,
                                           &turn_start_bd, &turn_start_rd);
             }
         }
@@ -2070,8 +2200,8 @@ int main(int argc, char **argv) {
                         break;
                     } else if (wego_ai_vs_ai && wego_auto_advance) {
                         world_wego_clear_orders(world, 0);
-                        world_wego_ai_plan(world, 1, wego_blue_style, 0.25f);
-                        world_wego_ai_plan(world, 2, wego_red_style, 0.25f);
+                        general_slot_plan(world, 1, &wego_blue_gen);
+                        general_slot_plan(world, 2, &wego_red_gen);
                         world_wego_commit(world);
                         wego_steps_left = 400;
                         world_wego_set_phase(world, WEGO_RESOLVE, wego_turn, wego_steps_left);
@@ -2641,7 +2771,7 @@ int main(int argc, char **argv) {
             snprintf(b_e, sizeof(b_e), "[E] %s", drills[wego_drill]);
             if (wph_ui == WEGO_DEPLOY) snprintf(b_x, sizeof(b_x), "[T] %d Ranks", wego_ranks);
             else                       snprintf(b_x, sizeof(b_x), "[X] +%.1fs", wego_delays[wego_delay_idx]);
-            snprintf(b_k, sizeof(b_k), "[K] %s", ai_general_style_name(wego_red_style));
+            snprintf(b_k, sizeof(b_k), "[K] %s", general_slot_name(&wego_red_gen));
             ui_button_rect(renderer, atlas_sm, L.btn_q, b_q, 0, 0, ui_in_sdl_rect(mx_now, my_now, L.btn_q));
             ui_button_rect(renderer, atlas_sm, L.btn_e, b_e, 0, 0, ui_in_sdl_rect(mx_now, my_now, L.btn_e));
             ui_button_rect(renderer, atlas_sm, L.btn_x, b_x, 0, 0, ui_in_sdl_rect(mx_now, my_now, L.btn_x));
@@ -2649,8 +2779,8 @@ int main(int argc, char **argv) {
         } else if (wego_mode && wego_ai_vs_ai) {
             char b_n[32], b_j[40], b_k[40];
             snprintf(b_n, sizeof(b_n), "[N] Auto: %s", wego_auto_advance ? "ON" : "OFF");
-            snprintf(b_j, sizeof(b_j), "[J] B:%s", ai_general_style_name(wego_blue_style));
-            snprintf(b_k, sizeof(b_k), "[K] R:%s", ai_general_style_name(wego_red_style));
+            snprintf(b_j, sizeof(b_j), "[J] B:%s", general_slot_name(&wego_blue_gen));
+            snprintf(b_k, sizeof(b_k), "[K] R:%s", general_slot_name(&wego_red_gen));
             ui_button_rect(renderer, atlas_sm, L.btn_n, b_n, wego_auto_advance, 0, ui_in_sdl_rect(mx_now, my_now, L.btn_n));
             ui_button_rect(renderer, atlas_sm, L.btn_ai_j, b_j, 0, 0, ui_in_sdl_rect(mx_now, my_now, L.btn_ai_j));
             ui_button_rect(renderer, atlas_sm, L.btn_ai_k, b_k, 0, 0, ui_in_sdl_rect(mx_now, my_now, L.btn_ai_k));
