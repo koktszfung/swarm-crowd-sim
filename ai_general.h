@@ -46,6 +46,13 @@ typedef struct {
     int   cmd_squad_size;        /* [5, 25] micro-squad size (Swarm.group_id) */
     int   cmd_group_by;          /* [1, 6] companies per regiment (1 = flat 2-tier) */
     float cmd_hop_delay_s;       /* [0.20, 1.20] per-hop order relay latency (s) */
+
+    /* 7. Role Adaptation, Breakthrough, Focus-Fire & Echelon Timing */
+    float defender_posture_shift;/* [-0.50, +0.80] extra def/agg shift on asymmetric Defender/Attacker maps */
+    float inf_wedge_bias;        /* [0.00, 1.00] infantry FORM_WEDGE+PUSH breakthrough tendency */
+    float focus_fire_bias;       /* [0.00, 1.00] explicit target_mob lock for focus-fire & fleeing pursuit */
+    float split_echelon_bias;    /* [0.00, 1.00] Echelon (front/rear) vs Wings (left/right) split preference */
+    float order_delay_s;         /* [0.00, 2.00] staggered timing delay (s) for reserve/flank infantry waves */
 } GeneralGenome;
 
 const char   *ai_general_style_name(GeneralStyle style);

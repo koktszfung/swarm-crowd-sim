@@ -204,6 +204,7 @@ struct World {
     int trails;
     int cost_epoch;
     int skip_metrics;
+    int fast_open_flow;
     float contact_k;
     float contact_c;
     float contact_mu;
@@ -307,6 +308,9 @@ struct World {
     Region deploy_zone[3];
     int faction_role[3];
     int timeout_winner;
+#ifdef _OPENMP
+    omp_lock_t flow_lock;
+#endif
 };
 
 static int mob_ok(const World *w, MobId id) {
@@ -460,6 +464,9 @@ World *world_create(size_t agent_capacity, size_t wall_capacity) {
     if (wall_capacity < 1) wall_capacity = 1;
     World *w = calloc(1, sizeof(*w));
     if (!w) return NULL;
+#ifdef _OPENMP
+    omp_init_lock(&w->flow_lock);
+#endif
     w->swarm = swarm_create(agent_capacity);
     w->walls = walls_create(wall_capacity);
     w->blocked_epoch = -1;
@@ -544,6 +551,9 @@ void world_destroy(World *world) {
     free(world->slow_ay);
     swarm_destroy(world->swarm);
     walls_destroy(world->walls);
+#ifdef _OPENMP
+    omp_destroy_lock(&world->flow_lock);
+#endif
     free(world);
 }
 
@@ -1470,6 +1480,10 @@ void world_set_skip_metrics(World *w, int skip) {
     if (w) w->skip_metrics = skip ? 1 : 0;
 }
 
+void world_set_fast_open_flow(World *w, int enabled) {
+    if (w) w->fast_open_flow = enabled ? 1 : 0;
+}
+
 void world_set_contact(World *w, float k, float damping, float mu, float kappa) {
     if (!w) return;
     if (k < 0.0f) k = 0.0f;
@@ -1703,7 +1717,7 @@ static FlowField *flow_for_goal(World *w, float gx, float gy) {
     }
     FlowField *f = NULL;
 #ifdef _OPENMP
-    #pragma omp critical(flow_cache)
+    omp_set_lock(&w->flow_lock);
 #endif
     {
         for (int i = 0; i < FLOW_CACHE; ++i) {
@@ -1818,6 +1832,9 @@ static FlowField *flow_for_goal(World *w, float gx, float gy) {
             }
         }
     }
+#ifdef _OPENMP
+    omp_unset_lock(&w->flow_lock);
+#endif
     return f;
 }
 
@@ -2140,10 +2157,12 @@ static void prefer_direction(World *w, size_t a, Mob *m, Steer *st, float *goal_
             float mdy = gy - m->centroid_y;
             float md = sqrtf(mdx * mdx + mdy * mdy);
             if (m->centroid_n > 4 && md > 24.0f) {
-                FlowField *f = flow_for_goal(w, gx, gy);
                 float fdx = 0.0f, fdy = 0.0f, fd = 0.0f;
-                flow_sample(w, f, m->centroid_x, m->centroid_y, &fdx, &fdy, &fd);
-                (void)fd;
+                if (!(w->fast_open_flow && (!w->walls || w->walls->count == 0) && !w->smoke_enabled)) {
+                    FlowField *f = flow_for_goal(w, gx, gy);
+                    flow_sample(w, f, m->centroid_x, m->centroid_y, &fdx, &fdy, &fd);
+                    (void)fd;
+                }
                 if (fdx * fdx + fdy * fdy > 1.0e-6f) steer_add(st, fdx, fdy, 0.80f);
                 else steer_add(st, mdx, mdy, 0.80f);
                 /* Very mild inward cohesion only if straggling far from the group */
@@ -2208,14 +2227,16 @@ static void prefer_direction(World *w, size_t a, Mob *m, Steer *st, float *goal_
             if (al_n > 0) steer_add(st, alx, aly, 0.55f);
             if (has_enemy) steer_add(st, enx, eny, 0.90f);
         } else {
-            FlowField *f = flow_for_goal(w, gx, gy);
             float fdx = 0.0f, fdy = 0.0f, fd = 0.0f;
-            flow_sample(w, f, x, y, &fdx, &fdy, &fd);
+            if (!(w->fast_open_flow && (!w->walls || w->walls->count == 0) && !w->smoke_enabled)) {
+                FlowField *f = flow_for_goal(w, gx, gy);
+                flow_sample(w, f, x, y, &fdx, &fdy, &fd);
+                (void)fd;
+            }
             float pdx = gx - x;
             float pdy = gy - y;
             float pd = sqrtf(pdx * pdx + pdy * pdy);
             *goal_dist = pd;
-            (void)fd;
             float stop_here = m->stop_radius < 0.0f ? STOP_RADIUS : m->stop_radius;
             if (pd > 20.0f) {
                 if (fdx * fdx + fdy * fdy > 1.0e-6f) {
@@ -7544,8 +7565,12 @@ static void tick_target_pursuit(World *w) {
             }
         } else {
             if (m->mode == MODE_FORMATION) {
-                m->form_x = tx;
-                m->form_y = ty;
+                float adx = tx - m->form_x;
+                float ady = ty - m->form_y;
+                if ((w->step_count % 25u) == 0u || adx * adx + ady * ady > (2.5f * S) * (2.5f * S)) {
+                    m->form_x = tx;
+                    m->form_y = ty;
+                }
                 if (m->centroid_n > 0) {
                     float dx = tx - m->centroid_x;
                     float dy = ty - m->centroid_y;
@@ -7561,7 +7586,7 @@ static void tick_target_pursuit(World *w) {
 
 void world_step(World *w) {
     if (!w || !ensure_maps(w)) return;
-    clock_t t0 = clock();
+    clock_t t0 = w->skip_metrics ? (clock_t)0 : clock();
     w->sim_time += PHYSICS_DT;
     w->step_count++;
     refresh_centroids(w);
@@ -7580,32 +7605,62 @@ void world_step(World *w) {
         rebuild_blocked(w);
         w->rally_n = 0;
         w->has_rear[0] = w->has_rear[1] = w->has_rear[2] = 0;
-        for (size_t a = 0; a < s->count && w->rally_n < 32; ++a) {
-            if (s->state[a] == AGENT_ACTIVE && (s->role[a] == ROLE_LEADER || s->role[a] == ROLE_KING)) {
+        uint8_t mob_need_form_flow[MOB_MAX];
+        uint8_t mob_has_routing[MOB_MAX];
+        uint8_t mob_has_king[MOB_MAX];
+        memset(mob_need_form_flow, 0, sizeof(mob_need_form_flow));
+        memset(mob_has_routing, 0, sizeof(mob_has_routing));
+        memset(mob_has_king, 0, sizeof(mob_has_king));
+        float S_pw = w->px_per_meter > 0.1f ? w->px_per_meter : 25.0f;
+        float form_far_r2 = (5.0f * S_pw) * (5.0f * S_pw);
+        for (size_t a = 0; a < s->count; ++a) {
+            if (s->state[a] == AGENT_DEAD) continue;
+            MobId mid = (a < w->map_cap) ? w->agent_mob[a] : MOB_NONE;
+            if (s->state[a] == AGENT_ROUTING) {
+                if (mid >= 0 && mid < MOB_MAX) mob_has_routing[mid] = 1;
+                continue;
+            }
+            if ((s->role[a] == ROLE_LEADER || s->role[a] == ROLE_KING) && w->rally_n < 32) {
                 int idx = w->rally_n++;
                 w->rally_x[idx] = clamp_on_map_x(s->x[a]);
                 w->rally_y[idx] = clamp_on_map_y(s->y[a]);
                 w->rally_fac[idx] = s->faction[a];
                 w->rally_is_king[idx] = (s->role[a] == ROLE_KING) ? 1 : 0;
             }
+            if (mid >= 0 && mid < MOB_MAX) {
+                if (s->role[a] == ROLE_KING) mob_has_king[mid] = 1;
+                if (!mob_need_form_flow[mid] && w->mobs[mid].mode == MODE_FORMATION &&
+                    w->has_slot && a < w->map_cap && w->has_slot[a]) {
+                    float pdx = w->slot_x[a] - s->x[a];
+                    float pdy = w->slot_y[a] - s->y[a];
+                    if (pdx * pdx + pdy * pdy > form_far_r2) mob_need_form_flow[mid] = 1;
+                }
+            }
         }
         for (int e = 0; e < w->exit_count; ++e) {
             (void)flow_for_goal(w, w->exits[e].x, w->exits[e].y);
         }
-        float S_pw = w->px_per_meter > 0.1f ? w->px_per_meter : 25.0f;
         float king_pad = fmaxf(8.0f * S_pw, 76.0f);
         if (king_pad > 0.30f * (float)WIN_HEIGHT) king_pad = 0.30f * (float)WIN_HEIGHT;
+        int has_walls = (w->walls && w->walls->count > 0);
+        int skip_open_flow = (w->fast_open_flow && !has_walls && !w->smoke_enabled);
         for (int i = 0; i < MOB_MAX; ++i) {
             Mob *m = &w->mobs[i];
             if (!m->alive) continue;
-            float gx, gy;
-            if (active_goal(m, &gx, &gy)) (void)flow_for_goal(w, gx, gy);
-            if (m->mode == MODE_FORMATION) (void)flow_for_goal(w, m->form_x, m->form_y);
-            if (m->has_retreat) {
-                (void)flow_for_goal(w, m->retreat_x, m->retreat_y);
-                float krx = fmaxf(king_pad, fminf((float)WIN_WIDTH  - king_pad, m->retreat_x));
-                float kry = fmaxf(king_pad, fminf((float)WIN_HEIGHT - king_pad, m->retreat_y));
-                (void)flow_for_goal(w, krx, kry);
+            if (!skip_open_flow) {
+                float gx, gy;
+                if (active_goal(m, &gx, &gy)) (void)flow_for_goal(w, gx, gy);
+                if (mob_need_form_flow[i]) (void)flow_for_goal(w, m->form_x, m->form_y);
+                if (m->has_retreat) {
+                    if (has_walls && mob_has_routing[i]) {
+                        (void)flow_for_goal(w, m->retreat_x, m->retreat_y);
+                    }
+                    if (mob_has_king[i]) {
+                        float krx = fmaxf(king_pad, fminf((float)WIN_WIDTH  - king_pad, m->retreat_x));
+                        float kry = fmaxf(king_pad, fminf((float)WIN_HEIGHT - king_pad, m->retreat_y));
+                        (void)flow_for_goal(w, krx, kry);
+                    }
+                }
             }
             if (m->centroid_n >= 4 && (m->faction == 1 || m->faction == 2)) {
                 int f = m->faction;
@@ -7735,8 +7790,10 @@ void world_step(World *w) {
         w->desy[a] *= w->spd[a];
     }
     step_evac_physics(w);
-    if (!w->skip_metrics) measure_overlap(w);
-    w->last_step_ms = 1000.0 * (double)(clock() - t0) / (double)CLOCKS_PER_SEC;
+    if (!w->skip_metrics) {
+        measure_overlap(w);
+        w->last_step_ms = 1000.0 * (double)(clock() - t0) / (double)CLOCKS_PER_SEC;
+    }
 }
 
 uint64_t world_state_hash(const World *w) {

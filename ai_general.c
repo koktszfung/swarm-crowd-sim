@@ -12,7 +12,9 @@ typedef struct {
     uint8_t faction;
     uint8_t unit_type;
     int alive_n;
+    int routing_n;
     float cx, cy;
+    float rcx, rcy;
     float vx, vy;
     float avg_stamina;
     float mean_panic;
@@ -95,6 +97,12 @@ void ai_general_clamp_genome(GeneralGenome *g) {
     g->cmd_squad_size        = clampi_val(g->cmd_squad_size, 5, 25);
     g->cmd_group_by          = clampi_val(g->cmd_group_by, 1, 6);
     g->cmd_hop_delay_s       = clampf_val(g->cmd_hop_delay_s, 0.20f, 1.20f);
+
+    g->defender_posture_shift= clampf_val(g->defender_posture_shift, -0.50f, 0.80f);
+    g->inf_wedge_bias        = clampf_val(g->inf_wedge_bias, 0.00f, 1.00f);
+    g->focus_fire_bias       = clampf_val(g->focus_fire_bias, 0.00f, 1.00f);
+    g->split_echelon_bias    = clampf_val(g->split_echelon_bias, 0.00f, 1.00f);
+    g->order_delay_s         = clampf_val(g->order_delay_s, 0.00f, 2.00f);
 }
 
 GeneralGenome ai_general_preset(GeneralStyle style) {
@@ -102,85 +110,100 @@ GeneralGenome ai_general_preset(GeneralStyle style) {
     memset(&g, 0, sizeof(g));
     switch (style) {
         case GEN_AGGRESSIVE:
-            g.w_agg                 = 1.38f;
-            g.w_def                 = 0.72f;
-            g.w_tac                 = 0.82f;
-            g.randomness            = 0.35f;
-            g.wing_asymmetry        = 0.55f;
-            g.reserve_frac          = 0.08f;
-            g.crest_affinity        = 0.60f;
-            g.inf_frontage_m        = 11.5f;
-            g.inf_ranks             = 4;
-            g.elastic_flex_m        = 5.0f;
-            g.brace_bias            = 0.45f;
-            g.rotate_stamina_thresh = 0.88f;
-            g.cav_delay_prob        = 0.00f;
-            g.cav_delay_s           = 0.00f;
-            g.cleanup_broken_frac   = 0.25f;
-            g.king_guard_radius_m   = 7.5f;
-            g.retreat_panic_thresh  = 0.84f;
-            g.archer_standoff_m     = 19.0f;
-            g.kite_dist_m           = 12.5f;
-            g.split_flank_thresh    = 0.75f;
-            g.merge_depleted_frac   = 0.20f;
-            g.cmd_squad_size        = 20;
-            g.cmd_group_by          = 1;
-            g.cmd_hop_delay_s       = 0.22f;
+            g.w_agg                  = 1.38f;
+            g.w_def                  = 0.72f;
+            g.w_tac                  = 0.82f;
+            g.randomness             = 0.35f;
+            g.wing_asymmetry         = 0.55f;
+            g.reserve_frac           = 0.08f;
+            g.crest_affinity         = 0.60f;
+            g.inf_frontage_m         = 11.5f;
+            g.inf_ranks              = 4;
+            g.elastic_flex_m         = 5.0f;
+            g.brace_bias             = 0.45f;
+            g.rotate_stamina_thresh  = 0.88f;
+            g.cav_delay_prob         = 0.00f;
+            g.cav_delay_s            = 0.00f;
+            g.cleanup_broken_frac    = 0.25f;
+            g.king_guard_radius_m    = 7.5f;
+            g.retreat_panic_thresh   = 0.84f;
+            g.archer_standoff_m      = 19.0f;
+            g.kite_dist_m            = 12.5f;
+            g.split_flank_thresh     = 0.75f;
+            g.merge_depleted_frac    = 0.20f;
+            g.cmd_squad_size         = 20;
+            g.cmd_group_by           = 1;
+            g.cmd_hop_delay_s        = 0.22f;
+            g.defender_posture_shift = 0.15f;
+            g.inf_wedge_bias         = 0.35f;
+            g.focus_fire_bias        = 0.40f;
+            g.split_echelon_bias     = 0.15f;
+            g.order_delay_s          = 0.00f;
             break;
 
         case GEN_DEFENSIVE:
-            g.w_agg                 = 0.72f;
-            g.w_def                 = 1.38f;
-            g.w_tac                 = 1.08f;
-            g.randomness            = 0.10f;
-            g.wing_asymmetry        = 0.00f;
-            g.reserve_frac          = 0.30f;
-            g.crest_affinity        = 1.50f;
-            g.inf_frontage_m        = 12.0f;
-            g.inf_ranks             = 4;
-            g.elastic_flex_m        = 5.0f;
-            g.brace_bias            = 0.85f;
-            g.rotate_stamina_thresh = 0.88f;
-            g.cav_delay_prob        = 0.00f;
-            g.cav_delay_s           = 0.00f;
-            g.cleanup_broken_frac   = 0.25f;
-            g.king_guard_radius_m   = 7.5f;
-            g.retreat_panic_thresh  = 0.78f;
-            g.archer_standoff_m     = 19.0f;
-            g.kite_dist_m           = 12.5f;
-            g.split_flank_thresh    = 0.30f;
-            g.merge_depleted_frac   = 0.42f;
-            g.cmd_squad_size        = 5;
-            g.cmd_group_by          = 3;
-            g.cmd_hop_delay_s       = 0.65f;
+            g.w_agg                  = 0.72f;
+            g.w_def                  = 1.38f;
+            g.w_tac                  = 1.08f;
+            g.randomness             = 0.10f;
+            g.wing_asymmetry         = 0.00f;
+            g.reserve_frac           = 0.30f;
+            g.crest_affinity         = 1.50f;
+            g.inf_frontage_m         = 12.0f;
+            g.inf_ranks              = 4;
+            g.elastic_flex_m         = 5.0f;
+            g.brace_bias             = 0.85f;
+            g.rotate_stamina_thresh  = 0.88f;
+            g.cav_delay_prob         = 0.00f;
+            g.cav_delay_s            = 0.00f;
+            g.cleanup_broken_frac    = 0.25f;
+            g.king_guard_radius_m    = 7.5f;
+            g.retreat_panic_thresh   = 0.78f;
+            g.archer_standoff_m      = 19.0f;
+            g.kite_dist_m            = 12.5f;
+            g.split_flank_thresh     = 0.30f;
+            g.merge_depleted_frac    = 0.42f;
+            g.cmd_squad_size         = 5;
+            g.cmd_group_by           = 3;
+            g.cmd_hop_delay_s        = 0.65f;
+            g.defender_posture_shift = 0.50f;
+            g.inf_wedge_bias         = 0.05f;
+            g.focus_fire_bias        = 0.60f;
+            g.split_echelon_bias     = 0.50f;
+            g.order_delay_s          = 0.00f;
             break;
 
         case GEN_TACTICIAN:
         default:
-            g.w_agg                 = 1.00f;
-            g.w_def                 = 1.10f;
-            g.w_tac                 = 1.38f;
-            g.randomness            = 0.15f;
-            g.wing_asymmetry        = 0.20f;
-            g.reserve_frac          = 0.25f;
-            g.crest_affinity        = 1.10f;
-            g.inf_frontage_m        = 12.0f;
-            g.inf_ranks             = 4;
-            g.elastic_flex_m        = 5.0f;
-            g.brace_bias            = 0.45f;
-            g.rotate_stamina_thresh = 0.95f;
-            g.cav_delay_prob        = 0.35f;
-            g.cav_delay_s           = 1.50f;
-            g.cleanup_broken_frac   = 0.25f;
-            g.king_guard_radius_m   = 7.5f;
-            g.retreat_panic_thresh  = 0.80f;
-            g.archer_standoff_m     = 19.0f;
-            g.kite_dist_m           = 12.5f;
-            g.split_flank_thresh    = 0.60f;
-            g.merge_depleted_frac   = 0.35f;
-            g.cmd_squad_size        = 10;
-            g.cmd_group_by          = 2;
-            g.cmd_hop_delay_s       = 0.45f;
+            g.w_agg                  = 1.00f;
+            g.w_def                  = 1.10f;
+            g.w_tac                  = 1.38f;
+            g.randomness             = 0.15f;
+            g.wing_asymmetry         = 0.20f;
+            g.reserve_frac           = 0.25f;
+            g.crest_affinity         = 1.10f;
+            g.inf_frontage_m         = 12.0f;
+            g.inf_ranks              = 4;
+            g.elastic_flex_m         = 5.0f;
+            g.brace_bias             = 0.45f;
+            g.rotate_stamina_thresh  = 0.95f;
+            g.cav_delay_prob         = 0.35f;
+            g.cav_delay_s            = 1.50f;
+            g.cleanup_broken_frac    = 0.25f;
+            g.king_guard_radius_m    = 7.5f;
+            g.retreat_panic_thresh   = 0.80f;
+            g.archer_standoff_m      = 19.0f;
+            g.kite_dist_m            = 12.5f;
+            g.split_flank_thresh     = 0.60f;
+            g.merge_depleted_frac    = 0.35f;
+            g.cmd_squad_size         = 10;
+            g.cmd_group_by           = 2;
+            g.cmd_hop_delay_s        = 0.45f;
+            g.defender_posture_shift = 0.35f;
+            g.inf_wedge_bias         = 0.20f;
+            g.focus_fire_bias        = 0.55f;
+            g.split_echelon_bias     = 0.25f;
+            g.order_delay_s          = 0.00f;
             break;
     }
     ai_general_clamp_genome(&g);
@@ -284,12 +307,11 @@ static int gather_mob_intel(World *w, MobIntel info[64], int *out_slots) {
     memset(info, 0, sizeof(MobIntel) * 64);
 
     for (size_t a = 0; a < s->count; ++a) {
-        if (s->state[a] != AGENT_ACTIVE) continue;
+        if (s->state[a] != AGENT_ACTIVE && s->state[a] != AGENT_ROUTING) continue;
         MobId mid = world_agent_mob(w, a);
         if (mid < 0 || mid >= slots) continue;
         MobIntel *mi = &info[mid];
-        if (!mi->alive) {
-            mi->alive = 1;
+        if (mi->faction == 0) {
             mi->id = mid;
             mi->faction = s->faction[a];
             mi->unit_type = s->unit_type[a];
@@ -297,6 +319,13 @@ static int gather_mob_intel(World *w, MobIntel info[64], int *out_slots) {
             mi->shape = mob_formation_shape(w, mid);
             mi->ai_mode = mob_tactical_ai(w, mid);
         }
+        if (s->state[a] == AGENT_ROUTING) {
+            mi->routing_n++;
+            mi->rcx += s->x[a];
+            mi->rcy += s->y[a];
+            continue;
+        }
+        mi->alive = 1;
         mi->alive_n++;
         mi->cx += s->x[a];
         mi->cy += s->y[a];
@@ -306,6 +335,11 @@ static int gather_mob_intel(World *w, MobIntel info[64], int *out_slots) {
         mi->mean_panic += s->panic[a];
     }
     for (int i = 0; i < slots; ++i) {
+        if (info[i].routing_n > 0) {
+            float invr = 1.0f / (float)info[i].routing_n;
+            info[i].rcx *= invr;
+            info[i].rcy *= invr;
+        }
         if (!info[i].alive || info[i].alive_n <= 0) {
             info[i].alive = 0;
             continue;
@@ -419,6 +453,30 @@ void world_wego_ai_deploy_genome(World *w, uint8_t faction, const GeneralGenome 
     float kx = has_king ? s->x[(size_t)king_a] : (faction == 1 ? 95.0f : 705.0f);
     float ky = has_king ? s->y[(size_t)king_a] : 300.0f;
 
+    /* Optional pre-battle WEGO_DEPLOY split for high-initiative splitting generals */
+    if (g.split_flank_thresh >= 0.78f) {
+        int f_combat = 0;
+        MobId best_sp = MOB_NONE;
+        int best_n = 0;
+        for (int i = 0; i < slots; ++i) {
+            const MobIntel *mi = &info[i];
+            if (!mi->alive || mi->faction != faction) continue;
+            if (is_royal_guard_or_king(w, mi, S, has_king, kx, ky, g.king_guard_radius_m)) continue;
+            f_combat++;
+            int min_pre = (mi->unit_type == UNIT_CAVALRY) ? 70 : (mi->unit_type == UNIT_INFANTRY ? 120 : 9999);
+            if (mi->alive_n >= min_pre && mi->alive_n > best_n && mob_can_split(w, mi->id)) {
+                best_n = mi->alive_n;
+                best_sp = mi->id;
+            }
+        }
+        if (f_combat < 7 && best_sp != MOB_NONE) {
+            int smode = (g.split_echelon_bias >= 0.55f) ? MOB_SPLIT_MODE_ECHELON : MOB_SPLIT_MODE_WINGS;
+            if (mob_split_half(w, best_sp, smode) != MOB_NONE) {
+                if (!gather_mob_intel(w, info, &slots)) return;
+            }
+        }
+    }
+
     MobId inf_mobs[64], arch_mobs[64], cav_mobs[64];
     int n_inf = 0, n_arch = 0, n_cav = 0;
     int tot_combat = 0;
@@ -444,6 +502,18 @@ void world_wego_ai_deploy_genome(World *w, uint8_t faction, const GeneralGenome 
         inf_mobs[j + 1] = key;
     }
 
+    /* Role-aware posture shift on asymmetric scenarios (zero shift on FACTION_ROLE_SYMMETRIC) */
+    int fac_role = world_faction_role(w, faction);
+    float eff_agg = g.w_agg;
+    float eff_def = g.w_def;
+    if (fac_role == FACTION_ROLE_DEFENDER) {
+        eff_def = clampf_val(eff_def + g.defender_posture_shift, 0.35f, 2.40f);
+        eff_agg = clampf_val(eff_agg - 0.45f * g.defender_posture_shift, 0.35f, 2.40f);
+    } else if (fac_role == FACTION_ROLE_ATTACKER) {
+        eff_agg = clampf_val(eff_agg + 0.65f * g.defender_posture_shift, 0.35f, 2.40f);
+        eff_def = clampf_val(eff_def - 0.35f * g.defender_posture_shift, 0.35f, 2.40f);
+    }
+
     /* Zone depth bands & vertical center */
     float zone_cy = zone.y + 0.5f * zone.h;
     float mid_off  = fminf(95.0f,  zone.w * 0.34f);
@@ -452,9 +522,9 @@ void world_wego_ai_deploy_genome(World *w, uint8_t faction, const GeneralGenome 
     float mid_x   = front_x - fwd * mid_off;
     float rear_x  = front_x - fwd * rear_off;
     /* Defensive posture starts slightly deeper inside deployment zone */
-    if (g.w_def > g.w_agg + 0.15f) {
+    if (eff_def > eff_agg + 0.15f) {
         front_x -= fwd * 22.0f;
-    } else if (g.w_agg > g.w_def + 0.15f) {
+    } else if (eff_agg > eff_def + 0.15f) {
         front_x += fwd * 10.0f;
     }
 
@@ -776,7 +846,10 @@ static int ai_try_dynamic_reorg(World *w, uint8_t faction, uint8_t enemy_fac,
             }
         }
         if (best_split != MOB_NONE) {
-            if (mob_split_half(w, best_split, MOB_SPLIT_MODE_WINGS) != MOB_NONE) {
+            int smode = (g->split_echelon_bias >= 0.55f ||
+                         (world_faction_role(w, faction) == FACTION_ROLE_DEFENDER && g->split_echelon_bias >= 0.40f))
+                        ? MOB_SPLIT_MODE_ECHELON : MOB_SPLIT_MODE_WINGS;
+            if (mob_split_half(w, best_split, smode) != MOB_NONE) {
                 return 1;
             }
         }
@@ -907,6 +980,16 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
     float w_agg = g.w_agg;
     float w_def = g.w_def;
     float w_tac = g.w_tac;
+    {
+        int fac_role = world_faction_role(w, faction);
+        if (fac_role == FACTION_ROLE_DEFENDER) {
+            w_def = clampf_val(w_def + g.defender_posture_shift, 0.35f, 2.40f);
+            w_agg = clampf_val(w_agg - 0.45f * g.defender_posture_shift, 0.35f, 2.40f);
+        } else if (fac_role == FACTION_ROLE_ATTACKER) {
+            w_agg = clampf_val(w_agg + 0.65f * g.defender_posture_shift, 0.35f, 2.40f);
+            w_def = clampf_val(w_def - 0.35f * g.defender_posture_shift, 0.35f, 2.40f);
+        }
+    }
     float king_rescue_r = 16.5f + g.king_guard_radius_m; /* ~24.0 m at default 7.5 m */
     float fwd = (faction == 1) ? 1.0f : -1.0f;
 
@@ -1026,7 +1109,7 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
         float my_z = 0.0f;
         if (world_terrain_enabled(w)) world_sample_terrain(w, me->cx, me->cy, &my_z, NULL, NULL);
 
-        AiPlay plays[10];
+        AiPlay plays[12];
         int np = 0;
         int king_cap_play = -1;
         int king_rescue_play = -1;
@@ -1099,11 +1182,13 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                                   ft->cy + py * side * 7.5f * S + ay * 2.5f * S);
                 float fl_face = atan2f(ft->cy - fl_pt.y, ft->cx - fl_pt.x);
                 int fl_ranks = clampi_val(g.inf_ranks - 1, 2, 5);
+                float fl_delay = (me->ai_mode == AI_RESERVE && g.order_delay_s >= 0.15f && best_fd > 9.0f)
+                                 ? g.order_delay_s : 0.0f;
                 plays[np].score = (74.0f + (best_fd < 22.0f ? 14.0f : 0.0f)) * w_tac;
                 plays[np].flex_m = 0.0f;
                 plays[np].order = make_ai_order(w, faction, me->id, fl_pt, fl_face,
                                                 FORM_LINE, clampf_val(g.inf_frontage_m * 0.92f, 7.0f, 18.0f),
-                                                fl_ranks, DRILL_PUSH, 0.0f);
+                                                fl_ranks, DRILL_PUSH, fl_delay);
                 np++;
             }
 
@@ -1182,6 +1267,23 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                                                 g.inf_ranks, DRILL_ELASTIC_HOLD, 0.0f);
                 np++;
             }
+
+            /* Play 9 (conditional): Infantry Shock Wedge Breakthrough (chokes / thin lines) */
+            if (g.inf_wedge_bias >= 0.40f && me->avg_stamina > 0.50f &&
+                target->shape != FORM_SQUARE && target->doctrine != DRILL_BRACE &&
+                d_any >= 4.0f && d_any <= 20.0f) {
+                float w_adv = fminf(9.0f, fmaxf(2.0f, d_any));
+                Vec2 w_pt = vec2(me->cx + ux * w_adv * S, me->cy + uy * w_adv * S);
+                float w_delay = (me->ai_mode == AI_RESERVE && g.order_delay_s >= 0.15f) ? g.order_delay_s : 0.0f;
+                float wedge_sc = (50.0f + g.inf_wedge_bias * 44.0f +
+                                  (force_ratio > 1.15f ? 14.0f : -4.0f) +
+                                  (target->unit_type == UNIT_ARCHER ? 16.0f : 0.0f)) * w_agg;
+                plays[np].score = wedge_sc;
+                plays[np].flex_m = 0.0f;
+                plays[np].order = make_ai_order(w, faction, me->id, w_pt, face_enemy,
+                                                FORM_WEDGE, 0.0f, 0, DRILL_PUSH, w_delay);
+                np++;
+            }
         } else if (me->unit_type == UNIT_CAVALRY) {
             /* Play 0 (opportunistic): Spotted Enemy King Capture Charge */
             if (en_king_spotted) {
@@ -1216,35 +1318,52 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                 np++;
             }
 
-            /* Play 3: Archer / Rear / Exposed-King Hunter Wedge (strictly avoids Squares & Braced fronts) */
+            /* Play 3: Archer / Rear / Fleeing Hunter Wedge (strictly avoids Squares & Braced fronts) */
             int best_tgt = -1;
+            int best_tgt_routing = 0;
             float best_val = -1e9f;
             for (int j = 0; j < slots; ++j) {
                 const MobIntel *en = &info[j];
-                if (!en->alive || en->faction != enemy_fac || en->alive_n <= 2) continue;
-                float dj = hypotf(en->cx - me->cx, en->cy - me->cy) / S;
+                if (en->faction != enemy_fac) continue;
+                int is_active_tgt = (en->alive && en->alive_n > 2);
+                int is_routing_tgt = (!is_active_tgt && en->routing_n >= 6 && g.focus_fire_bias >= 0.60f);
+                if (!is_active_tgt && !is_routing_tgt) continue;
+                float tx = is_active_tgt ? en->cx : en->rcx;
+                float ty = is_active_tgt ? en->cy : en->rcy;
+                float dj = hypotf(tx - me->cx, ty - me->cy) / S;
+                if (is_routing_tgt && dj > 26.0f) continue;
                 float val = 50.0f - dj * 0.8f;
-                if (en->unit_type == UNIT_ARCHER) val += 34.0f;
-                if (en->shape == FORM_SKIRMISH)   val += 22.0f;
-                if (pinned_by[j] >= 0)            val += 24.0f; /* rear hammer strike! */
-                if (en->shape == FORM_SQUARE)     val -= 75.0f; /* never charge a Square! */
-                if (en->doctrine == DRILL_BRACE)  val -= 45.0f;
-                if (val > best_val) { best_val = val; best_tgt = j; }
+                if (is_routing_tgt) {
+                    val += 18.0f * g.focus_fire_bias;
+                } else {
+                    if (en->unit_type == UNIT_ARCHER) val += 34.0f;
+                    if (en->shape == FORM_SKIRMISH)   val += 22.0f;
+                    if (pinned_by[j] >= 0)            val += 24.0f; /* rear hammer strike! */
+                    if (en->shape == FORM_SQUARE)     val -= 75.0f; /* never charge a Square! */
+                    if (en->doctrine == DRILL_BRACE)  val -= 45.0f;
+                }
+                if (val > best_val) { best_val = val; best_tgt = j; best_tgt_routing = is_routing_tgt; }
             }
             if (best_tgt >= 0) {
                 const MobIntel *bt = &info[best_tgt];
-                float fdx = bt->cx - me->cx;
-                float fdy = bt->cy - me->cy;
+                float btx = best_tgt_routing ? bt->rcx : bt->cx;
+                float bty = best_tgt_routing ? bt->rcy : bt->cy;
+                float fdx = btx - me->cx;
+                float fdy = bty - me->cy;
                 float fd = hypotf(fdx, fdy);
                 float fux = fd > 1e-3f ? fdx / fd : ux;
                 float fuy = fd > 1e-3f ? fdy / fd : uy;
-                float off = (bt->unit_type == UNIT_INFANTRY) ? (3.0f * S) : 0.0f;
+                float off = (!best_tgt_routing && bt->unit_type == UNIT_INFANTRY) ? (3.0f * S) : 0.0f;
                 float delay = (g.cav_delay_prob > 0.01f && g.cav_delay_s > 0.01f &&
                                world_randf(w) < g.cav_delay_prob) ? g.cav_delay_s : 0.0f;
                 plays[np].score = (48.0f + fmaxf(-25.0f, best_val * 0.55f)) * w_tac;
                 plays[np].flex_m = 0.0f;
-                plays[np].order = make_ai_order(w, faction, me->id, vec2(bt->cx + fux * off, bt->cy + fuy * off),
+                plays[np].order = make_ai_order(w, faction, me->id, vec2(btx + fux * off, bty + fuy * off),
                                                 atan2f(fuy, fux), FORM_WEDGE, 0.0f, 0, DRILL_PUSH, delay);
+                if (best_tgt_routing || (g.focus_fire_bias >= 0.70f && delay <= 0.01f)) {
+                    plays[np].order.has_target_mob = 1;
+                    plays[np].order.target_mob = bt->id;
+                }
                 np++;
             }
 
@@ -1325,17 +1444,34 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                                                 FORM_SKIRMISH, 12.0f, 2, DRILL_SKIRMISH, 0.0f);
                 np++;
 
-                /* Play 2: Hold High Ground firing line (prioritize enemy Archers, Cavalry, then Squares) */
+                /* Play 2: Hold High Ground firing line (prioritize enemy Archers, Cavalry, Squares, or fleeing mobs) */
                 int prio_t = (e_arch >= 0 && d_arch < 30.0f) ? e_arch :
                              ((e_cav >= 0 && d_cav < 30.0f) ? e_cav :
                              ((e_sq >= 0 && d_sq < 30.0f) ? e_sq : e_any));
-                float prio_face = atan2f(info[prio_t].cy - crest_y, info[prio_t].cx - crest_x);
+                int prio_is_routing = 0;
+                if (g.focus_fire_bias >= 0.65f && prio_t == e_any) {
+                    float best_rd = 21.5f;
+                    for (int j = 0; j < slots; ++j) {
+                        const MobIntel *en = &info[j];
+                        if (en->faction != enemy_fac || en->routing_n < 6) continue;
+                        float rd = hypotf(en->rcx - me->cx, en->rcy - me->cy) / S;
+                        if (rd < best_rd) { best_rd = rd; prio_t = j; prio_is_routing = 1; }
+                    }
+                }
+                float ptx = prio_is_routing ? info[prio_t].rcx : info[prio_t].cx;
+                float pty = prio_is_routing ? info[prio_t].rcy : info[prio_t].cy;
+                float prio_d = hypotf(ptx - me->cx, pty - me->cy) / S;
+                float prio_face = atan2f(pty - crest_y, ptx - crest_x);
                 float hill_score = (60.0f + (crest_z > my_z + 0.20f ? 18.0f * g.crest_affinity : 0.0f) +
                                     (e_arch >= 0 && d_arch < 30.0f ? 12.0f : 0.0f)) * w_def;
                 plays[np].score = hill_score;
                 plays[np].flex_m = 0.0f;
                 plays[np].order = make_ai_order(w, faction, me->id, vec2(crest_x, crest_y), prio_face,
                                                 FORM_SKIRMISH, 12.0f, 2, DRILL_SKIRMISH, 0.0f);
+                if (g.focus_fire_bias >= 0.35f && prio_d <= 21.5f) {
+                    plays[np].order.has_target_mob = 1;
+                    plays[np].order.target_mob = info[prio_t].id;
+                }
                 np++;
 
                 /* Play 3: Advance into preferred volley standoff (archer_standoff_m) */
@@ -1346,6 +1482,10 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                 plays[np].order = make_ai_order(w, faction, me->id,
                                                 vec2(me->cx + ux * move_m * S, me->cy + uy * move_m * S),
                                                 face_enemy, FORM_SKIRMISH, 12.0f, 2, DRILL_SKIRMISH, 0.0f);
+                if (g.focus_fire_bias >= 0.35f && prio_t >= 0 && prio_d <= 21.5f) {
+                    plays[np].order.has_target_mob = 1;
+                    plays[np].order.target_mob = info[prio_t].id;
+                }
                 np++;
             }
         }

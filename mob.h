@@ -94,6 +94,7 @@ float    world_touching_agent_fraction(const World *world);
 float    world_agent_pressure(const World *world, size_t agent);
 float    world_agent_speed(const World *world, size_t agent);
 void     world_set_skip_metrics(World *world, int skip);
+void     world_set_fast_open_flow(World *world, int enabled);
 void     world_set_contact(World *world, float k, float damping, float mu, float kappa);
 uint32_t world_clamp_hits(const World *world);
 float    world_clamp_peak_ratio(const World *world);

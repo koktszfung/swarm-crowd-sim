@@ -1144,7 +1144,60 @@ static void check_phase3b_split_merge(void) {
     assert(world_nan_events(wm) == 0 && world_wall_crossings(wm) == 0);
     world_destroy(wm);
 
-    printf("  OK Phase 3B Split/Merge: wings split, min-size floor, cooldown hysteresis, target/tree sync & AI genome triggers verified\n");
+    /* 7. Verify Phase 4 expanded AI knobs: clamping, focus_fire target_mob lock, inf_wedge_bias,
+          split_echelon_bias, defender_posture_shift & order_delay_s */
+    {
+        GeneralGenome gc = ai_general_preset(GEN_TACTICIAN);
+        gc.defender_posture_shift = 5.0f;
+        gc.inf_wedge_bias = 5.0f;
+        gc.focus_fire_bias = -2.0f;
+        gc.split_echelon_bias = 3.0f;
+        gc.order_delay_s = 9.0f;
+        ai_general_clamp_genome(&gc);
+        assert(gc.defender_posture_shift <= 0.801f && gc.inf_wedge_bias <= 1.001f);
+        assert(gc.focus_fire_bias >= -0.001f && gc.split_echelon_bias <= 1.001f);
+        assert(gc.order_delay_s <= 2.001f);
+
+        World *wk = world_create(300, 32);
+        assert(wk != NULL);
+        world_seed(wk, 181u);
+        world_enable_combat(wk, 1);
+        world_set_evac_physics(wk, 1, 2, 12.0f);
+        world_set_faction_role(wk, 1, FACTION_ROLE_ATTACKER);
+        world_set_faction_role(wk, 2, FACTION_ROLE_DEFENDER);
+        MobId k_bi = mob_create(wk, test_infantry());
+        MobId k_ba = mob_create(wk, test_infantry());
+        MobId k_ri = mob_create(wk, test_infantry());
+        mob_spawn_rect(wk, k_bi, 60, region_rect(260.0f, 240.0f, 70.0f, 120.0f), 181u);
+        mob_spawn_rect(wk, k_ba, 24, region_rect(180.0f, 120.0f, 60.0f,  80.0f), 182u);
+        mob_spawn_rect(wk, k_ri, 30, region_rect(420.0f, 240.0f, 60.0f, 120.0f), 183u);
+        mob_set_faction(wk, k_bi, 1); mob_set_unit_type(wk, k_bi, UNIT_INFANTRY);
+        mob_set_faction(wk, k_ba, 1); mob_set_unit_type(wk, k_ba, UNIT_ARCHER);
+        mob_set_faction(wk, k_ri, 2); mob_set_unit_type(wk, k_ri, UNIT_INFANTRY);
+        mob_deploy_formation(wk, k_bi, vec2(290.0f, 300.0f), 0.0f, FORM_LINE, 12.0f, 4, 0.80f);
+        mob_deploy_formation(wk, k_ba, vec2(250.0f, 180.0f), 0.0f, FORM_SKIRMISH, 10.0f, 2, 0.80f);
+        mob_deploy_formation(wk, k_ri, vec2(440.0f, 300.0f), 3.14159265f, FORM_LINE, 10.0f, 4, 0.80f);
+        GeneralGenome g_atk = ai_general_preset(GEN_AGGRESSIVE);
+        g_atk.inf_wedge_bias = 1.0f;
+        g_atk.focus_fire_bias = 0.90f;
+        g_atk.defender_posture_shift = 0.60f;
+        g_atk.split_flank_thresh = 0.0f;
+        world_wego_set_phase(wk, WEGO_PLAN_BLUE, 1, 0);
+        world_wego_ai_plan_genome(wk, 1, &g_atk, 0.0f);
+        int saw_wedge = 0, saw_target_lock = 0;
+        for (int oi = 0; oi < world_wego_order_count(wk); ++oi) {
+            WegoOrder o;
+            if (world_wego_order_info(wk, oi, &o) && o.active) {
+                if (o.mob_id == k_bi && o.shape == FORM_WEDGE) saw_wedge = 1;
+                if (o.mob_id == k_ba && o.has_target_mob && o.target_mob == k_ri) saw_target_lock = 1;
+            }
+        }
+        assert(saw_wedge == 1);
+        assert(saw_target_lock == 1);
+        world_destroy(wk);
+    }
+
+    printf("  OK Phase 3B/4 Split/Merge & Expanded AI Knobs: guardrails, cooldown, sync, wedge, focus-fire & role shift verified\n");
 }
 
 int main(void) {
