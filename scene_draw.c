@@ -370,18 +370,38 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
         uint8_t hr = (uint8_t)(r * 0.68f);
         uint8_t hg = (uint8_t)(g * 0.68f);
         uint8_t hb = (uint8_t)(b * 0.68f);
+        float head_off = 0.12f;
+        float head_rad = 0.54f;
+        int king_cornered = 0;
         if (is_combat && swarm->state[i] == AGENT_ROUTING) {
             /* Crisp white retreat marker on top of faction-colored routing soldier */
             hr = 248; hg = 248; hb = 245;
         } else if (is_combat && swarm->role[i] == ROLE_KING) {
-            hr = 255; hg = 212; hb = 36;
+            float cap = swarm->capture[i];
+            int isolated = world_king_isolated(world, swarm->faction[i]);
+            king_cornered = (swarm->state[i] == AGENT_ACTIVE && (isolated || cap > 0.20f));
+            if (swarm->state[i] == AGENT_CAPTURED) {
+                hr = 216; hg = 210; hb = 204;
+                head_off = -0.18f;
+                head_rad = 0.44f;
+            } else if (king_cornered) {
+                /* Lowered / hunched cornered posture: crown retreats & desaturates under capture pressure */
+                float t = fminf(1.0f, cap * 1.25f);
+                hr = (uint8_t)(255.0f - 18.0f * t);
+                hg = (uint8_t)(196.0f + 42.0f * t);
+                hb = (uint8_t)(52.0f  + 178.0f * t);
+                head_off = -0.16f;
+                head_rad = 0.46f;
+            } else {
+                hr = 255; hg = 212; hb = 36;
+            }
         } else if (is_combat && swarm->role[i] == ROLE_LEADER) {
             hr = 255; hg = 248; hb = 218;
         } else if (is_combat && swarm->unit_type[i] == UNIT_CAVALRY) {
             hr = r; hg = g; hb = b;
         }
-        ops->disk(ops->ctx, swarm->x[i] + ct * swarm->r[i] * 0.12f,
-                  swarm->y[i] + st * swarm->r[i] * 0.12f, swarm->r[i] * 0.54f, hr, hg, hb);
+        ops->disk(ops->ctx, swarm->x[i] + ct * swarm->r[i] * head_off,
+                  swarm->y[i] + st * swarm->r[i] * head_off, swarm->r[i] * head_rad, hr, hg, hb);
 
         /* Subtle melee clash sparks at high-pressure combat fronts */
         if (is_combat && swarm->state[i] == AGENT_ACTIVE &&
@@ -399,11 +419,40 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
             ops->thick_line(ops->ctx, px + 1.0f, py - 18.0f, px + 12.0f, py - 14.5f, 3.6f, r, g, b);
             ops->thick_line(ops->ctx, px + 1.0f, py - 18.0f, px + 12.0f, py - 14.5f, 1.3f, 255, 220, 92);
         } else if (is_combat && swarm->role[i] == ROLE_KING) {
-            ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 5.5f, 1.0f, 2.4f, 255, 204, 38);
-            ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 8.5f, 1.0f, 1.1f, 255, 238, 145);
-            if (swarm->capture[i] > 0.01f) {
+            float cap = swarm->capture[i];
+            if (king_cornered) {
+                /* Distressed warning halo replaces proud royal gold when guard is gone or under pressure */
+                uint8_t wr = 242;
+                uint8_t wg = (cap > 0.25f) ? 74 : 146;
+                uint8_t wb = (cap > 0.25f) ? 58 : 54;
+                ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 5.2f, 1.0f, 2.2f, wr, wg, wb);
+                ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 8.2f, 0.75f, 1.3f, 255, 198, 120);
+                if (cap < 0.55f) {
+                    /* Hunched defensive guard bar in front of cornered King */
+                    float fx = swarm->x[i] + ct * swarm->r[i] * 0.72f;
+                    float fy = swarm->y[i] + st * swarm->r[i] * 0.72f;
+                    float px = -st * swarm->r[i] * 0.72f;
+                    float py =  ct * swarm->r[i] * 0.72f;
+                    ops->thick_line(ops->ctx, fx - px, fy - py, fx + px, fy + py, 2.0f, 224, 212, 182);
+                }
+            } else {
+                ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 5.5f, 1.0f, 2.4f, 255, 204, 38);
+                ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 8.5f, 1.0f, 1.1f, 255, 238, 145);
+            }
+            if (cap > 0.01f) {
+                /* Subtle track + bold crimson capture fill arc reflecting rapid capture progress */
                 ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 11.5f,
-                              swarm->capture[i], 3.4f, 232, 42, 42);
+                              1.0f, 1.5f, 44, 28, 32);
+                ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 11.5f,
+                              cap, 3.2f + cap * 1.4f, 236, 42, 42);
+            }
+            if ((king_cornered && cap >= 0.50f) || swarm->state[i] == AGENT_CAPTURED) {
+                /* Raised white surrender pennant cue when yielding or captured */
+                float sx = swarm->x[i] + swarm->r[i] * 0.45f;
+                float sy = swarm->y[i] - swarm->r[i] * 0.25f;
+                ops->thick_line(ops->ctx, sx, sy, sx, sy - 15.0f, 1.6f, 68, 56, 48);
+                ops->thick_line(ops->ctx, sx + 1.0f, sy - 14.0f, sx + 10.5f, sy - 11.5f, 4.2f, 248, 248, 245);
+                ops->thick_line(ops->ctx, sx + 1.0f, sy - 14.0f, sx + 10.5f, sy - 11.5f, 1.1f, 226, 62, 58);
             }
             if (swarm->state[i] == AGENT_CAPTURED) {
                 float d = swarm->r[i] * 1.2f;

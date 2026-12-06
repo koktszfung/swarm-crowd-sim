@@ -343,9 +343,9 @@ static void check_wego_queue(void) {
     mob_set_faction(w, r, 2);
 
     world_wego_set_phase(w, WEGO_PLAN_BLUE, 1, 0);
-    WegoOrder ob = {1, 1, CMD_NONE, b, vec2(320.0f, 300.0f), 0.0f, FORM_SQUARE, 0.0f, 2, 0.85f, DRILL_BRACE, 0.0f, 0};
-    WegoOrder ob2 = {1, 1, CMD_NONE, b, vec2(350.0f, 300.0f), 0.0f, FORM_LINE, 10.0f, 3, 0.85f, DRILL_YIELD, 0.5f, 0};
-    WegoOrder or1 = {1, 2, CMD_NONE, r, vec2(450.0f, 300.0f), 3.14159265f, FORM_WEDGE, 0.0f, 0, 0.85f, DRILL_PUSH, 0.0f, 0};
+    WegoOrder ob = {1, 1, CMD_NONE, b, vec2(320.0f, 300.0f), 0.0f, FORM_SQUARE, 0.0f, 2, 0.85f, DRILL_BRACE, 0.0f, 0, 0, MOB_NONE};
+    WegoOrder ob2 = {1, 1, CMD_NONE, b, vec2(350.0f, 300.0f), 0.0f, FORM_LINE, 10.0f, 3, 0.85f, DRILL_YIELD, 0.5f, 0, 0, MOB_NONE};
+    WegoOrder or1 = {1, 2, CMD_NONE, r, vec2(450.0f, 300.0f), 3.14159265f, FORM_WEDGE, 0.0f, 0, 0.85f, DRILL_PUSH, 0.0f, 0, 0, MOB_NONE};
     world_wego_queue_order(w, &ob);
     world_wego_queue_order(w, &ob2); /* replaces ob in-place for same mob */
     world_wego_queue_order(w, &or1);
@@ -678,6 +678,129 @@ static void check_wego_deploy_and_hierarchy(void) {
     world_destroy(w);
 }
 
+static void check_king_surrender(void) {
+    /* A) Stray arrows cannot kill or capture a King from afar */
+    World *wa = world_create(128, 32);
+    assert(wa != NULL);
+    world_seed(wa, 101u);
+    world_enable_combat(wa, 1);
+    world_set_evac_physics(wa, 1, 2, 14.0f);
+
+    MobId km = mob_create(wa, test_infantry());
+    world_place_in_mob(wa, km, 4.2f, 200.0f, 300.0f);
+    mob_set_faction(wa, km, 1);
+    world_set_agent_role(wa, 0, ROLE_KING, 550.0f, 105.0f, 4.2f);
+    mob_set_goal(wa, km, vec2(200.0f, 300.0f));
+
+    MobId am = mob_create(wa, test_infantry());
+    mob_spawn_rect(wa, am, 30, region_rect(370.0f, 250.0f, 50.0f, 100.0f), 102u);
+    mob_set_faction(wa, am, 2);
+    mob_set_unit_type(wa, am, UNIT_ARCHER);
+    mob_set_formation_auto(wa, am, vec2(390.0f, 300.0f), 3.14159265f, FORM_SKIRMISH, 10.0f, 2, 0.85f);
+    mob_set_target_mob(wa, am, km);
+
+    for (int st = 0; st < 600; ++st) world_step(wa);
+    Swarm *sa = world_swarm(wa);
+    assert(sa->state[0] == AGENT_ACTIVE);
+    assert(sa->hp[0] >= 100.0f);
+    assert(world_king_capture(wa, 1) < 0.01f);
+    world_destroy(wa);
+
+    /* B) Collapsed army: isolated King surrenders rapidly (~1-2s) when enemies reach him, without dying */
+    World *wb = world_create(128, 32);
+    assert(wb != NULL);
+    world_seed(wb, 103u);
+    world_enable_combat(wb, 1);
+    world_set_evac_physics(wb, 1, 2, 14.0f);
+
+    MobId bkm = mob_create(wb, test_infantry());
+    world_place_in_mob(wb, bkm, 4.2f, 220.0f, 300.0f);
+    mob_set_faction(wb, bkm, 1);
+    world_set_agent_role(wb, 0, ROLE_KING, 550.0f, 105.0f, 4.2f);
+    mob_set_goal(wb, bkm, vec2(220.0f, 300.0f));
+
+    MobId r_inf = mob_create(wb, test_infantry());
+    mob_spawn_rect(wb, r_inf, 4, region_rect(226.0f, 290.0f, 18.0f, 20.0f), 104u);
+    mob_set_faction(wb, r_inf, 2);
+    mob_set_unit_type(wb, r_inf, UNIT_INFANTRY);
+    mob_set_goal(wb, r_inf, vec2(220.0f, 300.0f));
+
+    int cap_step = -1;
+    for (int st = 1; st <= 300; ++st) {
+        world_step(wb);
+        assert(world_swarm(wb)->state[0] != AGENT_DEAD);
+        if (world_king_captured(wb, 1)) {
+            cap_step = st;
+            break;
+        }
+    }
+    assert(world_king_isolated(wb, 1) == 1);
+    assert(cap_step > 0 && cap_step <= 220); /* surrenders within ~2.2s */
+    assert(world_nan_events(wb) == 0);
+    world_destroy(wb);
+    printf("  OK King Surrender: ranged snipe blocked (kcap=0.00), collapsed isolated King surrendered in %.2fs\n",
+           cap_step * 0.01f);
+}
+
+static void check_target_fleeing_soldiers(void) {
+    World *w = world_create(160, 32);
+    assert(w != NULL);
+    world_seed(w, 111u);
+    world_enable_combat(w, 1);
+    world_set_evac_physics(w, 1, 2, 14.0f);
+
+    MobId b_arc = mob_create(w, test_infantry());
+    mob_spawn_rect(w, b_arc, 24, region_rect(180.0f, 250.0f, 40.0f, 100.0f), 111u);
+    mob_set_faction(w, b_arc, 1);
+    mob_set_unit_type(w, b_arc, UNIT_ARCHER);
+    mob_set_formation_auto(w, b_arc, vec2(200.0f, 300.0f), 0.0f, FORM_SKIRMISH, 10.0f, 2, 0.85f);
+
+    MobId r_flee = mob_create(w, test_infantry());
+    mob_spawn_rect(w, r_flee, 25, region_rect(350.0f, 260.0f, 50.0f, 80.0f), 112u);
+    mob_set_faction(w, r_flee, 2);
+    mob_set_unit_type(w, r_flee, UNIT_INFANTRY);
+    mob_set_retreat(w, r_flee, vec2(740.0f, 300.0f));
+
+    /* Force Red unit into AGENT_ROUTING */
+    Swarm *s = world_swarm(w);
+    for (size_t a = 0; a < s->count; ++a) {
+        if (world_agent_mob(w, a) == r_flee) {
+            s->state[a] = AGENT_ROUTING;
+            s->panic[a] = 1.0f;
+            s->hp[a] = 35.0f;
+        }
+    }
+
+    /* Explicitly target fleeing Red mob via WEGO order */
+    world_wego_set_phase(w, WEGO_PLAN_BLUE, 1, 0);
+    WegoOrder o;
+    memset(&o, 0, sizeof(o));
+    o.active = 1;
+    o.faction = 1;
+    o.cmd_node = CMD_NONE;
+    o.mob_id = b_arc;
+    o.anchor = vec2(200.0f, 300.0f);
+    o.facing_rad = 0.0f;
+    o.shape = FORM_SKIRMISH;
+    o.frontage_m = 10.0f;
+    o.target_ranks = 2;
+    o.spacing_m = 0.85f;
+    o.doctrine = DRILL_SKIRMISH;
+    o.has_target_mob = 1;
+    o.target_mob = r_flee;
+    world_wego_queue_order(w, &o);
+    world_wego_commit(w);
+    assert(mob_target_mob(w, b_arc) == r_flee);
+
+    for (int st = 0; st < 250; ++st) world_step(w);
+    int r_act = 0, r_rt = 0, r_dead = 0;
+    world_faction_stats(w, 2, &r_act, &r_rt, &r_dead);
+    assert(r_dead > 0);
+    assert(world_nan_events(w) == 0);
+    printf("  OK Target Fleeing: archers explicitly engaged routing Red mob (%d fallen)\n", r_dead);
+    world_destroy(w);
+}
+
 int main(void) {
     const int ns[] = {1, 7, 15, 50, 137, 250};
     const int shapes[] = {FORM_LINE, FORM_WEDGE, FORM_RING, FORM_SQUARE, FORM_SKIRMISH};
@@ -703,6 +826,9 @@ int main(void) {
     printf("=== Phase 1 & 2 GeneralGenome, WEGO_DEPLOY & Hierarchy Tests ===\n");
     check_general_genome();
     check_wego_deploy_and_hierarchy();
+    printf("=== Phase 2.5 Dynamic King Surrender & Fleeing Pursuit Tests ===\n");
+    check_king_surrender();
+    check_target_fleeing_soldiers();
     printf("ALL FORMATION, DOCTRINE, HIERARCHY, WEGO & AI TESTS PASSED\n");
     return 0;
 }

@@ -80,6 +80,23 @@ Use `world_cmd_build_hierarchy` (`mob.h`) parameterized per general instead of a
 
 ---
 
+## 5.5. Dynamic King Capture/Surrender & Pursuit of Fleeing Soldiers
+
+Refine endgame combat feel and player agency before scaling up asymmetric scenarios and headless GA training:
+- **Dynamic King Capture & Surrender (`mob.c`, `mob.h`, `scene_draw.c`):**
+  - Keep `ROLE_KING` unkillable by normal HP damage (neither melee nor ranged attacks deal lethal HP damage, and stray arrows never snipe or add capture progress from afar).
+  - Melee hits and close-range contact inside the King's encirclement zone directly accelerate `capture` progress.
+  - Scale `tick_king_capture` speed by isolation and local odds:
+    - **2.5×–3.5× faster capture** once the Royal Guard ring is dead or routed.
+    - **Near-immediate surrender (~1–2s)** once friendly active combat strength collapses below `10%–15%` of initial strength and any enemy reaches him, eliminating endgame stalling.
+    - Scale capture rate upward with local enemy outnumbering inside the encirclement radius.
+  - **Cornered / Surrendering Visual Cues (`scene_draw.c`):** Expose `world_king_isolated(w, faction)`; render a smooth crimson capture arc + track ring, warning-tinted halo, and a lowered/defensive cornered posture (plus surrender indicator at high capture progress) when isolated or under heavy capture pressure.
+- **Player Targeting of Fleeing/Routing Soldiers (`mob.c`, `mob.h`, `main.c`):**
+  - Allow players to explicitly Right-Click any enemy mob—including fleeing/routing (`AGENT_ROUTING`) soldiers—in both Live and WEGO modes to set an explicit pursuit/focus-fire target (`target_mob`).
+  - Pursuing melee units dynamically track the target mob's live centroid (active + routing soldiers), and archers/skirmishers with an explicit `target_mob` fire at routing soldiers inside that unit (while uncommanded/AI default targeting remains unchanged to preserve balance metrics).
+
+---
+
 ## 6. Genetic Algorithm (GA) General Trainer (`tools/train_general.c`)
 
 Build a standalone headless C trainer (similar to `tools/bench_balance.c` in `Makefile`, no SDL2 dependency):
@@ -113,10 +130,11 @@ To run thousands of full WEGO battles in seconds/minutes:
 
 ## 8. Suggested Implementation Order & Kickoff Prompt
 
-1. **Phase 1:** Refactor `ai_general.h/.c` to `GeneralGenome` knobs + preset initializers (`GEN_TACTICIAN`, `GEN_AGGRESSIVE`, `GEN_DEFENSIVE`).
-2. **Phase 2:** Add `WEGO_DEPLOY` pre-battle repositioning + `world_wego_ai_deploy` + general-specific `world_cmd_build_hierarchy` parameters.
-3. **Phase 3:** Add 2–3 asymmetric scenarios in `scenario.c` (`war_ridge_assault`, `war_choke_pass`, `war_hammer_anvil`) and wire dynamic `mob_split` / `mob_merge` for player & AI.
-4. **Phase 4:** Implement `tools/train_general.c` with OpenMP battle-level parallelism, `world_set_skip_metrics(w, 1)`, early-exit termination, and Hall-of-Fame evaluation; run training and save top evolved presets.
+1. **Phase 1 (Done):** Refactor `ai_general.h/.c` to `GeneralGenome` knobs + preset initializers (`GEN_TACTICIAN`, `GEN_AGGRESSIVE`, `GEN_DEFENSIVE`).
+2. **Phase 2 (Done):** Add `WEGO_DEPLOY` pre-battle repositioning + `world_wego_ai_deploy` + general-specific `world_cmd_build_hierarchy` parameters.
+3. **Phase 2.5 (Next):** Dynamic `ROLE_KING` capture/surrender scaling + cornered King visual cues (`mob.c`, `scene_draw.c`), plus explicit player targeting/pursuit of fleeing (`AGENT_ROUTING`) soldiers (`mob.c`, `main.c`).
+4. **Phase 3:** Add 2–3 asymmetric scenarios in `scenario.c` (`war_ridge_assault`, `war_choke_pass`, `war_hammer_anvil`) and wire dynamic `mob_split` / `mob_merge` for player & AI.
+5. **Phase 4:** Implement `tools/train_general.c` with OpenMP battle-level parallelism, `world_set_skip_metrics(w, 1)`, early-exit termination, and Hall-of-Fame evaluation; run training and save top evolved presets.
 
 ### Kickoff Prompt (Copy-Paste to Start Implementation)
 > Read `EVOLUTIONARY_GENERAL_PLAN.md`, `ai_general.h`, `ai_general.c`, `scenario.c`, and `mob.h`. Implement **Phase 1 & Phase 2** first:

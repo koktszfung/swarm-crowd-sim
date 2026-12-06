@@ -106,6 +106,7 @@ typedef struct {
     uint8_t unit_type;
     int initial_n;
     uint8_t target_king_faction;
+    MobId target_mob;
     int has_retreat;
     float retreat_x, retreat_y;
     float leader_shock_timer;
@@ -261,6 +262,9 @@ struct World {
     uint8_t *arrived;
     int king_captured_faction;
     float king_capture_time;
+    int faction_init_combat[3];
+    uint8_t king_isolated[3];
+    uint8_t king_collapsed[3];
     ArrowTrace arrows[ARROW_MAX];
     int arrow_count;
     /* Optimization (W2): flat CSR counting-sort spatial grid & 2-tier slow-force cache */
@@ -695,6 +699,7 @@ MobId mob_create(World *world, MobParams params) {
         m->params = params;
         m->leader = -1;
         m->form_anchor_agent = -1;
+        m->target_mob = MOB_NONE;
         m->mover = -1;
         m->mode = MODE_NONE;
         m->keep_right = 0.0f;
@@ -3679,6 +3684,18 @@ void mob_set_target_king(World *w, MobId id, uint8_t enemy_faction) {
     m->target_king_faction = enemy_faction;
 }
 
+void mob_set_target_mob(World *w, MobId id, MobId target_mob) {
+    Mob *m = mob_ptr(w, id);
+    if (!m) return;
+    if (target_mob == id) target_mob = MOB_NONE;
+    m->target_mob = target_mob;
+}
+
+MobId mob_target_mob(const World *w, MobId id) {
+    const Mob *m = mob_ptr_c(w, id);
+    return m ? m->target_mob : MOB_NONE;
+}
+
 int world_set_agent_role(World *w, size_t agent, uint8_t role, float hp, float mass, float radius) {
     if (!w || !w->swarm || agent >= w->swarm->count) return 0;
     Swarm *s = w->swarm;
@@ -3708,6 +3725,11 @@ int world_king_captured(const World *w, uint8_t faction) {
     int k = world_king_agent(w, faction);
     if (k < 0) return 0;
     return w->swarm->state[(size_t)k] == AGENT_CAPTURED;
+}
+
+int world_king_isolated(const World *w, uint8_t faction) {
+    if (!w || faction < 1 || faction > 2) return 0;
+    return w->king_isolated[faction] ? 1 : 0;
 }
 
 int world_leaders_alive(const World *w, uint8_t faction) {
@@ -4707,8 +4729,11 @@ static void tick_combat(World *w) {
                     float r_ext = (s->unit_type[a] == UNIT_CAVALRY) ? (1.00f * S) : reach_extra;
                     float reach = s->r[a] + w->csr_r[k] + r_ext;
                     if (d2 <= reach * reach && d2 < best_d2) {
-                        /* Formation soldiers engage targets in their forward hemisphere */
-                        if (ma && ma->mode == MODE_FORMATION && (dx * afx + dy * afy) < -0.15f * sqrtf(d2)) {
+                        /* Formation soldiers engage targets in their forward hemisphere (except explicit pursuit of routing enemies) */
+                        int chasing_flee = (ma && ma->target_mob != MOB_NONE && s->state[b] == AGENT_ROUTING &&
+                                            b < w->map_cap && w->agent_mob[b] == ma->target_mob);
+                        if (!chasing_flee && ma && ma->mode == MODE_FORMATION &&
+                            (dx * afx + dy * afy) < -0.15f * sqrtf(d2)) {
                             continue;
                         }
                         best_d2 = d2;
@@ -4853,8 +4878,15 @@ static void tick_combat(World *w) {
                          role_mult * drill_atk * matchup_mult;
         float dmg = (base_dmg + charge_bonus) * arc_mult * elev_mult;
         if (s->role[b] == ROLE_KING) {
-            /* Enemies aim to capture the King, not slay him */
-            s->hp[b] = fmaxf(50.0f, s->hp[b] - dmg * 0.20f);
+            /* Enemies aim to capture the King, not slay him: melee strikes directly accelerate capture */
+            s->hp[b] = fmaxf(50.0f, s->hp[b] - dmg * 0.15f);
+            uint8_t kfac = s->faction[b];
+            float cap_hit = 0.015f;
+            if (kfac == 1 || kfac == 2) {
+                if (w->king_collapsed[kfac])     cap_hit = 0.085f;
+                else if (w->king_isolated[kfac]) cap_hit = 0.045f;
+            }
+            s->capture[b] = fminf(1.0f, s->capture[b] + cap_hit);
         } else {
             s->hp[b] -= dmg;
         }
@@ -4948,10 +4980,28 @@ static void tick_king_capture(World *w) {
     if (rings < 1) rings = 1;
     if (rings > 5) rings = 5;
 
-    /* 1. Evaluate encirclement & surrender for every active King */
+    /* Count faction combat strength (excluding ROLE_KING) and lazily record initial strength */
+    int fac_active[3] = {0, 0, 0};
+    int fac_total[3]  = {0, 0, 0};
+    for (size_t a = 0; a < s->count; ++a) {
+        uint8_t f = s->faction[a];
+        if ((f == 1 || f == 2) && s->role[a] != ROLE_KING) {
+            fac_total[f]++;
+            if (s->state[a] == AGENT_ACTIVE) fac_active[f]++;
+        }
+    }
+    for (int f = 1; f <= 2; ++f) {
+        if (w->faction_init_combat[f] == 0 && fac_total[f] > 0) {
+            w->faction_init_combat[f] = fac_total[f];
+        }
+    }
+
+    /* 1. Evaluate encirclement, isolation, army collapse & surrender for every active King */
     for (size_t k = 0; k < s->count; ++k) {
         if (s->role[k] != ROLE_KING || s->state[k] != AGENT_ACTIVE) continue;
+        uint8_t kfac = s->faction[k];
         int n_enemy = 0;
+        int n_enemy_wide = 0;
         int n_guard = 0;
         int cx = (int)(s->x[k] * inv_cell);
         int cy = (int)(s->y[k] * inv_cell);
@@ -4971,32 +5021,69 @@ static void tick_king_capture(World *w) {
                     float dx = w->csr_x[ci] - s->x[k];
                     float dy = w->csr_y[ci] - s->y[k];
                     float d2 = dx * dx + dy * dy;
-                    if (w->csr_faction[ci] != s->faction[k]) {
+                    if (w->csr_faction[ci] != kfac) {
                         if (d2 <= r_en2) n_enemy++;
+                        if (d2 <= r_gd2) n_enemy_wide++;
                     } else {
                         if (d2 <= r_gd2) n_guard++;
                     }
                 }
             }
         }
-        /* Requires decisive sustained encirclement (~7-9 s) so defender can mount a rescue */
-        if (n_enemy >= 6 && (n_enemy >= (n_guard * 3) / 2 + 3 || n_guard <= 2)) {
+
+        /* Check if Royal Guard ring anchored on this King is still alive */
+        int ring_guards_alive = 0;
+        for (int mid = 0; mid < MOB_MAX; ++mid) {
+            const Mob *gm = &w->mobs[mid];
+            if (!gm->alive || gm->faction != kfac) continue;
+            if (gm->form_shape == FORM_RING && gm->form_anchor_agent == (int)k) {
+                ring_guards_alive += gm->centroid_n;
+            }
+        }
+
+        int init_c = (kfac == 1 || kfac == 2) ? w->faction_init_combat[kfac] : 0;
+        int act_c  = (kfac == 1 || kfac == 2) ? fac_active[kfac] : 0;
+        int army_collapsed = (init_c == 0)
+                             ? (n_guard == 0)
+                             : (act_c * 100 <= init_c * 12 || act_c <= 2);
+        int guard_gone = (ring_guards_alive == 0 && n_guard <= 1);
+        if (kfac == 1 || kfac == 2) {
+            w->king_isolated[kfac]  = (uint8_t)((guard_gone || army_collapsed) ? 1 : 0);
+            w->king_collapsed[kfac] = (uint8_t)(army_collapsed ? 1 : 0);
+        }
+
+        if (army_collapsed && n_enemy_wide >= 1 && n_guard <= 1) {
+            /* Army collapsed: near-immediate surrender (~0.7–1.2s) once any enemy reaches the King */
+            float rate = 0.72f + 0.14f * fminf(6.0f, (float)n_enemy_wide);
+            s->capture[k] = fminf(1.0f, s->capture[k] + rate * dt_tick);
+        } else if (guard_gone && (n_enemy >= 2 || n_enemy_wide >= 3)) {
+            /* Isolated King (Royal Guard wiped out/routed): 2.5x-3.5x faster capture scaling with odds */
+            float rate = 0.30f + 0.045f * fminf(8.0f, (float)n_enemy_wide);
+            s->capture[k] = fminf(1.0f, s->capture[k] + rate * dt_tick);
+        } else if (n_enemy >= 5 && (n_enemy >= (n_guard * 3) / 2 + 2 || n_guard <= 2)) {
+            /* Contested encirclement: scales smoothly with local outnumbering odds */
+            float odds = (float)n_enemy / (float)(n_guard + 1);
             float spd = sqrtf(s->vx[k] * s->vx[k] + s->vy[k] * s->vy[k]) / S;
-            float rate = (n_enemy >= 12 || spd < 0.25f) ? 0.14f : 0.11f;
+            float rate = 0.11f + 0.035f * fminf(6.0f, odds) + (spd < 0.25f ? 0.02f : 0.0f);
             s->capture[k] = fminf(1.0f, s->capture[k] + rate * dt_tick);
         } else if (s->capture[k] > 0.0f) {
-            s->capture[k] = fmaxf(0.0f, s->capture[k] - 0.16f * dt_tick);
+            float decay = (army_collapsed || guard_gone) ? 0.05f : 0.16f;
+            s->capture[k] = fmaxf(0.0f, s->capture[k] - decay * dt_tick);
+        }
+
+        if (s->capture[k] > 0.05f) {
+            s->panic[k] = fmaxf(s->panic[k], s->capture[k] * 0.85f);
         }
         if (s->capture[k] >= 1.0f) {
             s->capture[k] = 1.0f;
             s->state[k] = AGENT_CAPTURED;
             s->vx[k] = 0.0f;
             s->vy[k] = 0.0f;
-            w->king_captured_faction = (int)s->faction[k];
+            w->king_captured_faction = (int)kfac;
             w->king_capture_time = w->sim_time;
             /* Army-wide surrender / rout */
             for (size_t a = 0; a < s->count; ++a) {
-                if (a == k || s->faction[a] != s->faction[k]) continue;
+                if (a == k || s->faction[a] != kfac) continue;
                 if (s->state[a] == AGENT_ACTIVE) {
                     s->panic[a] = 1.0f;
                     s->state[a] = AGENT_ROUTING;
@@ -5229,37 +5316,70 @@ static void tick_ranged(World *w) {
         float max_r = max_r_m * S;
         float max_r2 = max_r * max_r;
 
-        /* Pick an enemy mob in range first (O(MOB_MAX)) for fast O(1) volley targeting */
+        /* Pick an enemy mob in range first (O(MOB_MAX)) for fast O(1) volley targeting.
+           If the player explicitly targeted a mob (even a routing one!), prioritize it. */
         int best_mob = -1;
-        float best_score = -1e9f;
-        for (int j = 0; j < MOB_MAX; ++j) {
-            const Mob *em = &w->mobs[j];
-            if (!em->alive || em->faction == 0 || em->faction == s->faction[a] || em->centroid_n <= 0) continue;
-            float mdx = em->centroid_x - axp;
-            float mdy = em->centroid_y - ayp;
-            float md2 = mdx * mdx + mdy * mdy;
-            if (md2 >= min_r2_cur * 0.4f && md2 < max_r2 * 1.35f) {
-                /* Prioritize dense Squares and large Cavalry targets over dispersed Skirmishers */
-                float prio = -sqrtf(md2) / S;
-                if (em->mode == MODE_FORMATION && em->form_shape == FORM_SQUARE) prio += 14.0f;
-                if (em->unit_type == UNIT_CAVALRY) prio += 8.0f;
-                if (em->mode == MODE_FORMATION && em->form_shape == FORM_SKIRMISH) prio -= 8.0f;
-                if (prio > best_score) {
-                    best_score = prio;
-                    best_mob = j;
+        int explicit_target = 0;
+        float tcx = 0.0f, tcy = 0.0f;
+        if (ma_rng && ma_rng->target_mob != MOB_NONE && mob_ok(w, ma_rng->target_mob)) {
+            const Mob *tm = &w->mobs[ma_rng->target_mob];
+            if (tm->faction != 0 && tm->faction != s->faction[a]) {
+                float sx = 0.0f, sy = 0.0f;
+                int live_n = 0;
+                for (size_t b = 0; b < s->count && b < w->map_cap; ++b) {
+                    if (w->agent_mob[b] == ma_rng->target_mob &&
+                        (s->state[b] == AGENT_ACTIVE || s->state[b] == AGENT_ROUTING)) {
+                        sx += s->x[b];
+                        sy += s->y[b];
+                        live_n++;
+                    }
                 }
+                if (live_n > 0) {
+                    float ex = sx / (float)live_n;
+                    float ey = sy / (float)live_n;
+                    float md2 = (ex - axp) * (ex - axp) + (ey - ayp) * (ey - ayp);
+                    if (md2 >= min_r2_cur * 0.35f && md2 < max_r2 * 1.45f) {
+                        best_mob = ma_rng->target_mob;
+                        explicit_target = 1;
+                        tcx = ex;
+                        tcy = ey;
+                    }
+                }
+            }
+        }
+        if (best_mob < 0) {
+            float best_score = -1e9f;
+            for (int j = 0; j < MOB_MAX; ++j) {
+                const Mob *em = &w->mobs[j];
+                if (!em->alive || em->faction == 0 || em->faction == s->faction[a] || em->centroid_n <= 0) continue;
+                float mdx = em->centroid_x - axp;
+                float mdy = em->centroid_y - ayp;
+                float md2 = mdx * mdx + mdy * mdy;
+                if (md2 >= min_r2_cur * 0.4f && md2 < max_r2 * 1.35f) {
+                    /* Prioritize dense Squares and large Cavalry targets over dispersed Skirmishers */
+                    float prio = -sqrtf(md2) / S;
+                    if (em->mode == MODE_FORMATION && em->form_shape == FORM_SQUARE) prio += 14.0f;
+                    if (em->unit_type == UNIT_CAVALRY) prio += 8.0f;
+                    if (em->mode == MODE_FORMATION && em->form_shape == FORM_SKIRMISH) prio -= 8.0f;
+                    if (prio > best_score) {
+                        best_score = prio;
+                        best_mob = j;
+                    }
+                }
+            }
+            if (best_mob >= 0) {
+                tcx = w->mobs[best_mob].centroid_x;
+                tcy = w->mobs[best_mob].centroid_y;
             }
         }
         if (best_mob < 0) continue;
 
         /* Sample CSR neighborhood around the target mob's centroid to pick a real soldier */
-        float tcx = w->mobs[best_mob].centroid_x;
-        float tcy = w->mobs[best_mob].centroid_y;
         int cx = (int)(tcx * inv_cell);
         int cy = (int)(tcy * inv_cell);
         if (cx < 0) cx = 0; else if (cx >= cw) cx = cw - 1;
         if (cy < 0) cy = 0; else if (cy >= ch) cy = ch - 1;
-        int scan_r = 4;
+        int scan_r = explicit_target ? 6 : 4;
         int y0 = cy - scan_r; if (y0 < 0) y0 = 0;
         int y1 = cy + scan_r; if (y1 >= ch) y1 = ch - 1;
         int x0 = cx - scan_r; if (x0 < 0) x0 = 0;
@@ -5274,7 +5394,12 @@ static void tick_ranged(World *w) {
                 for (int k = w->csr_start[row + gx]; k < end; ++k) {
                     if (w->csr_faction[k] == 0 || w->csr_faction[k] == s->faction[a]) continue;
                     size_t b = (size_t)w->csr_agents[k];
-                    if (s->state[b] != AGENT_ACTIVE) continue;
+                    if (explicit_target) {
+                        if (b >= w->map_cap || w->agent_mob[b] != best_mob) continue;
+                        if (s->state[b] != AGENT_ACTIVE && s->state[b] != AGENT_ROUTING) continue;
+                    } else {
+                        if (s->state[b] != AGENT_ACTIVE) continue;
+                    }
                     float dx = w->csr_x[k] - axp;
                     float dy = w->csr_y[k] - ayp;
                     float d2 = dx * dx + dy * dy;
@@ -5373,7 +5498,8 @@ static void tick_ranged(World *w) {
         float elev_mult = 1.0f + fmaxf(-0.20f, fminf(0.45f, dz * 0.25f));
         float dmg = (is_archer ? (23.0f + world_randf(w) * 10.0f) : (17.0f + world_randf(w) * 8.0f)) * arc_mult * elev_mult;
         if (s->role[target] == ROLE_KING) {
-            s->hp[target] = fmaxf(50.0f, s->hp[target] - dmg * 0.15f);
+            /* Stray arrows cannot kill or capture the King from afar */
+            s->hp[target] = fmaxf(100.0f, s->hp[target] - dmg * 0.08f);
         } else {
             s->hp[target] -= dmg;
         }
@@ -5858,6 +5984,9 @@ void world_wego_commit(World *w) {
         if (!o->active) continue;
         float sp = o->spacing_m > 0.35f ? o->spacing_m : 0.85f;
         int node = o->cmd_node;
+        if (o->mob_id != MOB_NONE) {
+            mob_set_target_mob(w, o->mob_id, o->has_target_mob ? o->target_mob : MOB_NONE);
+        }
         if (node == CMD_NONE && o->mob_id != MOB_NONE) {
             if (o->delay_s <= 1.0e-4f) {
                 mob_set_formation_auto(w, o->mob_id, o->anchor, o->facing_rad,
@@ -6053,6 +6182,82 @@ float mob_estimate_turn_reach_px(const World *w, MobId mob_id, int cmd_node,
     return v_eff * move_t;
 }
 
+static void tick_target_pursuit(World *w) {
+    if (!w->combat_enabled || (w->step_count % 20) != 0) return; /* 5 Hz explicit target tracking */
+    Swarm *s = w->swarm;
+    float S = w->px_per_meter > 0.1f ? w->px_per_meter : 25.0f;
+    for (int id = 0; id < MOB_MAX; ++id) {
+        Mob *m = &w->mobs[id];
+        if (!m->alive || m->target_mob == MOB_NONE) continue;
+        if (!mob_ok(w, m->target_mob)) {
+            m->target_mob = MOB_NONE;
+            continue;
+        }
+        float sx = 0.0f, sy = 0.0f;
+        int live_n = 0;
+        float near_x = 0.0f, near_y = 0.0f;
+        float near_d2 = 1e18f;
+        for (size_t b = 0; b < s->count && b < w->map_cap; ++b) {
+            if (w->agent_mob[b] != m->target_mob) continue;
+            if (s->state[b] != AGENT_ACTIVE && s->state[b] != AGENT_ROUTING) continue;
+            sx += s->x[b];
+            sy += s->y[b];
+            live_n++;
+            if (m->centroid_n > 0) {
+                float dx = s->x[b] - m->centroid_x;
+                float dy = s->y[b] - m->centroid_y;
+                float d2 = dx * dx + dy * dy;
+                if (d2 < near_d2) {
+                    near_d2 = d2;
+                    near_x = s->x[b];
+                    near_y = s->y[b];
+                }
+            }
+        }
+        if (live_n == 0) {
+            m->target_mob = MOB_NONE;
+            continue;
+        }
+        float tx = sx / (float)live_n;
+        float ty = sy / (float)live_n;
+        /* When chasing scattered fleeing soldiers, bias toward the nearest fleeing target */
+        if (near_d2 < 1e17f) {
+            tx = 0.45f * tx + 0.55f * near_x;
+            ty = 0.45f * ty + 0.55f * near_y;
+        }
+        tx = clamp_on_map_x(tx);
+        ty = clamp_on_map_y(ty);
+        if (m->unit_type == UNIT_ARCHER) {
+            if (m->mode == MODE_FORMATION && m->centroid_n > 0) {
+                float dx = tx - m->centroid_x;
+                float dy = ty - m->centroid_y;
+                float dist = hypotf(dx, dy);
+                if (dist > 1.0f) {
+                    m->form_theta = atan2f(dy, dx);
+                    if (dist > 22.0f * S) {
+                        float adv = fminf(6.0f * S, dist - 19.0f * S);
+                        m->form_x = clamp_on_map_x(m->centroid_x + (dx / dist) * adv);
+                        m->form_y = clamp_on_map_y(m->centroid_y + (dy / dist) * adv);
+                    }
+                }
+            }
+        } else {
+            if (m->mode == MODE_FORMATION) {
+                m->form_x = tx;
+                m->form_y = ty;
+                if (m->centroid_n > 0) {
+                    float dx = tx - m->centroid_x;
+                    float dy = ty - m->centroid_y;
+                    if (dx * dx + dy * dy > 4.0f) m->form_theta = atan2f(dy, dx);
+                }
+            } else if (m->mode == MODE_GOAL) {
+                m->goal_x = tx;
+                m->goal_y = ty;
+            }
+        }
+    }
+}
+
 void world_step(World *w) {
     if (!w || !ensure_maps(w)) return;
     clock_t t0 = clock();
@@ -6064,6 +6269,7 @@ void world_step(World *w) {
     tick_smoke(w);
     refresh_groups(w);
     tick_tactical_ai(w);
+    tick_target_pursuit(w);
     tick_command_hierarchy(w);
     refresh_formations(w);
     tick_exits_and_routing(w);

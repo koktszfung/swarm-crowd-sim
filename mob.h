@@ -234,10 +234,13 @@ int      mob_doctrine(const World *world, MobId id);
 uint32_t mob_rotation_count(const World *world, MobId id);
 void     mob_set_unit_type(World *world, MobId id, uint8_t unit_type);
 void     mob_set_target_king(World *world, MobId id, uint8_t enemy_faction);
+void     mob_set_target_mob(World *world, MobId id, MobId target_mob);
+MobId    mob_target_mob(const World *world, MobId id);
 int      world_set_agent_role(World *world, size_t agent, uint8_t role, float hp, float mass, float radius);
 int      world_king_agent(const World *world, uint8_t faction);
 float    world_king_capture(const World *world, uint8_t faction);
 int      world_king_captured(const World *world, uint8_t faction);
+int      world_king_isolated(const World *world, uint8_t faction);
 int      world_leaders_alive(const World *world, uint8_t faction);
 void     world_faction_stats(const World *world, uint8_t faction, int *active, int *routing, int *dead);
 int      world_arrow_count(const World *world);
@@ -294,6 +297,8 @@ typedef struct {
     int doctrine;       /* DRILL_NONE .. DRILL_SKIRMISH */
     float delay_s;      /* optional timing delay (s) */
     int persisted;      /* 1 = continuing unfulfilled order from previous turn */
+    int has_target_mob; /* 1 = explicit pursuit/focus-fire target (including routing units) */
+    MobId target_mob;
 } WegoOrder;
 
 void  world_wego_set_phase(World *world, int phase, int turn_number, int steps_left);

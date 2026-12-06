@@ -180,6 +180,16 @@ static int run_headless(const Cli *cli) {
 #endif
     }
     for (int step = 0; step < cli->steps; ++step) {
+        if (cli->wego && (step % 400) == 0) {
+            int turn = step / 400 + 1;
+            world_wego_clear_orders(world, 0);
+            world_wego_set_phase(world, WEGO_PLAN_BLUE, turn, 0);
+            world_wego_ai_plan(world, 1, GEN_TACTICIAN, 0.25f);
+            world_wego_set_phase(world, WEGO_PLAN_RED, turn, 0);
+            world_wego_ai_plan(world, 2, GEN_AGGRESSIVE, 0.25f);
+            world_wego_commit(world);
+            world_wego_set_phase(world, WEGO_RESOLVE, turn, 400);
+        }
         world_step(world);
         scenario_after_step(scenario, world, step);
         scenario_csv_row(scenario, world, step, csv);
@@ -187,6 +197,12 @@ static int run_headless(const Cli *cli) {
             char path[512];
             snprintf(path, sizeof(path), "%s/frame_%04d.ppm", cli->frames, step / cli->stride);
             if (!frame_write_ppm(path, world, scenario, step)) fprintf(stderr, "Failed to write %s\n", path);
+        }
+        if (cli->wego && (world_king_captured(world, 1) || world_king_captured(world, 2))) {
+            fprintf(stdout, "KING_CAPTURED step=%d t=%.2fs blue_kcap=%.2f red_kcap=%.2f\n",
+                    step + 1, (step + 1) * PHYSICS_DT,
+                    world_king_capture(world, 1), world_king_capture(world, 2));
+            break;
         }
     }
     scenario_report(scenario, world, stdout);
@@ -1395,12 +1411,26 @@ int main(int argc, char **argv) {
                                     MobId mid = sel.ids[si];
                                     float ux = 0.0f, uy = 0.0f;
                                     if (mob_centroid_info(world, mid, &ux, &uy, NULL, NULL) <= 0) continue;
+                                    uint8_t my_ut = UNIT_INFANTRY;
+                                    mob_detailed_stats(world, mid, NULL, NULL, NULL, NULL, NULL, NULL, &my_ut, NULL);
                                     float dst_x = is_attack ? tx : (tx + (sel.count > 1 ? (ux - gcx) * 0.65f : 0.0f));
                                     float dst_y = is_attack ? ty : (ty + (sel.count > 1 ? (uy - gcy) * 0.65f : 0.0f));
                                     float mdx = dst_x - ux, mdy = dst_y - uy;
                                     float mdist = sqrtf(mdx * mdx + mdy * mdy);
                                     float facing = (mdist > 4.0f) ? atan2f(mdy, mdx)
                                                                   : (active_fac == 1 ? 0.0f : 3.14159265f);
+                                    /* Archers attacking a target hold firing standoff rather than charging into melee */
+                                    if (is_attack && my_ut == UNIT_ARCHER && mdist > 1.0f) {
+                                        float stand_px = 18.0f * S;
+                                        if (mdist > stand_px) {
+                                            float adv = mdist - stand_px;
+                                            dst_x = ux + (mdx / mdist) * adv;
+                                            dst_y = uy + (mdy / mdist) * adv;
+                                        } else {
+                                            dst_x = ux;
+                                            dst_y = uy;
+                                        }
+                                    }
                                     if (wego_mode) {
                                         WegoOrder o;
                                         memset(&o, 0, sizeof(o));
@@ -1413,12 +1443,30 @@ int main(int argc, char **argv) {
                                         o.frontage_m = 0.0f;
                                         o.target_ranks = wego_ranks;
                                         o.spacing_m = 0.85f;
-                                        o.shape = wego_shape;
-                                        o.doctrine = is_attack ? DRILL_PUSH : wego_drill;
+                                        o.shape = (is_attack && my_ut == UNIT_ARCHER) ? FORM_SKIRMISH : wego_shape;
+                                        o.doctrine = is_attack
+                                                     ? (my_ut == UNIT_ARCHER ? DRILL_SKIRMISH : DRILL_PUSH)
+                                                     : wego_drill;
                                         o.delay_s = wego_delays[wego_delay_idx];
+                                        if (is_attack && target_enemy != MOB_NONE) {
+                                            o.has_target_mob = 1;
+                                            o.target_mob = target_enemy;
+                                        }
                                         world_wego_queue_order(world, &o);
                                     } else {
-                                        mob_set_goal(world, mid, vec2(dst_x, dst_y));
+                                        if (is_attack && target_enemy != MOB_NONE) {
+                                            mob_set_target_mob(world, mid, target_enemy);
+                                            if (my_ut == UNIT_ARCHER) {
+                                                mob_set_formation_auto(world, mid, vec2(dst_x, dst_y), facing,
+                                                                       FORM_SKIRMISH, 12.0f, 2, 0.80f);
+                                                mob_set_doctrine(world, mid, DRILL_SKIRMISH);
+                                            } else {
+                                                mob_set_goal(world, mid, vec2(dst_x, dst_y));
+                                            }
+                                        } else {
+                                            mob_set_target_mob(world, mid, MOB_NONE);
+                                            mob_set_goal(world, mid, vec2(dst_x, dst_y));
+                                        }
                                     }
                                 }
                             } else {
@@ -1452,8 +1500,9 @@ int main(int argc, char **argv) {
                                         o.delay_s = wego_delays[wego_delay_idx];
                                         world_wego_queue_order(world, &o);
                                     } else {
+                                        mob_set_target_mob(world, mid, MOB_NONE);
                                         mob_set_formation_auto(world, mid, anchor, facing,
-                                                               wego_shape, slot_m, 4, 0.85f);
+                                                               wego_shape, slot_m, wego_ranks, 0.85f);
                                     }
                                 }
                             }
@@ -1997,8 +2046,13 @@ int main(int argc, char **argv) {
                              sel.count, sel.count == 1 ? "" : "S",
                              shapes[wego_shape], drills[wego_drill], wego_ranks);
                 } else if (is_atk) {
-                    render_ring_sdl(renderer, world_camera, tx, ty, 18.0f, 2.2f, 255, 86, 86);
-                    snprintf(drag_lbl, sizeof(drag_lbl), "ATTACK TARGET | PUSH | %.1ft | +%.1fs",
+                    int e_act = 0, e_rt = 0;
+                    mob_detailed_stats(world, target_enemy, &e_act, &e_rt, NULL, NULL, NULL, NULL, NULL, NULL);
+                    int chasing_flee = (e_rt > 0 && e_rt >= e_act);
+                    render_ring_sdl(renderer, world_camera, tx, ty, 18.0f, 2.2f,
+                                    255, chasing_flee ? 186 : 86, chasing_flee ? 72 : 86);
+                    snprintf(drag_lbl, sizeof(drag_lbl), "%s | %.1ft | +%.1fs",
+                             chasing_flee ? "PURSUE FLEEING" : "ATTACK TARGET",
                              max_eta, cur_delay);
                 } else {
                     snprintf(drag_lbl, sizeof(drag_lbl), "MOVE %d UNIT%s | %s | %.1ft | +%.1fs",
