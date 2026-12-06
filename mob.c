@@ -2684,15 +2684,15 @@ static void step_evac_physics(World *w) {
                 }
                 ax_acc += (w->desx[a] - s->vx[a]) / tau_eff;
                 ay_acc += (w->desy[a] - s->vy[a]) / tau_eff;
-                if (w->combat_enabled && m->mode == MODE_FORMATION) {
-                    /* Grounded boot/hoof traction: braced, square, or ring troops plant their feet */
+                if (w->combat_enabled && m->mode == MODE_FORMATION && w->in_contact[a]) {
+                    /* Grounded boot/hoof traction: braced, square, or ring troops plant their feet under contact */
                     int planted = (m->doctrine == DRILL_BRACE ||
                                    m->form_shape == FORM_SQUARE ||
                                    m->form_shape == FORM_RING);
                     if (planted) {
                         ax_acc -= 2.8f * s->vx[a];
                         ay_acc -= 2.8f * s->vy[a];
-                    } else if (w->in_contact[a] && s->unit_type[a] != UNIT_CAVALRY) {
+                    } else if (s->unit_type[a] != UNIT_CAVALRY) {
                         ax_acc -= 1.2f * s->vx[a];
                         ay_acc -= 1.2f * s->vy[a];
                     }
@@ -2710,6 +2710,8 @@ static void step_evac_physics(World *w) {
                 float am1 = s->mass[a] > 1e-3f ? s->mass[a] : 1.0f;
                 float agg_a = agent_aggression(w, a);
                 uint8_t fac_a = s->faction[a];
+                MobId mob_a = w->agent_mob[a];
+                int in_rot = (m && m->rot_window > 0.0f);
                 int cx = (int)(axp * inv_cell);
                 int cy = (int)(ayp * inv_cell);
                 if (cx < 0) cx = 0; else if (cx >= cw) cx = cw - 1;
@@ -2724,7 +2726,8 @@ static void step_evac_physics(World *w) {
                     for (int gx = x0; gx <= x1; ++gx) {
                         int end = w->csr_start[row + gx + 1];
                         for (int k = w->csr_start[row + gx]; k < end; ++k) {
-                            if ((size_t)w->csr_agents[k] == a) continue;
+                            size_t nb = (size_t)w->csr_agents[k];
+                            if (nb == a) continue;
                             float bx = w->csr_x[k];
                             float by = w->csr_y[k];
                             float br = w->csr_r[k];
@@ -2737,13 +2740,19 @@ static void step_evac_physics(World *w) {
                             hit = 1;
                             if (d2 >= r0 * r0) continue;
                             float agg = 0.5f * (agg_a + w->csr_agg[k]);
+                            float k_pair = w->contact_k * agg;
                             float mu_pair = w->contact_mu;
                             if (w->combat_enabled && fac_a != 0 && fac_a == w->csr_faction[k]) {
                                 mu_pair *= 0.50f;
+                                if (in_rot && nb < w->map_cap && w->agent_mob[nb] == mob_a) {
+                                    /* Allow relieving ranks to slip smoothly past teammates during mutatio */
+                                    k_pair *= 0.35f;
+                                    mu_pair *= 0.20f;
+                                }
                             }
                             float fn = repel_helbing_packed(axp, ayp, avx, avy, ar, am1,
                                                             bx, by, w->csr_vx[k], w->csr_vy[k], br, w->csr_mass[k],
-                                                            w->contact_k * agg, w->contact_c,
+                                                            k_pair, w->contact_c,
                                                             mu_pair, kappa_px, dt_sub, &ax_acc, &ay_acc, &tq_acc);
                             if (fn > 0.0f) fn_sum += fn;
                         }
@@ -3283,20 +3292,27 @@ static void tick_panic_contagion(World *w) {
                     float ov = fminf(1.0f, (float)(nb_enemy - nb_ally - 3) / 6.0f);
                     dp += 0.10f * ov;
                 } else if (nb_ally >= nb_enemy + 1) {
-                    dp -= 0.12f;
+                    dp -= 0.06f;
                 }
-                if (nb_routing >= 3 || (nb_routing >= 2 && nb_enemy > nb_ally + 1)) {
+                if (nb_routing >= 2 || (nb_routing >= 1 && nb_enemy > nb_ally + 1)) {
                     float r_frac = fminf(1.0f, (float)nb_routing / (float)(nb_ally + nb_routing + 2));
-                    dp += 0.35f * r_frac * (1.0f - p);
+                    dp += 0.55f * r_frac * (1.0f - p);
                 }
                 if (nb_high > 0 && nb_enemy > nb_ally) {
-                    dp += 0.12f * (nb_max - p);
+                    dp += 0.16f * (nb_max - p);
                 }
             }
-            if (nb_steady >= 3 && nb_routing == 0) dp -= 0.10f;
-            if (near_leader) dp -= 0.22f;
+            if (ma_mor && ma_mor->initial_n >= 10 && nb_enemy > 0) {
+                float alive_frac = (float)ma_mor->centroid_n / (float)ma_mor->initial_n;
+                if (alive_frac < 0.55f) {
+                    dp += 0.16f * ((0.55f - alive_frac) / 0.55f);
+                }
+            }
+            if (nb_steady >= 3 && nb_routing == 0) dp -= 0.04f;
+            if (near_leader) dp -= 0.12f;
             if (dp > 0.0f && ma_mor && ma_mor->mode == MODE_FORMATION) {
                 if (ma_mor->form_shape == FORM_RING) dp *= 0.65f; /* last-stand shield circle steadiness */
+                if (ma_mor->doctrine == DRILL_BRACE) dp *= 0.65f; /* locked shield-wall steadiness vs shock */
                 if (ma_mor->doctrine == DRILL_YIELD) dp *= 0.75f; /* disciplined elastic yield */
             }
             if (s->role[a] == ROLE_LEADER) dp = (dp > 0.0f) ? dp * 0.25f : dp - 0.16f;
@@ -3431,6 +3447,11 @@ void mob_set_doctrine(World *w, MobId id, int doctrine) {
 int mob_doctrine(const World *w, MobId id) {
     const Mob *m = mob_ptr_c(w, id);
     return m ? m->doctrine : DRILL_NONE;
+}
+
+uint32_t mob_rotation_count(const World *w, MobId id) {
+    const Mob *m = mob_ptr_c(w, id);
+    return m ? m->rot_count : 0u;
 }
 
 void mob_set_unit_type(World *w, MobId id, uint8_t unit_type) {
@@ -3702,14 +3723,23 @@ static void refresh_formations(World *w) {
             buf = heap_buf;
         }
 
-        /* Stage 2: DRILL_SKIRMISH automatic kiting away from approaching enemy melee */
+        /* Stage 2: DRILL_SKIRMISH automatic kiting away from approaching enemy melee (with stamina & map-edge limits) */
         if (m->doctrine == DRILL_SKIRMISH && m->faction != 0 && (w->step_count % 5) == 0) {
             float tx = 0.0f, ty = 0.0f;
             int tn = 0;
-            float kite_dist_m = (m->unit_type == UNIT_ARCHER) ? 13.0f : 8.5f;
+            float kite_dist_m = (m->unit_type == UNIT_ARCHER) ? 12.0f : 7.5f;
             float kite_r2 = (kite_dist_m * S) * (kite_dist_m * S);
             for (size_t b = 0; b < s->count; ++b) {
                 if (s->state[b] != AGENT_ACTIVE || s->faction[b] == 0 || s->faction[b] == m->faction) continue;
+                /* Don't flee to opposite walls from enemy archers/skirmishers unless actually closing in melee */
+                if (b < w->map_cap) {
+                    const Mob *em = mob_ptr_c(w, w->agent_mob[b]);
+                    if (em && (em->doctrine == DRILL_SKIRMISH || em->unit_type == UNIT_ARCHER)) {
+                        float dx0 = s->x[b] - m->form_x;
+                        float dy0 = s->y[b] - m->form_y;
+                        if (dx0 * dx0 + dy0 * dy0 > (4.5f * S) * (4.5f * S)) continue;
+                    }
+                }
                 float dx = s->x[b] - m->form_x;
                 float dy = s->y[b] - m->form_y;
                 if (dx * dx + dy * dy <= kite_r2) {
@@ -3719,20 +3749,55 @@ static void refresh_formations(World *w) {
                 }
             }
             if (tn > 0) {
+                float avg_stam = 0.0f;
+                int sn = 0;
+                for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+                    if (w->agent_mob[a] == id && s->state[a] == AGENT_ACTIVE) {
+                        avg_stam += s->stamina[a];
+                        sn++;
+                    }
+                }
+                avg_stam = sn > 0 ? avg_stam / (float)sn : 1.0f;
+
                 tx /= (float)tn;
                 ty /= (float)tn;
                 float ax = m->form_x - tx;
                 float ay = m->form_y - ty;
                 float alen = sqrtf(ax * ax + ay * ay);
                 if (alen > 1.0e-3f) {
-                    float step_px = m->params.v0 * (5.0f * PHYSICS_DT) * 1.08f;
-                    m->form_x += (ax / alen) * step_px;
-                    m->form_y += (ay / alen) * step_px;
+                    float dir_x = ax / alen;
+                    float dir_y = ay / alen;
+                    float edge_pad = fmaxf(44.0f, 3.8f * S);
+                    int cornered = 0;
+                    if (m->form_x <= edge_pad && dir_x < 0.0f) { dir_x = 0.0f; cornered = 1; }
+                    if (m->form_x >= (float)WIN_WIDTH - edge_pad && dir_x > 0.0f) { dir_x = 0.0f; cornered = 1; }
+                    if (m->form_y <= edge_pad && dir_y < 0.0f) { dir_y = 0.0f; cornered = 1; }
+                    if (m->form_y >= (float)WIN_HEIGHT - edge_pad && dir_y > 0.0f) { dir_y = 0.0f; cornered = 1; }
+
+                    float dt_k = 5.0f * PHYSICS_DT;
+                    /* Exhausted (<0.28 stamina) or cornered skirmishers cannot kite away and must stand or break */
+                    float fatigue_mult = (avg_stam < 0.28f || cornered)
+                                         ? 0.0f
+                                         : fmaxf(0.25f, fminf(1.0f, (avg_stam - 0.24f) / 0.56f));
+                    float step_px = m->params.v0 * dt_k * 0.98f * fatigue_mult;
+                    m->form_x += dir_x * step_px;
+                    m->form_y += dir_y * step_px;
                     if (m->form_x < 36.0f) m->form_x = 36.0f;
                     if (m->form_x > (float)WIN_WIDTH - 36.0f) m->form_x = (float)WIN_WIDTH - 36.0f;
                     if (m->form_y < 36.0f) m->form_y = 36.0f;
                     if (m->form_y > (float)WIN_HEIGHT - 36.0f) m->form_y = (float)WIN_HEIGHT - 36.0f;
                     m->form_theta = atan2f(ty - m->form_y, tx - m->form_x);
+
+                    /* Kiting burns stamina; being pinned at the map edge stresses morale */
+                    float stam_burn = 0.032f * dt_k;
+                    float corner_dp = cornered ? (0.065f * dt_k) : 0.0f;
+                    for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+                        if (w->agent_mob[a] != id || s->state[a] != AGENT_ACTIVE) continue;
+                        s->stamina[a] = fmaxf(0.15f, s->stamina[a] - stam_burn);
+                        if (corner_dp > 0.0f) {
+                            s->panic[a] = fminf(1.0f, s->panic[a] + corner_dp);
+                        }
+                    }
                 }
             }
         }
@@ -3824,6 +3889,49 @@ static void refresh_formations(World *w) {
                 }
                 cols = new_col > 0 ? new_col : 1;
                 m->form_active_cols = cols;
+            }
+
+            /* Stage 2: Roman Rank Rotation (mutatio) — cyclic file swap when front rank tires */
+            if (m->doctrine == DRILL_ROTATE_RANKS && m->form_shape == FORM_LINE) {
+                m->rot_timer += PHYSICS_DT;
+                if (m->rot_window > 0.0f) {
+                    m->rot_window = fmaxf(0.0f, m->rot_window - PHYSICS_DT);
+                }
+                if ((w->step_count % 20) == 0 && m->rot_timer >= 4.0f) {
+                    float eng_stam = 0.0f;
+                    int eng_n = 0;
+                    int max_rank = 0;
+                    for (int i = 0; i < n; ++i) {
+                        uint32_t a = buf[i].agent;
+                        if (s->form_rank[a] == 0 && s->stamina[a] < 0.98f) {
+                            eng_stam += s->stamina[a];
+                            eng_n++;
+                        }
+                        if (s->form_rank[a] > max_rank) max_rank = s->form_rank[a];
+                    }
+                    float avg_eng = eng_n > 0 ? (eng_stam / (float)eng_n) : 1.0f;
+                    if (max_rank >= 1 && eng_n > 0 && (avg_eng < 0.76f || m->rot_timer >= 7.0f)) {
+                        /* Cyclic shift per file: rank 0 -> back, rank k -> k - 1 */
+                        int i = 0;
+                        while (i < n) {
+                            int cf = (int)s->form_file[buf[i].agent];
+                            int j = i;
+                            while (j < n && (int)s->form_file[buf[j].agent] == cf) j++;
+                            int flen = j - i;
+                            if (flen >= 2) {
+                                for (int p = i; p < j; ++p) {
+                                    uint32_t a = buf[p].agent;
+                                    int r = (int)s->form_rank[a];
+                                    s->form_rank[a] = (int16_t)(r == 0 ? (flen - 1) : (r - 1));
+                                }
+                            }
+                            i = j;
+                        }
+                        m->rot_timer = 0.0f;
+                        m->rot_window = 1.30f; /* brief density dip vulnerability during swap */
+                        m->rot_count++;
+                    }
+                }
             }
 
             int bins = cols < 64 ? cols : 64;
@@ -3946,20 +4054,25 @@ static void refresh_formations(World *w) {
             m->form_dirty = 0;
         } else if (m->form_shape == FORM_RING) {
             /* Arbitrary-N concentric multi-ring surrounding anchor */
+            int need_assign = m->form_dirty;
             int idx = 0;
             for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
                 if (w->agent_mob[a] != id || s->state[a] != AGENT_ACTIVE) continue;
+                if (s->form_rank[a] < 0) need_assign = 1;
                 buf[idx].agent = (uint32_t)a;
-                float dx = s->x[a] - m->form_x;
-                float dy = s->y[a] - m->form_y;
-                buf[idx].k1 = atan2f(dy, dx);
-                buf[idx].k2 = dx * dx + dy * dy;
+                if (need_assign) {
+                    float dx = s->x[a] - m->form_x;
+                    float dy = s->y[a] - m->form_y;
+                    buf[idx].k1 = atan2f(dy, dx);
+                    buf[idx].k2 = dx * dx + dy * dy;
+                } else {
+                    buf[idx].k1 = (float)s->form_rank[a];
+                    buf[idx].k2 = (float)s->form_file[a];
+                }
                 idx++;
             }
-            if (m->form_dirty) {
-                qsort(buf, (size_t)n, sizeof(FormEntry), cmp_form_k1);
-                m->form_dirty = 0;
-            }
+            qsort(buf, (size_t)n, sizeof(FormEntry), cmp_form_k1);
+            m->form_dirty = 0;
             float base_r_m = (m->form_anchor_agent >= 0) ? 1.25f : 0.85f;
             int placed = 0;
             int ring = 0;
@@ -3984,20 +4097,25 @@ static void refresh_formations(World *w) {
             }
         } else if (m->form_shape == FORM_SQUARE) {
             /* Arbitrary-N perimeter-first hollow anti-cavalry square */
+            int need_assign = m->form_dirty;
             int idx = 0;
             for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
                 if (w->agent_mob[a] != id || s->state[a] != AGENT_ACTIVE) continue;
+                if (s->form_rank[a] < 0) need_assign = 1;
                 buf[idx].agent = (uint32_t)a;
-                float dx = s->x[a] - m->form_x;
-                float dy = s->y[a] - m->form_y;
-                buf[idx].k1 = atan2f(dy, dx);
-                buf[idx].k2 = -(dx * dx + dy * dy); /* outer soldiers take outer shell first */
+                if (need_assign) {
+                    float dx = s->x[a] - m->form_x;
+                    float dy = s->y[a] - m->form_y;
+                    buf[idx].k1 = atan2f(dy, dx);
+                    buf[idx].k2 = -(dx * dx + dy * dy); /* outer soldiers take outer shell first */
+                } else {
+                    buf[idx].k1 = (float)s->form_rank[a];
+                    buf[idx].k2 = (float)s->form_file[a];
+                }
                 idx++;
             }
-            if (m->form_dirty) {
-                qsort(buf, (size_t)n, sizeof(FormEntry), cmp_form_k1);
-                m->form_dirty = 0;
-            }
+            qsort(buf, (size_t)n, sizeof(FormEntry), cmp_form_k1);
+            m->form_dirty = 0;
             int depth = m->form_target_ranks > 0 ? m->form_target_ranks : 3;
             if (n < 16 && depth > 1) depth = 1;
             else if (n < 36 && depth > 2) depth = 2;
@@ -4049,7 +4167,8 @@ static void tick_combat(World *w) {
             float rec = 0.035f;
             if (a < w->map_cap) {
                 const Mob *mr = mob_ptr_c(w, w->agent_mob[a]);
-                if (mr && mr->doctrine == DRILL_YIELD) rec = 0.075f; /* disciplined elastic yield recovery */
+                if (mr && mr->doctrine == DRILL_ROTATE_RANKS && s->form_rank[a] >= 1) rec = 0.085f; /* resting rear ranks */
+                else if (mr && mr->doctrine == DRILL_YIELD) rec = 0.075f; /* disciplined elastic yield recovery */
                 else if (mr && mr->doctrine == DRILL_BRACE) rec = 0.050f;
             }
             s->stamina[a] = fminf(1.0f, s->stamina[a] + rec * PHYSICS_DT);
@@ -4183,7 +4302,22 @@ static void tick_combat(World *w) {
             } else if (mb->doctrine == DRILL_PUSH) {
                 arc_mult *= 1.25f; /* reckless forward stance */
                 morale_shock *= 1.20f;
+            } else if (mb->doctrine == DRILL_ROTATE_RANKS) {
+                int is_shock = (s->unit_type[a] == UNIT_CAVALRY) ||
+                               (ma && (ma->doctrine == DRILL_PUSH || ma->form_shape == FORM_WEDGE));
+                if (mb->rot_window > 0.0f) {
+                    /* Brief density dip during rank swap: mild vs static lines, devastating vs shock/PUSH/cavalry */
+                    arc_mult *= is_shock ? 2.25f : 1.15f;
+                    morale_shock *= is_shock ? 3.80f : 1.35f;
+                    charge_def_mult = is_shock ? 1.65f : 1.15f;
+                    kb_def_mult = is_shock ? 1.50f : 1.15f;
+                } else if (is_shock) {
+                    /* Rotating files brace less rigidly than locked lines against relentless shock charges */
+                    arc_mult *= 1.25f;
+                    morale_shock *= 1.50f;
+                }
             } else if (mb->doctrine == DRILL_YIELD) {
+                arc_mult *= 0.90f; /* yielding with frontal blows reduces impact damage */
                 morale_shock *= 0.75f; /* absorbing impact elastically */
             }
         }
@@ -4206,10 +4340,12 @@ static void tick_combat(World *w) {
 
         /* Unit-type & formation attack multipliers (clear Rock-Paper-Scissors) */
         float role_mult = (s->role[a] == ROLE_LEADER) ? 1.40f : (s->unit_type[a] == UNIT_ARCHER ? 0.45f : 1.0f);
-        float drill_atk = (ma && ma->doctrine == DRILL_PUSH) ? 1.30f : 1.0f;
+        float drill_atk = 1.0f;
+        if (ma && ma->doctrine == DRILL_PUSH)       drill_atk = 1.30f;
+        else if (ma && ma->doctrine == DRILL_BRACE) drill_atk = 0.72f; /* locked shields trade melee offense for defense */
         if (atk_in_form && ma->form_shape == FORM_RING) drill_atk *= 0.55f; /* defensive turtle trades off attack */
 
-        /* Anti-cavalry & cavalry counter matchups */
+        /* Anti-cavalry, anti-shock & cavalry counter matchups */
         float matchup_mult = 1.0f;
         if (s->unit_type[a] == UNIT_INFANTRY && s->unit_type[b] == UNIT_CAVALRY) {
             if (atk_in_form && ma->form_shape == FORM_SQUARE) {
@@ -4221,9 +4357,11 @@ static void tick_combat(World *w) {
             }
         } else if (is_cav && (s->unit_type[b] == UNIT_ARCHER || def_shape == FORM_SKIRMISH)) {
             matchup_mult = 1.40f; /* cavalry hunts down archers & loose skirmishers */
+        } else if (ma && ma->doctrine == DRILL_BRACE && mb && mb->doctrine == DRILL_PUSH) {
+            matchup_mult = 1.45f; /* braced spear/shield wall punishes reckless frontal push */
         }
 
-        float base_dmg = (11.0f + world_randf(w) * 5.0f) * (0.65f + 0.35f * s->stamina[a]) *
+        float base_dmg = (17.5f + world_randf(w) * 7.0f) * (0.65f + 0.35f * s->stamina[a]) *
                          role_mult * drill_atk * matchup_mult;
         float dmg = (base_dmg + charge_bonus) * arc_mult * elev_mult;
         if (s->role[b] == ROLE_KING) {
@@ -4232,7 +4370,7 @@ static void tick_combat(World *w) {
         } else {
             s->hp[b] -= dmg;
         }
-        float stam_cost = (ma && ma->doctrine == DRILL_PUSH) ? 0.045f : 0.022f;
+        float stam_cost = (ma && ma->doctrine == DRILL_PUSH) ? 0.055f : 0.022f;
         s->stamina[a] = fmaxf(0.15f, s->stamina[a] - stam_cost);
         float fatigue_cd = (s->stamina[a] < 0.35f) ? 1.35f : 1.0f;
         float cav_spd_a = is_cav ? (hypotf(s->vx[a], s->vy[a]) / S) : 0.0f;
@@ -4258,9 +4396,9 @@ static void tick_combat(World *w) {
             s->vx[b] = 0.0f;
             s->vy[b] = 0.0f;
             int was_leader = (s->role[b] == ROLE_LEADER);
-            float sh_r = was_leader ? (10.0f * S) : (3.5f * S);
+            float sh_r = was_leader ? (10.0f * S) : (4.0f * S);
             float sh_r2 = was_leader ? sh_r * sh_r : shock_r2;
-            float sh_dp = was_leader ? 0.18f : 0.020f;
+            float sh_dp = was_leader ? 0.22f : 0.045f;
             int sh_rings = (int)ceilf(sh_r * inv_cell);
             if (sh_rings < 1) sh_rings = 1;
             if (sh_rings > 8) sh_rings = 8;
@@ -4563,7 +4701,6 @@ static void tick_ranged(World *w) {
     Swarm *s = w->swarm;
     float S = w->px_per_meter > 0.1f ? w->px_per_meter : 25.0f;
     float min_r = 5.5f * S;
-    float min_r2 = min_r * min_r;
     int has_walls = (w->walls && w->walls->count > 0);
     int cw = w->csr_w;
     int ch = w->csr_h;
@@ -4572,13 +4709,20 @@ static void tick_ranged(World *w) {
     int shot_seq = 0;
 
     for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
-        if (s->state[a] != AGENT_ACTIVE || s->unit_type[a] != UNIT_ARCHER || s->faction[a] == 0) continue;
+        if (s->state[a] != AGENT_ACTIVE || s->faction[a] == 0) continue;
         if (s->attack_cd[a] > 0.0f) continue;
+        const Mob *ma_rng = mob_ptr_c(w, w->agent_mob[a]);
+        int is_archer = (s->unit_type[a] == UNIT_ARCHER);
+        int is_skirm_jav = (!is_archer && s->unit_type[a] == UNIT_INFANTRY &&
+                            ma_rng && ma_rng->doctrine == DRILL_SKIRMISH);
+        if (!is_archer && !is_skirm_jav) continue;
 
         float axp = s->x[a];
         float ayp = s->y[a];
-        /* High ground extends effective bow range (+3.5 m per meter of elevation) */
-        float max_r_m = 28.0f + fmaxf(0.0f, s->z[a] * 3.5f);
+        /* High ground extends effective range (+3.5 m per meter of elevation) */
+        float min_r_cur = is_archer ? min_r : (3.2f * S);
+        float min_r2_cur = min_r_cur * min_r_cur;
+        float max_r_m = (is_archer ? 28.0f : 14.5f) + fmaxf(0.0f, s->z[a] * (is_archer ? 3.5f : 1.5f));
         float max_r = max_r_m * S;
         float max_r2 = max_r * max_r;
 
@@ -4591,7 +4735,7 @@ static void tick_ranged(World *w) {
             float mdx = em->centroid_x - axp;
             float mdy = em->centroid_y - ayp;
             float md2 = mdx * mdx + mdy * mdy;
-            if (md2 >= min_r2 * 0.4f && md2 < max_r2 * 1.35f) {
+            if (md2 >= min_r2_cur * 0.4f && md2 < max_r2 * 1.35f) {
                 /* Prioritize dense Squares and large Cavalry targets over dispersed Skirmishers */
                 float prio = -sqrtf(md2) / S;
                 if (em->mode == MODE_FORMATION && em->form_shape == FORM_SQUARE) prio += 14.0f;
@@ -4631,7 +4775,7 @@ static void tick_ranged(World *w) {
                     float dx = w->csr_x[k] - axp;
                     float dy = w->csr_y[k] - ayp;
                     float d2 = dx * dx + dy * dy;
-                    if (d2 < min_r2 || d2 > max_r2) continue;
+                    if (d2 < min_r2_cur || d2 > max_r2) continue;
                     seen++;
                     /* Reservoir sample deterministically across visible enemy ranks */
                     if (target == s->count || world_randf(w) * (float)seen < 1.0f) {
@@ -4656,11 +4800,17 @@ static void tick_ranged(World *w) {
         float nx = dx / d;
         float ny = dy / d;
 
-        /* Orient archer toward firing direction & reset bow reload cooldown */
+        /* Orient toward firing direction & reset reload cooldown */
         s->theta[a] = atan2f(ny, nx);
-        s->attack_cd[a] = 1.55f + world_randf(w) * 0.50f;
+        if (is_archer) {
+            s->attack_cd[a] = 1.55f + world_randf(w) * 0.50f;
+        } else {
+            float jav_fat = (s->stamina[a] < 0.35f) ? 1.35f : 1.0f;
+            s->attack_cd[a] = (2.15f + world_randf(w) * 0.60f) * jav_fat;
+            s->stamina[a] = fmaxf(0.15f, s->stamina[a] - 0.030f);
+        }
 
-        /* Record visual arrow tracer with distance-scaled ballistic flight time */
+        /* Record visual arrow/javelin tracer with distance-scaled ballistic flight time */
         shot_seq++;
         if ((shot_seq % trace_stride) == 0 && w->arrow_count < ARROW_MAX) {
             ArrowTrace *at = &w->arrows[w->arrow_count++];
@@ -4680,7 +4830,7 @@ static void tick_ranged(World *w) {
         int t_shape = t_in_form ? mb->form_shape : -1;
 
         float dz = s->z[a] - s->z[target];
-        float hit_p = 0.44f + fmaxf(-0.10f, fminf(0.18f, dz * 0.08f)) - 0.14f * (d / max_r);
+        float hit_p = (is_archer ? 0.44f : 0.48f) + fmaxf(-0.10f, fminf(0.18f, dz * 0.08f)) - 0.14f * (d / max_r);
         if (t_shape == FORM_SQUARE)        hit_p *= 1.55f; /* packed stationary box is an arrow magnet */
         else if (t_shape == FORM_SKIRMISH) hit_p *= 0.45f; /* loose staggered screen evades volleys */
         if (s->unit_type[target] == UNIT_CAVALRY) hit_p *= 1.30f; /* horse + rider is a large target */
@@ -4712,12 +4862,13 @@ static void tick_ranged(World *w) {
             arc_mult = 1.45f;
             morale_shock = 0.050f;
         } else if (t_in_form) {
-            arc_mult = 0.30f; /* raised frontal shields block most arrows */
-            morale_shock = 0.012f;
+            /* Heavy javelins partially pierce/weigh down frontal shields better than light arrows */
+            arc_mult = is_archer ? 0.30f : 0.52f;
+            morale_shock = is_archer ? 0.012f : 0.022f;
         }
 
         float elev_mult = 1.0f + fmaxf(-0.20f, fminf(0.45f, dz * 0.25f));
-        float dmg = (18.0f + world_randf(w) * 10.0f) * arc_mult * elev_mult;
+        float dmg = (is_archer ? (23.0f + world_randf(w) * 10.0f) : (17.0f + world_randf(w) * 8.0f)) * arc_mult * elev_mult;
         if (s->role[target] == ROLE_KING) {
             s->hp[target] = fmaxf(50.0f, s->hp[target] - dmg * 0.15f);
         } else {
@@ -5210,13 +5361,13 @@ void world_step(World *w) {
         } else {
             if (m->mode == MODE_FORMATION) {
                 if (m->form_shape == FORM_WEDGE)         speed *= 1.12f;
-                else if (m->form_shape == FORM_SQUARE)   speed *= 0.35f;
-                else if (m->form_shape == FORM_SKIRMISH) speed *= 1.20f;
-                else if (m->form_shape == FORM_RING)     speed *= 0.25f;
+                else if (m->form_shape == FORM_SQUARE)   speed *= 0.50f;
+                else if (m->form_shape == FORM_SKIRMISH) speed *= 1.10f;
+                else if (m->form_shape == FORM_RING)     speed *= 0.45f;
             }
-            if (m->doctrine == DRILL_BRACE)         speed *= 0.45f;
+            if (m->doctrine == DRILL_BRACE)         speed *= 0.55f;
             else if (m->doctrine == DRILL_PUSH)     speed *= 1.22f;
-            else if (m->doctrine == DRILL_SKIRMISH) speed *= 1.08f;
+            else if (m->doctrine == DRILL_SKIRMISH) speed *= 1.05f;
             if (w->panic_contagion && !w->combat_enabled) {
                 speed *= 1.0f + 0.45f * s->panic[a];
             }

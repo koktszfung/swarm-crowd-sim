@@ -1068,7 +1068,7 @@ int main(int argc, char **argv) {
                             }
                             if (wego_mode && !wego_ai_vs_ai) {
                                 if (ui_in_sdl_rect(mx, my, L.btn_q)) wego_shape = (wego_shape + 1) % 5;
-                                if (ui_in_sdl_rect(mx, my, L.btn_e)) wego_drill = (wego_drill + 1) % 5;
+                                if (ui_in_sdl_rect(mx, my, L.btn_e)) wego_drill = (wego_drill + 1) % 6;
                                 if (ui_in_sdl_rect(mx, my, L.btn_x)) wego_delay_idx = (wego_delay_idx + 1) % 3;
                                 if (ui_in_sdl_rect(mx, my, L.btn_k)) {
                                     wego_red_style = (GeneralStyle)(((int)wego_red_style + 1) % 3);
@@ -1462,7 +1462,7 @@ int main(int argc, char **argv) {
                 wego_red_style = (GeneralStyle)(((int)wego_red_style + 1) % 3);
             }
             if (curr_keys[SDL_SCANCODE_Q] && !prev_keys[SDL_SCANCODE_Q]) wego_shape = (wego_shape + 1) % 5;
-            if (curr_keys[SDL_SCANCODE_E] && !prev_keys[SDL_SCANCODE_E]) wego_drill = (wego_drill + 1) % 5;
+            if (curr_keys[SDL_SCANCODE_E] && !prev_keys[SDL_SCANCODE_E]) wego_drill = (wego_drill + 1) % 6;
             if (curr_keys[SDL_SCANCODE_X] && !prev_keys[SDL_SCANCODE_X]) wego_delay_idx = (wego_delay_idx + 1) % 3;
             if (curr_keys[SDL_SCANCODE_RETURN] && !prev_keys[SDL_SCANCODE_RETURN]) {
                 int wph = world_wego_phase(world);
@@ -1689,7 +1689,7 @@ int main(int argc, char **argv) {
         }
 
         const char *shapes[] = {"LINE", "WEDGE", "RING", "SQUARE", "SKIRMISH"};
-        const char *drills[] = {"NONE", "YIELD", "BRACE", "PUSH", "SKIRMISH"};
+        const char *drills[] = {"NONE", "ROTATE", "BRACE", "PUSH", "SKIRMISH", "YIELD"};
         if (rdragging && sel.count > 0) {
             float sdx = rdrag_x1 - rdrag_x0, sdy = rdrag_y1 - rdrag_y0;
             float sdist = sqrtf(sdx * sdx + sdy * sdy);

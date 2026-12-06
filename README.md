@@ -16,7 +16,8 @@ Linux (with SDL2, SDL2_ttf, and OpenMP):
 
 ```sh
 make          # builds ./main with -O2 -fopenmp -Wall -Wextra -Werror -std=c17
-make test     # runs tools/test_regression.sh (OpenMP determinism, all 9 scenarios, PPM shot)
+make test     # runs tools/test_formations.c and tools/test_regression.sh (OpenMP determinism, PPM shot)
+make bench    # builds & runs ./bench_balance --seeds 10 (headless round-robin pacing & balance benchmark)
 make debug    # unoptimized debug build (-O0 -g)
 make asan     # AddressSanitizer + UBSan build
 ```
@@ -80,10 +81,23 @@ Physics steps use a fixed `dt` of 0.01 s. The RNG (`xorshift32` in `common.h`) i
 - **Unified Rendering (`scene_draw.c`):** Both interactive SDL2 (`render.c`) and headless PPM capture (`frames.c`) share `scene_draw_world`, guaranteeing full visual parity for 2.5D terrain contours, smoke plumes, fire cores, exits, group tethers, unit silhouettes (Infantry shields, Archer bows, Cavalry warhorses & lances), Leader pennants, King halos & capture arcs, 3D parabolic ballistic arrow volleys, and macro unit strength banners.
 - **CPU Engine (`mob.c`):** Flat counting-sort CSR spatial grid with contiguous packed hot arrays (`csr_x/y/vx/vy/r/mass/agg/faction`), 2-tier slow/fast force splitting, Clash-Zone Substep LOD (`in_contact`), and lock-free OpenMP parallel steering & Helbing contacts (`~2.9 µs/agent` at 4,000+ soldiers, bit-for-bit deterministic across thread counts).
 - **Arbitrary-$N$ Parametric Formations & File-Closing (`mob.c`, `swarm.c`):** `mob_set_formation_auto` scales `FORM_LINE`, `FORM_WEDGE`, `FORM_RING`, `FORM_SQUARE` (hollow anti-cavalry square), and `FORM_SKIRMISH` (loose 2.2× staggered order) smoothly for any soldier count $N \ge 1$. Persistent `(form_file, form_rank)` coordinates let rear ranks step straight forward into front-rank casualty gaps without lateral cross-streaming.
-- **Soldier Micro-AI & Unit Doctrines (`mob.c`):** `mob_set_doctrine` equips units with automatic drill: `DRILL_ROTATE_RANKS` (Roman rank relief — cyclic file swap when front ranks tire, with faster rear-rank stamina recovery and a brief swap vulnerability window), `DRILL_BRACE` (tight anti-cavalry shield wall that blunts frontal charges at 0.55× speed), `DRILL_PUSH` (aggressive shock assault with higher stamina burn), and `DRILL_SKIRMISH` (automatic kiting away from approaching melee).
+- **Soldier Micro-AI & Unit Doctrines (`mob.c`):** `mob_set_doctrine` equips units with automatic drill: `DRILL_ROTATE_RANKS` (Roman rank relief — cyclic file swap when front ranks tire, with faster rear-rank stamina recovery and a shock-vulnerable swap window), `DRILL_BRACE` (tight locked shield wall that blunts frontal charges and counters reckless pushes at 0.55× speed and reduced melee offense), `DRILL_ELASTIC_HOLD` / `DRILL_YIELD` (Cannae-style elastic center bowing under frontal pressure to draw enemies into a pocket), `DRILL_PUSH` (aggressive shock assault that shatters thin/rotating lines while burning stamina rapidly), and `DRILL_SKIRMISH` (short-range javelin harassment & kiting bounded by stamina exhaustion and map-edge cornering).
 - **Player-Designed Command Hierarchies (`mob.c`):** `world_cmd_build_hierarchy` and `world_cmd_issue_order` let players compose *Kingdom*-style org charts (e.g., 5-man *Go* squads → Companies → Regiments → General) or flat instant-reaction strike units, with real trade-offs between per-hop order relay latency and decapitation panic resilience, automatic veteran succession, and senior commander rally auras.
 - **Simultaneous Turn-Based WEGO & Rule-Based AI General (`mob.c`, `ai_general.c`, `scene_draw.c`, `main.c`):** Launch with `--wego` or click `[V] WEGO` to plan blind turns (`PLAN BLUE` → optional `PLAN RED` hotseat or automatic AI General response → `4.0 s` simultaneous `RESOLVE`). Click unit roster cards (or left-click soldiers on the map) to select units, right-drag with live preview to place formation footprints & facing, click or press `Q`/`E`/`X`/`K`/`B`/`N` to configure Formation, Doctrine, Delay, AI General, and AI-vs-AI auto-advance, and click `COMMIT TURN` (`Enter`). Record 8×-skip scripted or AI-vs-AI WEGO battles with `tools/record_wego.c` (`--ai`).
 - **Combined-Arms & Tactical AI (`mob.c`, `scenario.c`):** Elastic Push-of-War (`mob_set_formation_flex`), Reactive Generals (`AI_HOLD_COUNTER`, `AI_RESERVE`), Heavy Cavalry charge momentum & knockback (`UNIT_CAVALRY`), 2.5D LOS Archers (`UNIT_ARCHER`), frontline stamina recovery & fatigue cadence, and King encirclement surrender.
+
+## Balance & Pacing Benchmark
+
+Run the deterministic headless round-robin suite (`tools/bench_balance.c`) to verify combat pacing, timeout rates, doctrine balance, formation matchups, intended tactical counters, and AI General WEGO battles:
+
+```sh
+make bench                           # 10 fixed seeds/matchup (~570 deterministic battles)
+./bench_balance --seeds 12           # custom seed count
+```
+
+Latest verified results (full iteration log in [balance_log.md](balance_log.md)):
+- **5×5 Core Doctrine Round-Robin:** Median duration **87.5 s (21.9 WEGO turns)**, timeout rate **0.8%**, all 5 doctrines balanced between **40.0% and 56.2%** overall win rate (`ROTATE` 56.2%, `SKIRMISH` 52.5%, `ELASTIC` 50.0%, `PUSH` 50.0%, `BRACE` 40.0%).
+- **Intended Counter Suite (7/7 passing, 0.0% timeouts):** `PUSH` beats thin/rotating lines and loses to deep `BRACE`; `ROTATE` beats static lines and is vulnerable to timed shock; `BRACE` stops cavalry charges and loses to flanking; `SKIRMISH` harasses while conceding ground without stalling infinitely.
 
 ## Controls
 
@@ -109,7 +123,7 @@ Physics steps use a fixed `dt` of 0.01 s. The RNG (`xorshift32` in `common.h`) i
 
 GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs `make test`, which compiles with `-O2 -fopenmp -Wall -Wextra -Werror -std=c17` and executes:
 1. [tools/test_formations.c](tools/test_formations.c) — Arbitrary-$N$ formations ($N \in \{1, 7, 15, 50, 137, 250\}$ across all 5 shapes), file-closing, Roman rank rotation, Shield Wall vs. Cavalry, Skirmish kiting, *Kingdom*-style command hierarchy trade-offs, WEGO simultaneous commits, and AI General anti-cavalry response + AI-vs-AI determinism.
-2. [tools/test_regression.sh](tools/test_regression.sh) — Bit-for-bit OpenMP determinism (`OMP_NUM_THREADS=1` vs `2` on `war_shukai`), `crossings=0 nan=0` across all 9 scenarios, and headless PPM render smoke test (`--shot war_shukai`).
+2. [tools/test_regression.sh](tools/test_regression.sh) — Bit-for-bit OpenMP determinism (`OMP_NUM_THREADS=1` vs `2` on `war_shukai`), `crossings=0 nan=0` health check, and headless PPM render smoke test (`--shot war_shukai`).
 
 ## License
 

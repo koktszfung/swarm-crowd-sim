@@ -268,11 +268,11 @@ void world_wego_ai_plan(World *w, uint8_t faction, GeneralStyle style, float ran
                 np++;
             }
 
-            /* Play 2: Anti-Cavalry Hollow Square (avoids forming Square under heavy archer fire if cav is far) */
-            float sq_score = 14.0f;
-            if (e_cav >= 0 && d_cav < 14.0f) {
-                sq_score = (72.0f + (14.0f - d_cav) * 4.5f + (cav_closing > 1.0f ? 26.0f : 0.0f)) * w_def;
-                if (e_arch >= 0 && d_arch < 26.0f && d_cav > 9.0f) sq_score -= 22.0f;
+            /* Play 2: Anti-Cavalry Hollow Square (only when cav is genuinely close) */
+            float sq_score = 10.0f;
+            if (e_cav >= 0 && d_cav < 11.5f) {
+                sq_score = (72.0f + (11.5f - d_cav) * 4.5f + (cav_closing > 1.0f ? 26.0f : 0.0f)) * w_def;
+                if (e_arch >= 0 && d_arch < 26.0f && d_cav > 8.5f) sq_score -= 24.0f;
             }
             plays[np].score = sq_score;
             plays[np].flex_m = 0.0f;
@@ -303,8 +303,8 @@ void world_wego_ai_plan(World *w, uint8_t faction, GeneralStyle style, float ran
                 /* Pick whichever flank side is closer to us */
                 float px = -ay, py = ax;
                 float side = ((me->cx - ft->cx) * px + (me->cy - ft->cy) * py >= 0.0f) ? 1.0f : -1.0f;
-                Vec2 fl_pt = vec2(ft->cx + px * side * 9.0f * S + ax * 3.5f * S,
-                                  ft->cy + py * side * 9.0f * S + ay * 3.5f * S);
+                Vec2 fl_pt = vec2(ft->cx + px * side * 7.5f * S + ax * 2.5f * S,
+                                  ft->cy + py * side * 7.5f * S + ay * 2.5f * S);
                 float fl_face = atan2f(ft->cy - fl_pt.y, ft->cx - fl_pt.x);
                 plays[np].score = (74.0f + (best_fd < 22.0f ? 14.0f : 0.0f)) * w_tac;
                 plays[np].flex_m = 0.0f;
@@ -313,35 +313,44 @@ void world_wego_ai_plan(World *w, uint8_t faction, GeneralStyle style, float ran
                 np++;
             }
 
-            /* Play 4: Elastic Cannae Yield (draw stronger enemy into a pocket) */
-            float adv_m = fminf(5.5f, fmaxf(0.5f, d_any - 3.5f));
-            Vec2 y_pt = (crest_z > my_z + 0.35f) ? vec2(crest_x, crest_y)
-                                                 : vec2(me->cx + ux * adv_m * S, me->cy + uy * adv_m * S);
-            float yield_score = (56.0f + (force_ratio < 0.98f ? 22.0f : 0.0f) +
-                                 (crest_z > my_z + 0.35f ? 12.0f : 0.0f) +
+            /* Play 4: Disciplined Counter-Line (BRACE/ELASTIC vs PUSH, ROTATE vs sustained lines) */
+            float adv_m = fminf(6.8f, fmaxf(0.8f, d_any - 0.8f));
+            int take_crest = (crest_z > my_z + 0.35f && d_any < 11.0f);
+            Vec2 y_pt = take_crest ? vec2(crest_x, crest_y)
+                                   : vec2(me->cx + ux * adv_m * S, me->cy + uy * adv_m * S);
+            int enemy_pushing = (e_inf >= 0 && d_inf < 15.0f && info[e_inf].doctrine == DRILL_PUSH);
+            int def_drill;
+            if (enemy_pushing) {
+                def_drill = (style == GEN_DEFENSIVE || d_inf < 7.0f) ? DRILL_BRACE : DRILL_ELASTIC_HOLD;
+            } else {
+                int use_rotate = (force_ratio >= 0.85f && me->avg_stamina < 0.88f) || (style == GEN_TACTICIAN);
+                def_drill = use_rotate ? DRILL_ROTATE_RANKS : DRILL_ELASTIC_HOLD;
+            }
+            float yield_score = (58.0f + (force_ratio < 0.98f ? 18.0f : 4.0f) +
+                                 (enemy_pushing ? 18.0f : 0.0f) +
+                                 (take_crest ? 12.0f : 0.0f) +
                                  (me->avg_stamina < 0.72f ? 14.0f : 0.0f)) * w_def;
             plays[np].score = yield_score;
-            plays[np].flex_m = 5.5f;
+            plays[np].flex_m = (def_drill == DRILL_ELASTIC_HOLD) ? 5.0f : 0.0f;
             plays[np].order = make_ai_order(faction, me->id, y_pt, face_enemy,
-                                            FORM_LINE, 12.5f, 4, DRILL_YIELD, 0.0f);
+                                            FORM_LINE, 12.0f, 4, def_drill, 0.0f);
             np++;
 
             /* Play 5: Aggressive Shock Push (breakthrough when outnumbering or Aggressive general) */
-            float push_m = fminf(8.5f, fmaxf(1.5f, d_any - 1.0f));
+            float push_m = fminf(8.5f, fmaxf(1.5f, d_any - 0.5f));
             Vec2 push_pt = vec2(me->cx + ux * push_m * S, me->cy + uy * push_m * S);
-            float push_score = (54.0f + (force_ratio > 1.10f ? 24.0f : -6.0f) +
-                                (me->avg_stamina > 0.65f ? 10.0f : -14.0f)) * w_agg;
+            float push_score = (56.0f + (force_ratio > 1.05f ? 22.0f : -4.0f) +
+                                (me->avg_stamina > 0.60f ? 10.0f : -12.0f)) * w_agg;
             plays[np].score = push_score;
             plays[np].flex_m = 0.0f;
             plays[np].order = make_ai_order(faction, me->id, push_pt, face_enemy,
                                             FORM_LINE, 11.5f, 4, DRILL_PUSH, 0.0f);
             np++;
 
-            /* Play 6: Testudo Shield Circle Last-Stand (when surrounded or heavily outnumbered under arrows) */
-            float ring_score = 12.0f;
-            if ((nearby_enemies >= 2 && force_ratio < 0.75f) ||
-                (e_arch >= 0 && d_arch < 26.0f && force_ratio < 0.65f)) {
-                ring_score = (68.0f + (nearby_enemies >= 2 ? 16.0f : 0.0f)) * w_def;
+            /* Play 6: Testudo Shield Circle Last-Stand (only when actively surrounded at close range) */
+            float ring_score = 10.0f;
+            if (nearby_enemies >= 2 && d_any < 6.5f && force_ratio < 0.70f) {
+                ring_score = (66.0f + (nearby_enemies >= 3 ? 14.0f : 0.0f)) * w_def;
             }
             plays[np].score = ring_score;
             plays[np].flex_m = 0.0f;
@@ -427,10 +436,12 @@ void world_wego_ai_plan(World *w, uint8_t faction, GeneralStyle style, float ran
             np++;
         } else {
             /* UNIT_ARCHER */
-            /* Play 1: Early Kite & Screen when enemy melee closes within 13.5 m (or cav within 18 m) */
-            int urgent_kite = (d_any < 13.5f) || (e_cav >= 0 && d_cav < 18.0f);
-            float kite_score = urgent_kite ? (94.0f + fmaxf(0.0f, 15.0f - d_any) * 4.0f) : 18.0f;
-            Vec2 back_pt = vec2(me->cx - ux * 9.0f * S, me->cy - uy * 9.0f * S);
+            /* Play 1: Kite & Screen when enemy melee closes within 12.5 m (avoid backing into wall corner) */
+            int near_edge = (me->cx < 85.0f || me->cx > (float)WIN_WIDTH - 85.0f ||
+                             me->cy < 85.0f || me->cy > (float)WIN_HEIGHT - 85.0f);
+            int urgent_kite = !near_edge && ((d_any < 12.5f) || (e_cav >= 0 && d_cav < 16.5f));
+            float kite_score = urgent_kite ? (92.0f + fmaxf(0.0f, 14.0f - d_any) * 4.0f) : 14.0f;
+            Vec2 back_pt = vec2(me->cx - ux * 7.5f * S, me->cy - uy * 7.5f * S);
             plays[np].score = kite_score;
             plays[np].flex_m = 0.0f;
             plays[np].order = make_ai_order(faction, me->id, back_pt, face_enemy,
@@ -441,7 +452,7 @@ void world_wego_ai_plan(World *w, uint8_t faction, GeneralStyle style, float ran
             int prio_t = (e_sq >= 0 && d_sq < 30.0f) ? e_sq :
                          ((e_cav >= 0 && d_cav < 30.0f) ? e_cav : e_any);
             float prio_face = atan2f(info[prio_t].cy - crest_y, info[prio_t].cx - crest_x);
-            float hill_score = (64.0f + (crest_z > my_z + 0.20f ? 18.0f : 0.0f) +
+            float hill_score = (60.0f + (crest_z > my_z + 0.20f ? 18.0f : 0.0f) +
                                 (e_sq >= 0 && d_sq < 30.0f ? 16.0f : 0.0f)) * w_def;
             plays[np].score = hill_score;
             plays[np].flex_m = 0.0f;
@@ -449,9 +460,9 @@ void world_wego_ai_plan(World *w, uint8_t faction, GeneralStyle style, float ran
                                             FORM_SKIRMISH, 12.0f, 2, DRILL_SKIRMISH, 0.0f);
             np++;
 
-            /* Play 3: Advance into comfortable volley standoff (~21 m) */
-            float move_m = (d_any > 23.0f) ? fminf(7.0f, d_any - 21.0f) : 0.0f;
-            float adv_score = (d_any > 24.0f ? 76.0f : 28.0f) * w_agg;
+            /* Play 3: Advance into comfortable volley standoff (~19 m) */
+            float move_m = (d_any > 21.0f) ? fminf(7.5f, d_any - 19.0f) : 0.0f;
+            float adv_score = (d_any > 22.0f ? 82.0f : 28.0f) * w_agg;
             plays[np].score = adv_score;
             plays[np].flex_m = 0.0f;
             plays[np].order = make_ai_order(faction, me->id, vec2(me->cx + ux * move_m * S, me->cy + uy * move_m * S),

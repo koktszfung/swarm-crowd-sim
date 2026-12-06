@@ -10,7 +10,7 @@ SRCS := main.c swarm.c mob.c walls.c scenario.c scene_draw.c frames.c render.c a
 HDRS := common.h swarm.h walls.h mob.h scenario.h scene_draw.h render.h ai_general.h
 TARGET := main
 
-.PHONY: all release debug asan test clean
+.PHONY: all release debug asan test bench clean
 
 all: release
 
@@ -25,6 +25,12 @@ debug:
 asan:
 	$(CC) -O1 -g -fsanitize=address,undefined $(OMP) $(WARN) $(STD) $(SRCS) -o $(TARGET) $(LDFLAGS)
 
+bench_balance: tools/bench_balance.c swarm.c mob.c walls.c ai_general.c $(HDRS)
+	$(CC) $(CFLAGS) -I. tools/bench_balance.c swarm.c mob.c walls.c ai_general.c -o bench_balance -lm
+
+bench: bench_balance
+	./bench_balance --seeds 10
+
 test: $(TARGET)
 	$(CC) $(CFLAGS) -I. tools/test_formations.c swarm.c mob.c walls.c ai_general.c -o /tmp/test_formations -lm
 	/tmp/test_formations
@@ -32,4 +38,4 @@ test: $(TARGET)
 	bash tools/test_regression.sh
 
 clean:
-	rm -f $(TARGET)
+	rm -f $(TARGET) bench_balance

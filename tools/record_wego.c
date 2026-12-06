@@ -25,10 +25,11 @@ static const char *shape_str(int s) {
 
 static const char *drill_str(int d) {
     switch (d) {
-        case DRILL_YIELD: return "YIELD";
+        case DRILL_ROTATE_RANKS: return "ROTATE";
         case DRILL_BRACE: return "BRACE";
         case DRILL_PUSH: return "PUSH";
         case DRILL_SKIRMISH: return "SKIRMISH";
+        case DRILL_ELASTIC_HOLD: return "YIELD";
         default: return "NONE";
     }
 }
