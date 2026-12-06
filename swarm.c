@@ -77,15 +77,26 @@ Swarm* swarm_create(size_t initial_capacity) {
     swarm->capture     = malloc(sizeof(*swarm->capture) * initial_capacity);
     swarm->unit_type   = malloc(sizeof(*swarm->unit_type) * initial_capacity);
     swarm->ammo        = malloc(sizeof(*swarm->ammo) * initial_capacity);
-    swarm->form_file   = malloc(sizeof(*swarm->form_file) * initial_capacity);
-    swarm->form_rank   = malloc(sizeof(*swarm->form_rank) * initial_capacity);
+    swarm->form_file     = malloc(sizeof(*swarm->form_file) * initial_capacity);
+    swarm->form_rank     = malloc(sizeof(*swarm->form_rank) * initial_capacity);
+    swarm->render_facing = malloc(sizeof(*swarm->render_facing) * initial_capacity);
+    swarm->stride_phase  = malloc(sizeof(*swarm->stride_phase) * initial_capacity);
+    swarm->atk_anim_t    = malloc(sizeof(*swarm->atk_anim_t) * initial_capacity);
+    swarm->atk_anim_dir  = malloc(sizeof(*swarm->atk_anim_dir) * initial_capacity);
+    swarm->block_anim_t  = malloc(sizeof(*swarm->block_anim_t) * initial_capacity);
+    swarm->death_anim_t  = malloc(sizeof(*swarm->death_anim_t) * initial_capacity);
+    swarm->death_dx      = malloc(sizeof(*swarm->death_dx) * initial_capacity);
+    swarm->death_dy      = malloc(sizeof(*swarm->death_dy) * initial_capacity);
     if (!swarm->r || !swarm->mass || !swarm->x || !swarm->y || !swarm->vx || !swarm->vy ||
         !swarm->ax || !swarm->ay || !swarm->theta || !swarm->omega || !swarm->torque ||
         !swarm->state || !swarm->crush_time || !swarm->v0 || !swarm->pre_evac || !swarm->mobility ||
         !swarm->panic || !swarm->group_id || !swarm->exit_choice || !swarm->familiarity ||
         !swarm->z || !swarm->vz || !swarm->faction || !swarm->hp || !swarm->stamina ||
         !swarm->attack_cd || !swarm->role || !swarm->capture || !swarm->unit_type ||
-        !swarm->ammo || !swarm->form_file || !swarm->form_rank) {
+        !swarm->ammo || !swarm->form_file || !swarm->form_rank ||
+        !swarm->render_facing || !swarm->stride_phase || !swarm->atk_anim_t ||
+        !swarm->atk_anim_dir || !swarm->block_anim_t || !swarm->death_anim_t ||
+        !swarm->death_dx || !swarm->death_dy) {
         fprintf(stderr, "Failed to allocate memory for Swarm property\n");
         swarm_destroy(swarm);
         return NULL;
@@ -133,7 +144,15 @@ bool swarm_reserve(Swarm *swarm, size_t extra_capacity) {
         !grow_u8_array(&swarm->unit_type, new_capacity) ||
         !grow_i16_array(&swarm->ammo, new_capacity) ||
         !grow_i16_array(&swarm->form_file, new_capacity) ||
-        !grow_i16_array(&swarm->form_rank, new_capacity)) {
+        !grow_i16_array(&swarm->form_rank, new_capacity) ||
+        !grow_float_array(&swarm->render_facing, new_capacity) ||
+        !grow_float_array(&swarm->stride_phase, new_capacity) ||
+        !grow_float_array(&swarm->atk_anim_t, new_capacity) ||
+        !grow_float_array(&swarm->atk_anim_dir, new_capacity) ||
+        !grow_float_array(&swarm->block_anim_t, new_capacity) ||
+        !grow_float_array(&swarm->death_anim_t, new_capacity) ||
+        !grow_float_array(&swarm->death_dx, new_capacity) ||
+        !grow_float_array(&swarm->death_dy, new_capacity)) {
         fprintf(stderr, "Failed to grow Swarm\n");
         return false;
     }
@@ -148,38 +167,46 @@ void swarm_add(Swarm *swarm, float r, float x, float y, float vx, float vy, floa
     }
 
     size_t i = swarm->count;
-    swarm->r[i]           = r;
-    swarm->mass[i]        = 75.0f;
-    swarm->x[i]           = x;
-    swarm->y[i]           = y;
-    swarm->vx[i]          = vx;
-    swarm->vy[i]          = vy;
-    swarm->ax[i]          = ax;
-    swarm->ay[i]          = ay;
-    swarm->theta[i]       = (vx * vx + vy * vy > 1e-4f) ? atan2f(vy, vx) : 0.0f;
-    swarm->omega[i]       = 0.0f;
-    swarm->torque[i]      = 0.0f;
-    swarm->state[i]       = AGENT_ACTIVE;
-    swarm->crush_time[i]  = 0.0f;
-    swarm->v0[i]          = 0.0f;
-    swarm->pre_evac[i]    = 0.0f;
-    swarm->mobility[i]    = MOBILITY_ADULT;
-    swarm->panic[i]       = 0.0f;
-    swarm->group_id[i]    = -1;
-    swarm->exit_choice[i] = -1;
-    swarm->familiarity[i] = 0.5f;
-    swarm->z[i]           = 0.0f;
-    swarm->vz[i]          = 0.0f;
-    swarm->faction[i]     = 0;
-    swarm->hp[i]          = 100.0f;
-    swarm->stamina[i]     = 1.0f;
-    swarm->attack_cd[i]   = 0.0f;
-    swarm->role[i]        = ROLE_SOLDIER;
-    swarm->capture[i]     = 0.0f;
-    swarm->unit_type[i]   = UNIT_INFANTRY;
-    swarm->ammo[i]        = 0;
-    swarm->form_file[i]   = -1;
-    swarm->form_rank[i]   = -1;
+    swarm->r[i]             = r;
+    swarm->mass[i]          = 75.0f;
+    swarm->x[i]             = x;
+    swarm->y[i]             = y;
+    swarm->vx[i]            = vx;
+    swarm->vy[i]            = vy;
+    swarm->ax[i]            = ax;
+    swarm->ay[i]            = ay;
+    swarm->theta[i]         = (vx * vx + vy * vy > 1e-4f) ? atan2f(vy, vx) : 0.0f;
+    swarm->omega[i]         = 0.0f;
+    swarm->torque[i]        = 0.0f;
+    swarm->state[i]         = AGENT_ACTIVE;
+    swarm->crush_time[i]    = 0.0f;
+    swarm->v0[i]            = 0.0f;
+    swarm->pre_evac[i]      = 0.0f;
+    swarm->mobility[i]      = MOBILITY_ADULT;
+    swarm->panic[i]         = 0.0f;
+    swarm->group_id[i]      = -1;
+    swarm->exit_choice[i]   = -1;
+    swarm->familiarity[i]   = 0.5f;
+    swarm->z[i]             = 0.0f;
+    swarm->vz[i]            = 0.0f;
+    swarm->faction[i]       = 0;
+    swarm->hp[i]            = 100.0f;
+    swarm->stamina[i]       = 1.0f;
+    swarm->attack_cd[i]     = 0.0f;
+    swarm->role[i]          = ROLE_SOLDIER;
+    swarm->capture[i]       = 0.0f;
+    swarm->unit_type[i]     = UNIT_INFANTRY;
+    swarm->ammo[i]          = 0;
+    swarm->form_file[i]     = -1;
+    swarm->form_rank[i]     = -1;
+    swarm->render_facing[i] = swarm->theta[i];
+    swarm->stride_phase[i]  = (float)(i & 15u) * 0.3926991f;
+    swarm->atk_anim_t[i]    = 0.0f;
+    swarm->atk_anim_dir[i]  = swarm->theta[i];
+    swarm->block_anim_t[i]  = 0.0f;
+    swarm->death_anim_t[i]  = 0.0f;
+    swarm->death_dx[i]      = 0.0f;
+    swarm->death_dy[i]      = 0.0f;
 
     swarm->count++;
 }
@@ -189,38 +216,46 @@ void swarm_remove(Swarm *swarm, size_t i) {
     swarm->count--;
     if (i != swarm->count) {
         size_t last = swarm->count;
-        swarm->r[i]           = swarm->r[last];
-        swarm->mass[i]        = swarm->mass[last];
-        swarm->x[i]           = swarm->x[last];
-        swarm->y[i]           = swarm->y[last];
-        swarm->vx[i]          = swarm->vx[last];
-        swarm->vy[i]          = swarm->vy[last];
-        swarm->ax[i]          = swarm->ax[last];
-        swarm->ay[i]          = swarm->ay[last];
-        swarm->theta[i]       = swarm->theta[last];
-        swarm->omega[i]       = swarm->omega[last];
-        swarm->torque[i]      = swarm->torque[last];
-        swarm->state[i]       = swarm->state[last];
-        swarm->crush_time[i]  = swarm->crush_time[last];
-        swarm->v0[i]          = swarm->v0[last];
-        swarm->pre_evac[i]    = swarm->pre_evac[last];
-        swarm->mobility[i]    = swarm->mobility[last];
-        swarm->panic[i]       = swarm->panic[last];
-        swarm->group_id[i]    = swarm->group_id[last];
-        swarm->exit_choice[i] = swarm->exit_choice[last];
-        swarm->familiarity[i] = swarm->familiarity[last];
-        swarm->z[i]           = swarm->z[last];
-        swarm->vz[i]          = swarm->vz[last];
-        swarm->faction[i]     = swarm->faction[last];
-        swarm->hp[i]          = swarm->hp[last];
-        swarm->stamina[i]     = swarm->stamina[last];
-        swarm->attack_cd[i]   = swarm->attack_cd[last];
-        swarm->role[i]        = swarm->role[last];
-        swarm->capture[i]     = swarm->capture[last];
-        swarm->unit_type[i]   = swarm->unit_type[last];
-        swarm->ammo[i]        = swarm->ammo[last];
-        swarm->form_file[i]   = swarm->form_file[last];
-        swarm->form_rank[i]   = swarm->form_rank[last];
+        swarm->r[i]             = swarm->r[last];
+        swarm->mass[i]          = swarm->mass[last];
+        swarm->x[i]             = swarm->x[last];
+        swarm->y[i]             = swarm->y[last];
+        swarm->vx[i]            = swarm->vx[last];
+        swarm->vy[i]            = swarm->vy[last];
+        swarm->ax[i]            = swarm->ax[last];
+        swarm->ay[i]            = swarm->ay[last];
+        swarm->theta[i]         = swarm->theta[last];
+        swarm->omega[i]         = swarm->omega[last];
+        swarm->torque[i]        = swarm->torque[last];
+        swarm->state[i]         = swarm->state[last];
+        swarm->crush_time[i]    = swarm->crush_time[last];
+        swarm->v0[i]            = swarm->v0[last];
+        swarm->pre_evac[i]      = swarm->pre_evac[last];
+        swarm->mobility[i]      = swarm->mobility[last];
+        swarm->panic[i]         = swarm->panic[last];
+        swarm->group_id[i]      = swarm->group_id[last];
+        swarm->exit_choice[i]   = swarm->exit_choice[last];
+        swarm->familiarity[i]   = swarm->familiarity[last];
+        swarm->z[i]             = swarm->z[last];
+        swarm->vz[i]            = swarm->vz[last];
+        swarm->faction[i]       = swarm->faction[last];
+        swarm->hp[i]            = swarm->hp[last];
+        swarm->stamina[i]       = swarm->stamina[last];
+        swarm->attack_cd[i]     = swarm->attack_cd[last];
+        swarm->role[i]          = swarm->role[last];
+        swarm->capture[i]       = swarm->capture[last];
+        swarm->unit_type[i]     = swarm->unit_type[last];
+        swarm->ammo[i]          = swarm->ammo[last];
+        swarm->form_file[i]     = swarm->form_file[last];
+        swarm->form_rank[i]     = swarm->form_rank[last];
+        swarm->render_facing[i] = swarm->render_facing[last];
+        swarm->stride_phase[i]  = swarm->stride_phase[last];
+        swarm->atk_anim_t[i]    = swarm->atk_anim_t[last];
+        swarm->atk_anim_dir[i]  = swarm->atk_anim_dir[last];
+        swarm->block_anim_t[i]  = swarm->block_anim_t[last];
+        swarm->death_anim_t[i]  = swarm->death_anim_t[last];
+        swarm->death_dx[i]      = swarm->death_dx[last];
+        swarm->death_dy[i]      = swarm->death_dy[last];
     }
 }
 
@@ -259,6 +294,14 @@ void swarm_destroy(Swarm *swarm) {
     free(swarm->ammo);
     free(swarm->form_file);
     free(swarm->form_rank);
+    free(swarm->render_facing);
+    free(swarm->stride_phase);
+    free(swarm->atk_anim_t);
+    free(swarm->atk_anim_dir);
+    free(swarm->block_anim_t);
+    free(swarm->death_anim_t);
+    free(swarm->death_dx);
+    free(swarm->death_dy);
 
     free(swarm);
 }

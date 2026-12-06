@@ -523,13 +523,36 @@ static int run_shot(const Cli *cli) {
         world_destroy(world);
         return 1;
     }
-    for (int step = 0; step < 80; ++step) {
+    int nsteps = (cli->steps > 0) ? cli->steps : 80;
+    if (cli->wego) {
+        world_wego_set_phase(world, WEGO_DEPLOY, 0, 0);
+        general_slot_deploy(world, 1, &cli->blue_gen);
+        general_slot_deploy(world, 2, &cli->red_gen);
+    }
+    int final_step = 0;
+    for (int step = 0; step < nsteps; ++step) {
+        if (cli->wego && (step % 400) == 0) {
+            int turn = step / 400 + 1;
+            world_wego_clear_orders(world, 0);
+            world_wego_set_phase(world, WEGO_PLAN_BLUE, turn, 0);
+            general_slot_plan(world, 1, &cli->blue_gen);
+            world_wego_set_phase(world, WEGO_PLAN_RED, turn, 0);
+            general_slot_plan(world, 2, &cli->red_gen);
+            world_wego_commit(world);
+            world_wego_set_phase(world, WEGO_RESOLVE, turn, 400);
+        }
         world_step(world);
         scenario_after_step(scenario, world, step);
+        final_step = step + 1;
+        if (cli->wego) {
+            int outcome = OUTCOME_ONGOING;
+            int winner = scenario_battle_winner(scenario, world, 0, &outcome);
+            if (winner != 0) break;
+        }
     }
     const int dw = 1280, dh = 800;
     uint8_t *buf = malloc((size_t)dw * (size_t)dh * 3u);
-    int ok = buf && frame_fill(buf, dw, dh, world, scenario, 80, 1);
+    int ok = buf && frame_fill(buf, dw, dh, world, scenario, final_step, 1);
     if (ok) {
         FILE *fp = fopen(out, "wb");
         if (!fp) ok = 0;
@@ -887,23 +910,23 @@ static int mob_detailed_stats(World *w, MobId id, int *out_act, int *out_rt, int
     return live;
 }
 
-/* Banner-first picking in screen space, falling back to nearest soldier in world space. */
+/* Banner-first picking in screen space (matching repelled NATO banner layout), falling back to nearest soldier. */
 static MobId pick_mob_at(World *w, const Camera *cam, int sx, int sy, uint8_t req_faction) {
     MobId best_banner = MOB_NONE;
     float best_bd2 = 28.0f * 28.0f;
-    for (int m = 0; m < 64; ++m) {
-        float cx = 0.0f, cy = 0.0f;
-        uint8_t fac = 0;
-        if (mob_centroid_info(w, m, &cx, &cy, NULL, &fac) <= 0) continue;
-        if (req_faction != 0 && fac != req_faction) continue;
-        float bsx = world_to_screen_x(cam, cx);
-        float bsy = world_to_screen_y(cam, cy - 16.0f);
+    BannerLayout banners[SCENE_MAX_BANNERS];
+    int bn = scene_compute_banner_layout(w, cam ? cam->scale : 1.0f, banners, SCENE_MAX_BANNERS);
+    for (int b = 0; b < bn; ++b) {
+        if (banners[b].mob_id == MOB_NONE) continue;
+        if (req_faction != 0 && banners[b].faction != req_faction) continue;
+        float bsx = world_to_screen_x(cam, banners[b].bx);
+        float bsy = world_to_screen_y(cam, banners[b].by);
         float dx = (float)sx - bsx;
         float dy = (float)sy - bsy;
         float d2 = dx * dx + dy * dy;
         if (d2 < best_bd2) {
             best_bd2 = d2;
-            best_banner = m;
+            best_banner = banners[b].mob_id;
         }
     }
     if (best_banner != MOB_NONE) return best_banner;
@@ -1389,6 +1412,10 @@ int main(int argc, char **argv) {
     SDL_Event event;
     uint32_t last_tick = SDL_GetTicks();
     float accumulator = 0.0f;
+    PortraitMoodTracker blue_mood_tr;
+    PortraitMoodTracker red_mood_tr;
+    memset(&blue_mood_tr, 0, sizeof(blue_mood_tr));
+    memset(&red_mood_tr, 0, sizeof(red_mood_tr));
 
     while (running) {
         int wph_ev = world_wego_phase(world);
@@ -1908,6 +1935,8 @@ int main(int argc, char **argv) {
                                               wego_ai_vs_ai, &wego_blue_gen, &wego_red_gen);
                         }
                         camera_fit_world(world_camera, win_w, win_h, UI_TOP_H, UI_BOT_H);
+                        memset(&blue_mood_tr, 0, sizeof(blue_mood_tr));
+                        memset(&red_mood_tr, 0, sizeof(red_mood_tr));
                         const ScenarioMeta *sm = scenario_meta(scenario);
                         if (sm && sm->timeout_winner == 2) {
                             snprintf(toast_text, sizeof(toast_text),
@@ -1926,8 +1955,9 @@ int main(int argc, char **argv) {
                 }
             }
         }
-        /* Tab cycles to next unordered friendly unit (or next friendly unit if all ordered) */
-        if (curr_keys[SDL_SCANCODE_TAB] && !prev_keys[SDL_SCANCODE_TAB]) {
+        /* Tab cycles to next unordered friendly unit during planning (during WEGO_RESOLVE, Tab/Alt peeks orders) */
+        if (curr_keys[SDL_SCANCODE_TAB] && !prev_keys[SDL_SCANCODE_TAB] &&
+            world_wego_phase(world) != WEGO_RESOLVE) {
             UiRosterCard rc_list[UI_MAX_CARDS];
             int rn = ui_collect_roster(world, active_fac, rc_list, UI_MAX_CARDS);
             if (rn > 0) {
@@ -2227,7 +2257,43 @@ int main(int argc, char **argv) {
             substeps++;
         }
 
-        render_world_sdl(renderer, world_camera, disc_tex, &bg_tex, world, scenario, colour_mode);
+        int mx_pre = 0, my_pre = 0;
+        SDL_GetMouseState(&mx_pre, &my_pre);
+        int wph_pre = world_wego_phase(world);
+        UiRosterCard pre_cards[UI_MAX_CARDS];
+        uint8_t pre_fac_filter = (wego_mode && wph_pre == WEGO_PLAN_RED) ? 2 : 1;
+        int pre_ncards = ui_collect_roster(world, pre_fac_filter, pre_cards, UI_MAX_CARDS);
+        UiLayout pre_L;
+        ui_compute_layout(win_w, win_h, wego_mode, wego_ai_vs_ai, pre_ncards, &pre_L);
+
+        MobId hovered_mob = MOB_NONE;
+        if (my_pre >= win_h - UI_BOT_H) {
+            for (int ci = 0; ci < pre_L.ncards; ++ci) {
+                if (ui_in_sdl_rect(mx_pre, my_pre, pre_L.cards[ci])) {
+                    hovered_mob = pre_cards[ci].id;
+                    break;
+                }
+            }
+        } else if (my_pre >= UI_TOP_H && my_pre < win_h - UI_BOT_H) {
+            hovered_mob = pick_mob_at(world, world_camera, mx_pre, my_pre, 0);
+        }
+
+        uint64_t sel_mask = 0;
+        for (int si = 0; si < sel.count; ++si) {
+            if (sel.ids[si] >= 0 && sel.ids[si] < 64) {
+                sel_mask |= (1ULL << sel.ids[si]);
+            }
+        }
+        int peek_orders = (curr_keys[SDL_SCANCODE_LALT] || curr_keys[SDL_SCANCODE_RALT] ||
+                           (wph_pre == WEGO_RESOLVE && curr_keys[SDL_SCANCODE_TAB])) ? 1 : 0;
+
+        SceneUiState scene_ui = {
+            sel_mask,
+            hovered_mob,
+            peek_orders,
+            world_camera->scale
+        };
+        render_world_sdl_ex(renderer, world_camera, disc_tex, &bg_tex, world, scenario, colour_mode, &scene_ui);
 
         /* Clean selected-unit ground rings + crisp floating unit count badges */
         SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
@@ -2243,7 +2309,7 @@ int main(int argc, char **argv) {
                 uint8_t lr = (fac == 1) ? 90  : 245;
                 uint8_t lg = (fac == 1) ? 175 : 105;
                 uint8_t lb = (fac == 1) ? 255 : 95;
-                render_ring_sdl(renderer, world_camera, kx, ky, 14.0f, 2.0f, 255, 214, 58);
+                render_dashed_ring_sdl(renderer, world_camera, kx, ky, 14.0f, 1.4f, 255, 214, 58, 170);
                 for (int m = 0; m < 64; ++m) {
                     float cx = 0.0f, cy = 0.0f;
                     uint8_t mfac = 0;
@@ -2268,76 +2334,111 @@ int main(int argc, char **argv) {
             for (int c = 0; c < cmd_n; ++c) {
                 int la = world_cmd_leader(world, c);
                 if (la >= 0 && (size_t)la < sw_cmd->count && sw_cmd->state[la] != AGENT_DEAD) {
-                    render_ring_sdl(renderer, world_camera, sw_cmd->x[la], sw_cmd->y[la],
-                                    9.0f, 1.8f, 255, 224, 96);
+                    render_dashed_ring_sdl(renderer, world_camera, sw_cmd->x[la], sw_cmd->y[la],
+                                           9.0f, 1.3f, 255, 224, 96, 175);
                 }
             }
         }
+        /* Phase V1: Toned-down thin low-opacity (~27%) dashed selection & commander aura rings */
         for (int si = 0; si < sel.count; ++si) {
             MobId mid = sel.ids[si];
             float cx = 0.0f, cy = 0.0f, rad = 0.0f;
             if (mob_centroid_info(world, mid, &cx, &cy, &rad, NULL) <= 0) continue;
-            uint8_t sr = (active_fac == 2) ? 255 : 110;
-            uint8_t sg = (active_fac == 2) ? 140 : 210;
-            uint8_t sb = (active_fac == 2) ? 130 : 255;
-            render_ring_sdl(renderer, world_camera, cx, cy, rad, 1.8f, sr, sg, sb);
+            int u_king = 0;
+            mob_detailed_stats(world, mid, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &u_king);
+            uint8_t sr = (active_fac == 2) ? 245 : 118;
+            uint8_t sg = (active_fac == 2) ? 132 : 202;
+            uint8_t sb = (active_fac == 2) ? 124 : 246;
+            if (u_king) {
+                /* Subtle thin low-opacity dashed command aura ring when selecting the King */
+                render_dashed_ring_sdl(renderer, world_camera, cx, cy, fmaxf(rad, 34.0f), 1.15f,
+                                       250, 214, 92, 74);
+            } else {
+                render_dashed_ring_sdl(renderer, world_camera, cx, cy, rad, 1.1f, sr, sg, sb, 68);
+            }
             Vec2 goal;
             if (!wego_mode && mob_goal_point(world, mid, &goal)) {
-                SDL_SetRenderDrawColor(renderer, 180, 225, 255, 190);
+                SDL_SetRenderDrawColor(renderer, 180, 225, 255, 165);
                 render_segment(renderer, world_camera, cx, cy, goal.x, goal.y);
                 render_segment(renderer, world_camera, goal.x - 8.0f, goal.y, goal.x + 8.0f, goal.y);
                 render_segment(renderer, world_camera, goal.x, goal.y - 8.0f, goal.x, goal.y + 8.0f);
             }
         }
-        /* Crisp floating soldier-count tags paired with each NATO unit banner */
-        for (int m = 0; m < 64; ++m) {
-            float cx = 0.0f, cy = 0.0f;
-            uint8_t fac = 0;
-            int alive_n = mob_centroid_info(world, m, &cx, &cy, NULL, &fac);
-            if (alive_n < 10) continue;
-            int bsx = (int)world_to_screen_x(world_camera, cx);
-            int bsy = (int)world_to_screen_y(world_camera, cy - 16.0f);
-            if (bsx < 10 || bsx > win_w - 40 || bsy < UI_TOP_H + 10 || bsy > win_h - UI_BOT_H - 14) continue;
-            int is_sel = mobsel_has(&sel, m);
-            int has_ord = wego_mode && (fac == active_fac) && mob_has_wego_order(world, m);
-            int plate_hw = (int)(13.0f * world_camera->scale);
-            int plate_hh = (int)(7.0f * world_camera->scale);
-            if (is_sel) {
-                SDL_Rect hi = {bsx - plate_hw - 3, bsy - plate_hh - 3,
-                               plate_hw * 2 + 6, plate_hh * 2 + 8};
-                SDL_SetRenderDrawColor(renderer, 255, 226, 98, 245);
-                SDL_RenderDrawRect(renderer, &hi);
+        /* Also show subtle dashed aura ring when hovering a King/commander unit */
+        if (hovered_mob != MOB_NONE && !mobsel_has(&sel, hovered_mob)) {
+            int h_king = 0;
+            uint8_t h_fac = 1;
+            mob_detailed_stats(world, hovered_mob, NULL, NULL, NULL, NULL, NULL, &h_fac, NULL, &h_king);
+            float hcx = 0.0f, hcy = 0.0f, hrad = 0.0f;
+            if (mob_centroid_info(world, hovered_mob, &hcx, &hcy, &hrad, NULL) > 0) {
+                if (h_king) {
+                    render_dashed_ring_sdl(renderer, world_camera, hcx, hcy, fmaxf(hrad, 34.0f), 1.1f,
+                                           250, 214, 92, 70);
+                } else {
+                    render_dashed_ring_sdl(renderer, world_camera, hcx, hcy, hrad, 1.0f,
+                                           h_fac == 2 ? 236 : 120,
+                                           h_fac == 2 ? 124 : 196,
+                                           h_fac == 2 ? 118 : 244, 58);
+                }
             }
-            char cnt_s[16];
-            snprintf(cnt_s, sizeof(cnt_s), "%d", alive_n);
-            int tw = glyphatlas_measure_text(atlas_sm, cnt_s);
-            int px = bsx + plate_hw + 3;
-            int py = bsy - atlas_sm->glyph_height / 2;
-            SDL_Rect tag = {px - 3, py - 1, tw + 6 + (has_ord ? 7 : 0), atlas_sm->glyph_height + 2};
-            SDL_SetRenderDrawColor(renderer, 16, 20, 30, 210);
-            SDL_RenderFillRect(renderer, &tag);
-            if (is_sel)        SDL_SetRenderDrawColor(renderer, 255, 224, 96, 240);
-            else if (fac == 2) SDL_SetRenderDrawColor(renderer, 215, 78, 76, 195);
-            else               SDL_SetRenderDrawColor(renderer, 74, 148, 240, 195);
-            SDL_RenderDrawRect(renderer, &tag);
-            render_text_ui(renderer, atlas_sm, cnt_s, px, py, 238, 244, 255);
-            if (has_ord) {
-                SDL_Rect dot = {px + tw + 2, py + atlas_sm->glyph_height / 2 - 2, 4, 4};
-                SDL_SetRenderDrawColor(renderer, 96, 232, 148, 255);
-                SDL_RenderFillRect(renderer, &dot);
+        }
+        /* Crisp floating soldier-count tags paired with repelled NATO unit banners */
+        {
+            BannerLayout banners[SCENE_MAX_BANNERS];
+            int bn = scene_compute_banner_layout(world, world_camera->scale, banners, SCENE_MAX_BANNERS);
+            for (int bi = 0; bi < bn; ++bi) {
+                const BannerLayout *bl = &banners[bi];
+                MobId m = bl->mob_id;
+                if (m == MOB_NONE) continue;
+                int bsx = (int)world_to_screen_x(world_camera, bl->bx);
+                int bsy = (int)world_to_screen_y(world_camera, bl->by);
+                if (bsx < 10 || bsx > win_w - 40 || bsy < UI_TOP_H + 10 || bsy > win_h - UI_BOT_H - 14) continue;
+                int is_sel = mobsel_has(&sel, m);
+                int is_hov = (hovered_mob == m);
+                int has_ord = wego_mode && (bl->faction == active_fac) && mob_has_wego_order(world, m);
+                int plate_hw = (int)(13.0f * world_camera->scale);
+                int plate_hh = (int)(7.0f * world_camera->scale);
+                if (is_sel || is_hov) {
+                    SDL_Rect hi = {bsx - plate_hw - 3, bsy - plate_hh - 3,
+                                   plate_hw * 2 + 6, plate_hh * 2 + 8};
+                    SDL_SetRenderDrawColor(renderer, 255, 226, 98, is_sel ? 245 : 155);
+                    SDL_RenderDrawRect(renderer, &hi);
+                }
+                char cnt_s[16];
+                snprintf(cnt_s, sizeof(cnt_s), "%d", bl->alive_n);
+                int tw = glyphatlas_measure_text(atlas_sm, cnt_s);
+                int px = bsx + plate_hw + 3;
+                int py = bsy - atlas_sm->glyph_height / 2;
+                SDL_Rect tag = {px - 3, py - 1, tw + 6 + (has_ord ? 7 : 0), atlas_sm->glyph_height + 2};
+                SDL_SetRenderDrawColor(renderer, 16, 20, 30, 210);
+                SDL_RenderFillRect(renderer, &tag);
+                if (is_sel)             SDL_SetRenderDrawColor(renderer, 255, 224, 96, 240);
+                else if (bl->faction == 2) SDL_SetRenderDrawColor(renderer, 215, 78, 76, 195);
+                else                    SDL_SetRenderDrawColor(renderer, 74, 148, 240, 195);
+                SDL_RenderDrawRect(renderer, &tag);
+                render_text_ui(renderer, atlas_sm, cnt_s, px, py, 238, 244, 255);
+                if (has_ord) {
+                    SDL_Rect dot = {px + tw + 2, py + atlas_sm->glyph_height / 2 - 2, 4, 4};
+                    SDL_SetRenderDrawColor(renderer, 96, 232, 148, 255);
+                    SDL_RenderFillRect(renderer, &dot);
+                }
             }
         }
 
-        /* Compact turn-ETA badges (e.g. 2.3t) for visible queued WEGO ghost orders */
+        /* Compact turn-ETA badges (e.g. 2.3t) for selected/hovered queued WEGO orders (or all while peeking) */
         if (wego_mode) {
             int wph_eta = world_wego_phase(world);
-            if (wph_eta == WEGO_PLAN_BLUE || wph_eta == WEGO_PLAN_RED) {
+            if (wph_eta == WEGO_PLAN_BLUE || wph_eta == WEGO_PLAN_RED ||
+                (wph_eta == WEGO_RESOLVE && peek_orders)) {
                 int oc = world_wego_order_count(world);
                 for (int k = 0; k < oc; ++k) {
                     WegoOrder o;
                     if (!world_wego_order_info(world, k, &o) || !o.active) continue;
                     if (wph_eta == WEGO_PLAN_BLUE && o.faction != 1) continue;
                     if (wph_eta == WEGO_PLAN_RED && o.faction != 2) continue;
+                    int is_focus = (wph_eta == WEGO_RESOLVE && peek_orders) ||
+                                   (o.mob_id != MOB_NONE && (mobsel_has(&sel, o.mob_id) || hovered_mob == o.mob_id));
+                    if (!is_focus) continue;
                     float ox = 0.0f, oy = 0.0f;
                     int has_o = 0;
                     if (o.mob_id != MOB_NONE) {
@@ -2925,17 +3026,93 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* Phase 4: Command Overlay active badge (top-left below Top Bar) */
+        /* Phase V4: Ancient-Era Geometric General Portraits (Top-Left Blue, Top-Right Red below Top Bar) */
+        int portrait_left_edge = 12;
+        if (world_combat_enabled(world) && win_h >= 420 && win_w >= 640) {
+            int psize = (win_w >= 1100 && win_h >= 650) ? 84 : 70;
+            int py = UI_TOP_H + 10;
+            int bx = 12;
+            int rx = win_w - 12 - psize;
+            portrait_left_edge = bx + psize + 10;
+
+            PortraitArchetype b_arch = portrait_archetype_for_style(wego_blue_gen.style, 1);
+            PortraitArchetype r_arch = portrait_archetype_for_style(wego_red_gen.style,  2);
+            PortraitMood b_mood = portrait_eval_mood(world, 1, &blue_mood_tr, frame_second);
+            PortraitMood r_mood = portrait_eval_mood(world, 2, &red_mood_tr,  frame_second);
+
+            render_portrait_sdl(renderer, disc_tex, (float)bx, (float)py, (float)psize, (float)psize,
+                                1, b_arch, b_mood, blue_mood_tr.pulse_phase);
+            render_portrait_sdl(renderer, disc_tex, (float)rx, (float)py, (float)psize, (float)psize,
+                                2, r_arch, r_mood, red_mood_tr.pulse_phase);
+
+            /* Compact dark nameplate / mood strip under each portrait */
+            const char *b_lbl = (b_mood == PORTRAIT_MOOD_ALARMED) ? "ALARMED"
+                              : (b_mood == PORTRAIT_MOOD_TRIUMPH) ? "TRIUMPH"
+                              : (b_arch == PORTRAIT_ARCH_BASTION ? "BASTION"
+                                 : (b_arch == PORTRAIT_ARCH_WARLORD ? "WARLORD" : "STRATEGIST"));
+            const char *r_lbl = (r_mood == PORTRAIT_MOOD_ALARMED) ? "ALARMED"
+                              : (r_mood == PORTRAIT_MOOD_TRIUMPH) ? "TRIUMPH"
+                              : (r_arch == PORTRAIT_ARCH_BASTION ? "BASTION"
+                                 : (r_arch == PORTRAIT_ARCH_STRATEGIST ? "STRATEGIST" : "WARLORD"));
+
+            SDL_Rect bplate = { bx, py + psize + 2, psize, 18 };
+            SDL_Rect rplate = { rx, py + psize + 2, psize, 18 };
+            SDL_SetRenderDrawColor(renderer, 16, 22, 34, 228);
+            SDL_RenderFillRect(renderer, &bplate);
+            SDL_SetRenderDrawColor(renderer,
+                                   b_mood == PORTRAIT_MOOD_ALARMED ? 236 : (b_mood == PORTRAIT_MOOD_TRIUMPH ? 96 : 61),
+                                   b_mood == PORTRAIT_MOOD_ALARMED ? 68  : (b_mood == PORTRAIT_MOOD_TRIUMPH ? 165 : 90),
+                                   b_mood == PORTRAIT_MOOD_ALARMED ? 68  : (b_mood == PORTRAIT_MOOD_TRIUMPH ? 250 : 128), 235);
+            SDL_RenderDrawRect(renderer, &bplate);
+            int btw = glyphatlas_measure_text(atlas_sm, b_lbl);
+            render_text_ui(renderer, atlas_sm, b_lbl,
+                           bplate.x + (bplate.w - btw) / 2,
+                           bplate.y + (bplate.h - atlas_sm->glyph_height) / 2,
+                           b_mood == PORTRAIT_MOOD_ALARMED ? 252 : (b_mood == PORTRAIT_MOOD_TRIUMPH ? 148 : 196),
+                           b_mood == PORTRAIT_MOOD_ALARMED ? 124 : (b_mood == PORTRAIT_MOOD_TRIUMPH ? 208 : 216),
+                           b_mood == PORTRAIT_MOOD_ALARMED ? 124 : (b_mood == PORTRAIT_MOOD_TRIUMPH ? 255 : 244));
+
+            SDL_SetRenderDrawColor(renderer, 30, 16, 20, 228);
+            SDL_RenderFillRect(renderer, &rplate);
+            SDL_SetRenderDrawColor(renderer,
+                                   r_mood == PORTRAIT_MOOD_ALARMED ? 239 : (r_mood == PORTRAIT_MOOD_TRIUMPH ? 248 : 127),
+                                   r_mood == PORTRAIT_MOOD_ALARMED ? 68  : (r_mood == PORTRAIT_MOOD_TRIUMPH ? 113 : 29),
+                                   r_mood == PORTRAIT_MOOD_ALARMED ? 68  : (r_mood == PORTRAIT_MOOD_TRIUMPH ? 113 : 29), 235);
+            SDL_RenderDrawRect(renderer, &rplate);
+            int rtw = glyphatlas_measure_text(atlas_sm, r_lbl);
+            render_text_ui(renderer, atlas_sm, r_lbl,
+                           rplate.x + (rplate.w - rtw) / 2,
+                           rplate.y + (rplate.h - atlas_sm->glyph_height) / 2,
+                           r_mood == PORTRAIT_MOOD_ALARMED ? 255 : (r_mood == PORTRAIT_MOOD_TRIUMPH ? 253 : 240),
+                           r_mood == PORTRAIT_MOOD_ALARMED ? 128 : (r_mood == PORTRAIT_MOOD_TRIUMPH ? 186 : 178),
+                           r_mood == PORTRAIT_MOOD_ALARMED ? 128 : (r_mood == PORTRAIT_MOOD_TRIUMPH ? 132 : 174));
+        }
+
+        /* Phase 4: Command Overlay active badge (cleanly to the right of Blue portrait) */
+        int badge_y = UI_TOP_H + 10;
         if (show_cmd_overlay) {
             const char *clbl = "COMMAND OVERLAY [G]";
             int cw = glyphatlas_measure_text(atlas_sm, clbl);
-            SDL_Rect crc = {12, UI_TOP_H + 8, cw + 16, 24};
+            SDL_Rect crc = {portrait_left_edge, badge_y, cw + 16, 24};
             SDL_SetRenderDrawColor(renderer, 18, 24, 38, 225);
             SDL_RenderFillRect(renderer, &crc);
             SDL_SetRenderDrawColor(renderer, 250, 214, 88, 230);
             SDL_RenderDrawRect(renderer, &crc);
             render_text_ui(renderer, atlas_sm, clbl, crc.x + 8, crc.y + (crc.h - atlas_sm->glyph_height) / 2,
                            252, 224, 112);
+            badge_y += 28;
+        }
+        /* Phase V1: Subtle indicator while holding Alt/Tab to peek orders during WEGO_RESOLVE */
+        if (wego_mode && wph_ui == WEGO_RESOLVE && peek_orders) {
+            const char *plbl = "ORDERS PEEK [Alt/Tab]";
+            int pw = glyphatlas_measure_text(atlas_sm, plbl);
+            SDL_Rect prc = {portrait_left_edge, badge_y, pw + 16, 22};
+            SDL_SetRenderDrawColor(renderer, 16, 24, 36, 215);
+            SDL_RenderFillRect(renderer, &prc);
+            SDL_SetRenderDrawColor(renderer, 108, 186, 248, 225);
+            SDL_RenderDrawRect(renderer, &prc);
+            render_text_ui(renderer, atlas_sm, plbl, prc.x + 8, prc.y + (prc.h - atlas_sm->glyph_height) / 2,
+                           176, 224, 255);
         }
 
         /* Phase 4: Non-blocking Turn-End Summary Toast (top-center below Top Bar) */

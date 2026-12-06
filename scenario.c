@@ -435,7 +435,7 @@ static void build_war_shukai(World *w, Scenario *sc, uint32_t seed) {
     /* 2. Red Northern Hilltop Archers (symmetric twin ridge) */
     MobParams r_arch_p = r_inf_p;
     r_arch_p.v0 = 1.55f * S;
-    r_arch_p.colour = 0xF59E0Bu;
+    r_arch_p.colour = 0xA83C2Eu;
     MobId r_arch = mob_create(w, r_arch_p);
     mob_spawn_rect(w, r_arch, (size_t)arch_n, region_rect(500.0f, 75.0f, 105.0f, 75.0f), seed + 43u);
     mob_assign_masses(w, r_arch, 70.0f, 80.0f);
@@ -737,10 +737,10 @@ static void build_war_ridge_assault(World *w, Scenario *sc, uint32_t seed) {
     spawn_war_unit(w, 2, UNIT_INFANTRY, r_res, S, 0xE76F51u, seed + 37u,
                    vec2(605.0f, 300.0f), 3.14159265f, FORM_LINE, 14.0f, 0, 0.78f,
                    DRILL_ROTATE_RANKS, AI_RESERVE, vec2(700.0f, 300.0f), 0);
-    spawn_war_unit(w, 2, UNIT_ARCHER, r_arc1, S, 0xF59E0Bu, seed + 43u,
+    spawn_war_unit(w, 2, UNIT_ARCHER, r_arc1, S, 0xA83C2Eu, seed + 43u,
                    vec2(550.0f, 155.0f), 2.95f, FORM_SKIRMISH, 14.0f, 3, 0.72f,
                    DRILL_SKIRMISH, AI_NONE, vec2(700.0f, 160.0f), 0);
-    spawn_war_unit(w, 2, UNIT_ARCHER, r_arc2, S, 0xF59E0Bu, seed + 47u,
+    spawn_war_unit(w, 2, UNIT_ARCHER, r_arc2, S, 0xA83C2Eu, seed + 47u,
                    vec2(550.0f, 445.0f), -2.95f, FORM_SKIRMISH, 14.0f, 3, 0.72f,
                    DRILL_SKIRMISH, AI_NONE, vec2(700.0f, 440.0f), 0);
     spawn_king_and_guard(w, 2, r_guard, S, 0x991B1Bu, 0xD1495Bu,
@@ -838,10 +838,10 @@ static void build_war_choke_pass(World *w, Scenario *sc, uint32_t seed) {
     spawn_war_unit(w, 2, UNIT_INFANTRY, r_res, S, 0xEA580Cu, seed + 41u,
                    vec2(632.0f, 300.0f), 3.14159265f, FORM_LINE, 14.0f, 0, 0.78f,
                    DRILL_ROTATE_RANKS, AI_RESERVE, vec2(700.0f, 300.0f), 0);
-    spawn_war_unit(w, 2, UNIT_ARCHER, r_arc1, S, 0xF59E0Bu, seed + 43u,
+    spawn_war_unit(w, 2, UNIT_ARCHER, r_arc1, S, 0xA83C2Eu, seed + 43u,
                    vec2(565.0f, 188.0f), 2.75f, FORM_SKIRMISH, 14.0f, 3, 0.72f,
                    DRILL_SKIRMISH, AI_NONE, vec2(700.0f, 190.0f), 0);
-    spawn_war_unit(w, 2, UNIT_ARCHER, r_arc2, S, 0xF59E0Bu, seed + 47u,
+    spawn_war_unit(w, 2, UNIT_ARCHER, r_arc2, S, 0xA83C2Eu, seed + 47u,
                    vec2(535.0f, 445.0f), -2.75f, FORM_SKIRMISH, 14.0f, 3, 0.72f,
                    DRILL_SKIRMISH, AI_NONE, vec2(700.0f, 445.0f), 0);
     spawn_king_and_guard(w, 2, r_guard, S, 0x991B1Bu, 0xD1495Bu,
@@ -931,7 +931,7 @@ static void build_war_hammer_anvil(World *w, Scenario *sc, uint32_t seed) {
     spawn_war_unit(w, 2, UNIT_INFANTRY, r_res, S, 0xE76F51u, seed + 41u,
                    vec2(555.0f, 130.0f), 3.14159265f, FORM_LINE, 14.0f, 0, 0.78f,
                    DRILL_ROTATE_RANKS, AI_RESERVE, vec2(700.0f, 135.0f), 0);
-    spawn_war_unit(w, 2, UNIT_ARCHER, r_arc, S, 0xF59E0Bu, seed + 47u,
+    spawn_war_unit(w, 2, UNIT_ARCHER, r_arc, S, 0xA83C2Eu, seed + 47u,
                    vec2(605.0f, 300.0f), 3.14159265f, FORM_SKIRMISH, 16.0f, 4, 0.72f,
                    DRILL_SKIRMISH, AI_NONE, vec2(700.0f, 300.0f), 0);
     spawn_king_and_guard(w, 2, r_guard, S, 0x991B1Bu, 0xD1495Bu,

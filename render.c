@@ -309,22 +309,29 @@ static void sdl_blit_rgb(void *v, const uint8_t *rgb, int w, int h) {
     SDL_RenderDrawRectF(c->renderer, &dst);
 }
 
-static void sdl_disk(void *v, float x, float y, float r, uint8_t R, uint8_t G, uint8_t B) {
+static void sdl_disk_a(void *v, float x, float y, float r,
+                       uint8_t R, uint8_t G, uint8_t B, uint8_t A) {
     SdlDrawCtx *c = (SdlDrawCtx *)v;
-    if (!c->disc || r <= 0.05f) return;
+    if (!c->disc || r <= 0.05f || A == 0) return;
     float sx = sdl_sx(c->camera, x);
     float sy = sdl_sy(c->camera, y);
     float sr = r * c->camera->scale;
     if (sx + sr < 0.0f || sx - sr > (float)c->camera->view_w ||
         sy + sr < 0.0f || sy - sr > (float)c->camera->view_h) return;
     SDL_SetTextureColorMod(c->disc, R, G, B);
+    SDL_SetTextureAlphaMod(c->disc, A);
     SDL_FRect dst = { sx - sr, sy - sr, sr * 2.0f, sr * 2.0f };
     SDL_RenderCopyF(c->renderer, c->disc, NULL, &dst);
 }
 
-static void sdl_thick_line(void *v, float x0, float y0, float x1, float y1, float thick,
-                           uint8_t R, uint8_t G, uint8_t B) {
+static void sdl_disk(void *v, float x, float y, float r, uint8_t R, uint8_t G, uint8_t B) {
+    sdl_disk_a(v, x, y, r, R, G, B, 255);
+}
+
+static void sdl_thick_line_a(void *v, float x0, float y0, float x1, float y1, float thick,
+                             uint8_t R, uint8_t G, uint8_t B, uint8_t A) {
     SdlDrawCtx *c = (SdlDrawCtx *)v;
+    if (A == 0) return;
     float sx0 = sdl_sx(c->camera, x0);
     float sy0 = sdl_sy(c->camera, y0);
     float sx1 = sdl_sx(c->camera, x1);
@@ -336,7 +343,7 @@ static void sdl_thick_line(void *v, float x0, float y0, float x1, float y1, floa
     float half = fmaxf(0.5f, 0.5f * thick * c->camera->scale);
     float px = -dy / len * half;
     float py =  dx / len * half;
-    SDL_Color col = { R, G, B, 255 };
+    SDL_Color col = { R, G, B, A };
     SDL_Vertex verts[4] = {
         { { sx0 - px, sy0 - py }, col, { 0, 0 } },
         { { sx0 + px, sy0 + py }, col, { 0, 0 } },
@@ -347,9 +354,14 @@ static void sdl_thick_line(void *v, float x0, float y0, float x1, float y1, floa
     SDL_RenderGeometry(c->renderer, NULL, verts, 4, idxs, 6);
 }
 
-static void sdl_ring_arc(void *v, float x, float y, float rad, float frac, float thick,
-                         uint8_t R, uint8_t G, uint8_t B) {
-    if (frac <= 0.0f) return;
+static void sdl_thick_line(void *v, float x0, float y0, float x1, float y1, float thick,
+                           uint8_t R, uint8_t G, uint8_t B) {
+    sdl_thick_line_a(v, x0, y0, x1, y1, thick, R, G, B, 255);
+}
+
+static void sdl_ring_arc_a(void *v, float x, float y, float rad, float frac, float thick,
+                           uint8_t R, uint8_t G, uint8_t B, uint8_t A) {
+    if (frac <= 0.0f || A == 0) return;
     if (frac > 1.0f) frac = 1.0f;
     int segs = (int)(frac * 28.0f);
     if (segs < 4) segs = 4;
@@ -361,23 +373,182 @@ static void sdl_ring_arc(void *v, float x, float y, float rad, float frac, float
         float ang = a0 + da * (float)i;
         float nx = x + cosf(ang) * rad;
         float ny = y + sinf(ang) * rad;
-        sdl_thick_line(v, px, py, nx, ny, thick, R, G, B);
+        sdl_thick_line_a(v, px, py, nx, ny, thick, R, G, B, A);
         px = nx;
         py = ny;
     }
 }
 
+static void sdl_ring_arc(void *v, float x, float y, float rad, float frac, float thick,
+                         uint8_t R, uint8_t G, uint8_t B) {
+    sdl_ring_arc_a(v, x, y, rad, frac, thick, R, G, B, 255);
+}
+
+static void sdl_poly_a(void *v, const float *xs, const float *ys, int n,
+                       uint8_t R, uint8_t G, uint8_t B, uint8_t A) {
+    SdlDrawCtx *c = (SdlDrawCtx *)v;
+    if (!xs || !ys || n < 3 || n > 16 || A == 0) return;
+    SDL_Color col = { R, G, B, A };
+    SDL_Vertex verts[16];
+    int idxs[48];
+    for (int i = 0; i < n; ++i) {
+        verts[i].position.x = sdl_sx(c->camera, xs[i]);
+        verts[i].position.y = sdl_sy(c->camera, ys[i]);
+        verts[i].color = col;
+        verts[i].tex_coord.x = 0.0f;
+        verts[i].tex_coord.y = 0.0f;
+    }
+    int ni = 0;
+    for (int i = 1; i + 1 < n; ++i) {
+        idxs[ni++] = 0;
+        idxs[ni++] = i;
+        idxs[ni++] = i + 1;
+    }
+    SDL_RenderGeometry(c->renderer, NULL, verts, n, idxs, ni);
+}
+
 void render_ring_sdl(SDL_Renderer *renderer, const Camera *camera, float x, float y,
                      float rad, float thick, uint8_t r, uint8_t g, uint8_t b) {
     SdlDrawCtx ctx = { renderer, camera, NULL, NULL };
-    sdl_ring_arc(&ctx, x, y, rad, 1.0f, thick, r, g, b);
+    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+    sdl_ring_arc_a(&ctx, x, y, rad, 1.0f, thick, r, g, b, 255);
+}
+
+void render_dashed_ring_sdl(SDL_Renderer *renderer, const Camera *camera, float x, float y,
+                            float rad, float thick, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    if (!renderer || !camera || rad <= 0.5f || a == 0) return;
+    SdlDrawCtx ctx = { renderer, camera, NULL, NULL };
+    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+    float circ = 6.2831853f * rad;
+    int dashes = (int)(circ / 14.0f);
+    if (dashes < 14) dashes = 14;
+    if (dashes > 48) dashes = 48;
+    float step = 6.2831853f / (float)dashes;
+    float dash_span = step * 0.56f;
+    for (int i = 0; i < dashes; ++i) {
+        float a0 = (float)i * step;
+        float a1 = a0 + dash_span;
+        float x0 = x + cosf(a0) * rad;
+        float y0 = y + sinf(a0) * rad;
+        float x1 = x + cosf(a1) * rad;
+        float y1 = y + sinf(a1) * rad;
+        sdl_thick_line_a(&ctx, x0, y0, x1, y1, thick, r, g, b, a);
+    }
+}
+
+void render_world_sdl_ex(SDL_Renderer *renderer, const Camera *camera, SDL_Texture *disc,
+                         SDL_Texture **bg_tex, World *world, const Scenario *scenario,
+                         int colour_mode, const SceneUiState *ui) {
+    SdlDrawCtx ctx = { renderer, camera, disc, bg_tex };
+    DrawOps ops = {
+        &ctx,
+        sdl_fill_bg,
+        sdl_blit_rgb,
+        sdl_disk,
+        sdl_thick_line,
+        sdl_ring_arc,
+        sdl_disk_a,
+        sdl_thick_line_a,
+        sdl_ring_arc_a,
+        sdl_poly_a
+    };
+    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+    scene_draw_world_ex(&ops, world, scenario, colour_mode, ui);
+    if (disc) {
+        SDL_SetTextureColorMod(disc, 255, 255, 255);
+        SDL_SetTextureAlphaMod(disc, 255);
+    }
 }
 
 void render_world_sdl(SDL_Renderer *renderer, const Camera *camera, SDL_Texture *disc,
                       SDL_Texture **bg_tex, World *world, const Scenario *scenario,
                       int colour_mode) {
-    SdlDrawCtx ctx = { renderer, camera, disc, bg_tex };
-    DrawOps ops = { &ctx, sdl_fill_bg, sdl_blit_rgb, sdl_disk, sdl_thick_line, sdl_ring_arc };
-    scene_draw_world(&ops, world, scenario, colour_mode);
-    if (disc) SDL_SetTextureColorMod(disc, 255, 255, 255);
+    render_world_sdl_ex(renderer, camera, disc, bg_tex, world, scenario, colour_mode, NULL);
+}
+
+/* ==================== Phase V4: SDL2 Geometric General Portrait Backend ==================== */
+typedef struct {
+    SDL_Renderer *renderer;
+    SDL_Texture *disc;
+} SdlPortraitCtx;
+
+static void sdl_pt_fill_poly(void *v, const float *xs, const float *ys, int n,
+                             uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    SdlPortraitCtx *c = (SdlPortraitCtx *)v;
+    if (!xs || !ys || n < 3 || n > 16 || a == 0) return;
+    SDL_Color col = { r, g, b, a };
+    SDL_Vertex verts[16];
+    int idxs[48];
+    for (int i = 0; i < n; ++i) {
+        verts[i].position.x = xs[i];
+        verts[i].position.y = ys[i];
+        verts[i].color = col;
+        verts[i].tex_coord.x = 0.0f;
+        verts[i].tex_coord.y = 0.0f;
+    }
+    int ni = 0;
+    for (int i = 1; i + 1 < n; ++i) {
+        idxs[ni++] = 0;
+        idxs[ni++] = i;
+        idxs[ni++] = i + 1;
+    }
+    SDL_RenderGeometry(c->renderer, NULL, verts, n, idxs, ni);
+}
+
+static void sdl_pt_fill_rect(void *v, float x, float y, float w, float h,
+                             uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    SdlPortraitCtx *c = (SdlPortraitCtx *)v;
+    if (w <= 0.0f || h <= 0.0f || a == 0) return;
+    SDL_SetRenderDrawColor(c->renderer, r, g, b, a);
+    SDL_FRect rc = { x, y, w, h };
+    SDL_RenderFillRectF(c->renderer, &rc);
+}
+
+static void sdl_pt_stroke_rect(void *v, float x, float y, float w, float h, float thick,
+                               uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    if (w <= 0.0f || h <= 0.0f || thick <= 0.0f || a == 0) return;
+    float t = thick;
+    sdl_pt_fill_rect(v, x, y, w, t, r, g, b, a);
+    sdl_pt_fill_rect(v, x, y + h - t, w, t, r, g, b, a);
+    sdl_pt_fill_rect(v, x, y + t, t, fmaxf(0.0f, h - 2.0f * t), r, g, b, a);
+    sdl_pt_fill_rect(v, x + w - t, y + t, t, fmaxf(0.0f, h - 2.0f * t), r, g, b, a);
+}
+
+static void sdl_pt_fill_circle(void *v, float cx, float cy, float rad,
+                               uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    SdlPortraitCtx *c = (SdlPortraitCtx *)v;
+    if (rad <= 0.1f || a == 0) return;
+    if (c->disc) {
+        SDL_SetTextureColorMod(c->disc, r, g, b);
+        SDL_SetTextureAlphaMod(c->disc, a);
+        SDL_FRect dst = { cx - rad, cy - rad, rad * 2.0f, rad * 2.0f };
+        SDL_RenderCopyF(c->renderer, c->disc, NULL, &dst);
+        SDL_SetTextureColorMod(c->disc, 255, 255, 255);
+        SDL_SetTextureAlphaMod(c->disc, 255);
+    } else {
+        float xs[12], ys[12];
+        for (int i = 0; i < 12; ++i) {
+            float ang = (float)i * (6.2831853f / 12.0f);
+            xs[i] = cx + cosf(ang) * rad;
+            ys[i] = cy + sinf(ang) * rad;
+        }
+        sdl_pt_fill_poly(v, xs, ys, 12, r, g, b, a);
+    }
+}
+
+void render_portrait_sdl(SDL_Renderer *renderer, SDL_Texture *disc,
+                         float x, float y, float w, float h,
+                         uint8_t faction, PortraitArchetype archetype,
+                         PortraitMood mood, float pulse_t) {
+    if (!renderer) return;
+    SdlPortraitCtx pctx = { renderer, disc };
+    PortraitDrawOps pops = {
+        &pctx,
+        sdl_pt_fill_poly,
+        sdl_pt_fill_rect,
+        sdl_pt_stroke_rect,
+        sdl_pt_fill_circle
+    };
+    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+    portrait_draw_general(&pops, x, y, w, h, faction, archetype, mood, pulse_t);
 }

@@ -218,7 +218,139 @@ static const uint8_t *compose_deploy_rgb(World *world, int w, int h,
     return d_buf;
 }
 
+static inline void op_disk_a(const DrawOps *ops, float x, float y, float r,
+                             uint8_t R, uint8_t G, uint8_t B, uint8_t A) {
+    if (A == 0) return;
+    if (ops->disk_a) ops->disk_a(ops->ctx, x, y, r, R, G, B, A);
+    else if (ops->disk && A >= 96) ops->disk(ops->ctx, x, y, r, R, G, B);
+}
+
+static inline void op_line_a(const DrawOps *ops, float x0, float y0, float x1, float y1,
+                             float thick, uint8_t R, uint8_t G, uint8_t B, uint8_t A) {
+    if (A == 0) return;
+    if (ops->thick_line_a) ops->thick_line_a(ops->ctx, x0, y0, x1, y1, thick, R, G, B, A);
+    else if (ops->thick_line && A >= 96) ops->thick_line(ops->ctx, x0, y0, x1, y1, thick, R, G, B);
+}
+
+static inline void op_ring_a(const DrawOps *ops, float x, float y, float rad, float frac,
+                             float thick, uint8_t R, uint8_t G, uint8_t B, uint8_t A) {
+    if (A == 0 || frac <= 0.0f) return;
+    if (ops->ring_arc_a) ops->ring_arc_a(ops->ctx, x, y, rad, frac, thick, R, G, B, A);
+    else if (ops->ring_arc && A >= 96) ops->ring_arc(ops->ctx, x, y, rad, frac, thick, R, G, B);
+}
+
+static inline void op_poly_a(const DrawOps *ops, const float *xs, const float *ys, int n,
+                             uint8_t R, uint8_t G, uint8_t B, uint8_t A) {
+    if (A == 0 || n < 3) return;
+    if (ops->poly_a) ops->poly_a(ops->ctx, xs, ys, n, R, G, B, A);
+}
+
+static void draw_arc_a(const DrawOps *ops, float cx, float cy, float rad,
+                       float a0, float a1, int segs, float thick,
+                       uint8_t R, uint8_t G, uint8_t B, uint8_t A) {
+    if (segs < 1 || A == 0) return;
+    float da = (a1 - a0) / (float)segs;
+    float px = cx + cosf(a0) * rad;
+    float py = cy + sinf(a0) * rad;
+    for (int s = 1; s <= segs; ++s) {
+        float ang = a0 + da * (float)s;
+        float nx = cx + cosf(ang) * rad;
+        float ny = cy + sinf(ang) * rad;
+        op_line_a(ops, px, py, nx, ny, thick, R, G, B, A);
+        px = nx;
+        py = ny;
+    }
+}
+
+int scene_compute_banner_layout(const World *world, float view_scale,
+                                BannerLayout *out, int max_out) {
+    if (!world || !out || max_out <= 0 || !world_combat_enabled(world)) return 0;
+    int bn = world_mob_banner_count(world);
+    if (bn > max_out) bn = max_out;
+    int n = 0;
+    for (int b = 0; b < bn; ++b) {
+        float cx = 0.0f, cy = 0.0f;
+        uint8_t fac = 0, ut = 0;
+        int alive_n = 0, init_n = 1;
+        if (!world_mob_banner_info(world, b, &cx, &cy, &fac, &ut, &alive_n, &init_n)) continue;
+        BannerLayout *bl = &out[n++];
+        bl->mob_id = world_mob_banner_id(world, b);
+        bl->cx = cx;
+        bl->cy = cy;
+        bl->wx = cx;
+        bl->wy = cy - 16.0f;
+        bl->bx = bl->wx;
+        bl->by = bl->wy;
+        bl->faction = fac;
+        bl->unit_type = ut;
+        bl->alive_n = alive_n;
+        bl->initial_n = init_n;
+    }
+    if (n <= 1) return n;
+
+    /* Lightweight screen-space repulsion (3 relaxation passes) so stacked melee icons separate */
+    float sc = (view_scale > 0.25f) ? view_scale : 1.0f;
+    float sc_clamped = fminf(1.45f, fmaxf(0.75f, sc));
+    float min_w = 34.0f / sc_clamped;
+    float min_h = 22.0f / sc_clamped;
+    float max_disp = 34.0f / sc_clamped;
+
+    for (int pass = 0; pass < 3; ++pass) {
+        for (int i = 0; i < n; ++i) {
+            for (int j = i + 1; j < n; ++j) {
+                float dx = out[j].bx - out[i].bx;
+                float dy = out[j].by - out[i].by;
+                float adx = fabsf(dx);
+                float ady = fabsf(dy);
+                if (adx < min_w && ady < min_h) {
+                    float ox = min_w - adx;
+                    float oy = min_h - ady;
+                    float sx = 0.0f, sy = 0.0f;
+                    if (adx < 0.05f && ady < 0.05f) {
+                        /* Deterministic tie-break: separate opposing factions horizontally, same vertically */
+                        if (out[i].faction != out[j].faction) {
+                            sx = (out[j].faction > out[i].faction) ? 1.0f : -1.0f;
+                        } else {
+                            sy = ((i + j) & 1) ? 1.0f : -1.0f;
+                        }
+                    } else if (ox * min_h < oy * min_w) {
+                        sx = (dx >= 0.0f) ? 1.0f : -1.0f;
+                    } else {
+                        sy = (dy >= 0.0f) ? 1.0f : -1.0f;
+                    }
+                    float push_x = sx * ox * 0.54f;
+                    float push_y = sy * oy * 0.54f;
+                    out[i].bx -= push_x;
+                    out[i].by -= push_y;
+                    out[j].bx += push_x;
+                    out[j].by += push_y;
+                }
+            }
+        }
+        for (int i = 0; i < n; ++i) {
+            float ddx = out[i].bx - out[i].wx;
+            float ddy = out[i].by - out[i].wy;
+            float d = sqrtf(ddx * ddx + ddy * ddy);
+            if (d > max_disp && d > 1e-4f) {
+                float k = max_disp / d;
+                out[i].bx = out[i].wx + ddx * k;
+                out[i].by = out[i].wy + ddy * k;
+            }
+            if (out[i].bx < 24.0f) out[i].bx = 24.0f;
+            if (out[i].bx > (float)WIN_WIDTH - 24.0f) out[i].bx = (float)WIN_WIDTH - 24.0f;
+            if (out[i].by < 22.0f) out[i].by = 22.0f;
+            if (out[i].by > (float)WIN_HEIGHT - 22.0f) out[i].by = (float)WIN_HEIGHT - 22.0f;
+        }
+    }
+    return n;
+}
+
 void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario, int colour_mode) {
+    scene_draw_world_ex(ops, world, scenario, colour_mode, NULL);
+}
+
+void scene_draw_world_ex(const DrawOps *ops, World *world, const Scenario *scenario,
+                         int colour_mode, const SceneUiState *ui) {
     if (!ops || !world) return;
     int w = WIN_WIDTH;
     int h = WIN_HEIGHT;
@@ -277,6 +409,8 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
     int is_lanes = scenario && strcmp(scenario_name(scenario), "evac_lanes") == 0;
     int is_smoke = scenario && strcmp(scenario_name(scenario), "evac_smoke") == 0;
     int is_combat = world_combat_enabled(world);
+    float S_px = world_px_per_meter(world);
+    if (S_px < 0.1f) S_px = 10.0f;
 
     /* 5. Social group tethers */
     if (evac && swarm->count <= 512) {
@@ -296,14 +430,64 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
         }
     }
 
-    /* 6. Dead soldiers softly blended underneath live fighters */
+    /* 6. Dying & fallen soldiers softly blended underneath live fighters (Phase V3 hit-flash + knockback slide/fade) */
     if (is_combat) {
         for (size_t i = 0; i < swarm->count; ++i) {
             if (swarm->state[i] != AGENT_DEAD) continue;
-            uint8_t dr = (swarm->faction[i] == 1) ? 148 : 164;
-            uint8_t dg = 148;
-            uint8_t db = (swarm->faction[i] == 1) ? 156 : 136;
-            ops->disk(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] * 0.62f, dr, dg, db);
+            float rad = swarm->r[i];
+            uint8_t dr = (swarm->faction[i] == 1) ? 132 : 148;
+            uint8_t dg = 132;
+            uint8_t db = (swarm->faction[i] == 1) ? 142 : 124;
+            float rem = swarm->death_anim_t[i];
+            float th = swarm->render_facing[i];
+            float ct = cosf(th), st = sinf(th);
+
+            if (rem > 0.0f) {
+                /* Active death transition: 0.10s hit-flash + 0.25s knockback slide/fade into corpse */
+                float elapsed = fmaxf(0.0f, 0.35f - rem);
+                float u_slide = fminf(1.0f, elapsed / 0.35f);
+                float ease = 1.0f - (1.0f - u_slide) * (1.0f - u_slide);
+                float px = swarm->x[i] + swarm->death_dx[i] * ease;
+                float py = swarm->y[i] + swarm->death_dy[i] * ease;
+                float fade = fminf(1.0f, rem / 0.25f);
+
+                uint8_t fr = (swarm->faction[i] == 1) ? 60 : 208;
+                uint8_t fg = (swarm->faction[i] == 1) ? 112 : 76;
+                uint8_t fb = (swarm->faction[i] == 1) ? 214 : 78;
+                MobId mob = world_agent_mob(world, i);
+                if (mob_alive(world, mob)) mob_rgb(world, mob, &fr, &fg, &fb);
+
+                uint8_t cr = (uint8_t)((float)dr + ((float)fr - (float)dr) * fade);
+                uint8_t cg = (uint8_t)((float)dg + ((float)fg - (float)dg) * fade);
+                uint8_t cb = (uint8_t)((float)db + ((float)fb - (float)db) * fade);
+                uint8_t ca = (uint8_t)(185.0f + 70.0f * fade);
+                float sc = 0.64f + 0.30f * fade;
+
+                op_line_a(ops, px - ct * rad * sc * 0.7f, py - st * rad * sc * 0.7f,
+                          px + ct * rad * sc * 0.7f, py + st * rad * sc * 0.7f,
+                          rad * sc * 1.15f, cr, cg, cb, ca);
+                op_disk_a(ops, px + ct * rad * sc * 0.45f, py + st * rad * sc * 0.45f,
+                          rad * sc * 0.48f, (uint8_t)(cr * 0.72f), (uint8_t)(cg * 0.72f), (uint8_t)(cb * 0.72f), ca);
+
+                if (rem > 0.25f) {
+                    /* Crisp 0.10s hit-flash core + crimson shock ring */
+                    float fl = (rem - 0.25f) / 0.10f;
+                    op_disk_a(ops, px, py, rad * (1.15f + 0.35f * (1.0f - fl)),
+                              255, 248, 224, (uint8_t)(215.0f * fl));
+                    op_ring_a(ops, px, py, rad * (1.25f + 0.65f * (1.0f - fl)), 1.0f, 1.4f,
+                              236, 72, 62, (uint8_t)(170.0f * fl));
+                }
+            } else {
+                /* Settled muted fallen silhouette at final knockback position */
+                float px = swarm->x[i] + swarm->death_dx[i];
+                float py = swarm->y[i] + swarm->death_dy[i];
+                float sc = (swarm->unit_type[i] == UNIT_CAVALRY) ? 0.72f : 0.60f;
+                op_line_a(ops, px - ct * rad * sc * 0.65f, py - st * rad * sc * 0.65f,
+                          px + ct * rad * sc * 0.65f, py + st * rad * sc * 0.65f,
+                          rad * sc * 1.05f, dr, dg, db, 195);
+                op_disk_a(ops, px + ct * rad * sc * 0.42f, py + st * rad * sc * 0.42f,
+                          rad * sc * 0.40f, (uint8_t)(dr * 0.78f), (uint8_t)(dg * 0.78f), (uint8_t)(db * 0.78f), 185);
+            }
         }
     }
 
@@ -312,7 +496,8 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
         if (is_combat && swarm->state[i] == AGENT_DEAD) continue;
         uint8_t r = 43, g = 58, b = 103;
         MobId mob = world_agent_mob(world, i);
-        if (mob_alive(world, mob)) mob_rgb(world, mob, &r, &g, &b);
+        int mob_ok = mob_alive(world, mob);
+        if (mob_ok) mob_rgb(world, mob, &r, &g, &b);
 
         if (colour_mode == 1) {
             float t = world_agent_speed(world, i) / 80.0f;
@@ -367,52 +552,240 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
             }
         }
 
-        float th = swarm->theta[i];
+        /* Phase V2: use damped render_facing for combat agents; keep evac_* using raw theta */
+        float th = is_combat ? swarm->render_facing[i] : swarm->theta[i];
         float ct = cosf(th);
         float st = sinf(th);
+        /* Screen-space y-down basis: forward=(ct, st), right=(-st, ct) */
+        float rx = -st;
+        float ry =  ct;
+        float rad = swarm->r[i];
 
-        /* Subtle 2.5D ground contact shadow */
+        float px = swarm->x[i];
+        float py = swarm->y[i];
+        float sh_step = 0.0f;
+        float atk_t = 0.0f;
+        float jab = 0.0f;
+        float blk_t = 0.0f;
+
         if (is_combat) {
-            ops->disk(ops->ctx, swarm->x[i] + 0.85f, swarm->y[i] + 1.05f,
-                      swarm->r[i] * 0.92f, 118, 122, 106);
+            float speed_ms = world_agent_speed(world, i) / S_px;
+            if (swarm->state[i] == AGENT_ACTIVE && speed_ms > 0.25f) {
+                /* Subtle walking lateral shoulder sway & alternating step */
+                float sway_amp = fminf(1.0f, (speed_ms - 0.25f) / 1.4f);
+                float s_val = sinf(swarm->stride_phase[i]);
+                px += rx * (s_val * rad * 0.14f * sway_amp);
+                py += ry * (s_val * rad * 0.14f * sway_amp);
+                sh_step = s_val * rad * 0.16f * sway_amp;
+            }
+            atk_t = swarm->atk_anim_t[i];
+            if (atk_t > 0.0f) {
+                float u = fminf(1.0f, atk_t / 0.15f);
+                jab = sinf(u * 3.14159265f);
+            }
+            blk_t = swarm->block_anim_t[i];
+
+            /* Subtle 2.5D ground contact shadow */
+            op_disk_a(ops, px + 0.85f, py + 1.05f, rad * 0.96f, 52, 56, 46, 86);
         }
 
-        if (is_combat && swarm->unit_type[i] == UNIT_CAVALRY) {
-            float ext = swarm->r[i] * 0.78f;
-            float mrad = swarm->r[i] * 0.74f;
-            /* Charging dust trail behind fast cavalry */
-            if (swarm->state[i] == AGENT_ACTIVE && world_agent_speed(world, i) > 36.0f) {
-                ops->disk(ops->ctx, swarm->x[i] - ct * swarm->r[i] * 1.9f,
-                          swarm->y[i] - st * swarm->r[i] * 1.9f,
-                          swarm->r[i] * 0.65f, 186, 178, 154);
+        if (!is_combat) {
+            /* Legacy evacuation silhouette (untouched) */
+            float sh = rad * 0.56f;
+            float rad_sh = rad * 0.62f;
+            ops->disk(ops->ctx, px - st * sh, py + ct * sh, rad_sh, r, g, b);
+            ops->disk(ops->ctx, px + st * sh, py - ct * sh, rad_sh, r, g, b);
+        } else if (swarm->unit_type[i] == UNIT_CAVALRY) {
+            /* Phase V3 Cavalry: elongated diamond/oval mount + faction caparison + rider + extended lance */
+            float speed_ms = world_agent_speed(world, i) / S_px;
+            if (swarm->state[i] == AGENT_ACTIVE && speed_ms > 3.2f) {
+                op_disk_a(ops, px - ct * rad * 1.95f, py - st * rad * 1.95f,
+                          rad * 0.68f, 192, 184, 158, 120);
             }
-            /* Warm chestnut/bay mount */
-            uint8_t mr = 104, mg = 68, mb = 44;
-            ops->disk(ops->ctx, swarm->x[i] - ct * ext, swarm->y[i] - st * ext, mrad, mr, mg, mb);
-            ops->disk(ops->ctx, swarm->x[i] + ct * ext, swarm->y[i] + st * ext, mrad * 0.90f, mr, mg, mb);
+            /* Elongated diamond/oval mount body */
+            uint8_t mr = 106, mg = 68, mb = 44;
+            float mxs[6] = {
+                px + ct * rad * 1.48f,
+                px + ct * rad * 0.52f + rx * rad * 0.56f,
+                px - ct * rad * 0.78f + rx * rad * 0.50f,
+                px - ct * rad * 1.38f,
+                px - ct * rad * 0.78f - rx * rad * 0.50f,
+                px + ct * rad * 0.52f - rx * rad * 0.56f
+            };
+            float mys[6] = {
+                py + st * rad * 1.48f,
+                py + st * rad * 0.52f + ry * rad * 0.56f,
+                py - st * rad * 0.78f + ry * rad * 0.50f,
+                py - st * rad * 1.38f,
+                py - st * rad * 0.78f - ry * rad * 0.50f,
+                py + st * rad * 0.52f - ry * rad * 0.56f
+            };
+            if (ops->poly_a) {
+                op_poly_a(ops, mxs, mys, 6, mr, mg, mb, 255);
+                /* Dark horse head/mane accent */
+                op_disk_a(ops, px + ct * rad * 1.28f, py + st * rad * 1.28f,
+                          rad * 0.30f, 72, 44, 28, 255);
+                /* Faction saddle cloth / caparison */
+                float cxs[4] = {
+                    px + ct * rad * 0.45f,
+                    px - ct * rad * 0.08f + rx * rad * 0.54f,
+                    px - ct * rad * 0.62f,
+                    px - ct * rad * 0.08f - rx * rad * 0.54f
+                };
+                float cys[4] = {
+                    py + st * rad * 0.45f,
+                    py - st * rad * 0.08f + ry * rad * 0.54f,
+                    py - st * rad * 0.62f,
+                    py - st * rad * 0.08f - ry * rad * 0.54f
+                };
+                op_poly_a(ops, cxs, cys, 4, r, g, b, 255);
+            } else {
+                float ext = rad * 0.78f;
+                ops->disk(ops->ctx, px - ct * ext, py - st * ext, rad * 0.72f, mr, mg, mb);
+                ops->disk(ops->ctx, px + ct * ext, py + st * ext, rad * 0.66f, mr, mg, mb);
+            }
+            /* Extended right-hand lance + thrust jab + translucent lance wedge */
             if (swarm->state[i] == AGENT_ACTIVE) {
-                ops->thick_line(ops->ctx,
-                                swarm->x[i] + ct * swarm->r[i] * 0.4f,
-                                swarm->y[i] + st * swarm->r[i] * 0.4f,
-                                swarm->x[i] + ct * swarm->r[i] * 2.3f,
-                                swarm->y[i] + st * swarm->r[i] * 2.3f,
-                                1.6f, 242, 236, 206);
+                float lx0 = px + rx * rad * 0.44f + ct * rad * (0.15f + jab * 0.55f);
+                float ly0 = py + ry * rad * 0.44f + st * rad * (0.15f + jab * 0.55f);
+                float lx1 = px + rx * rad * 0.44f + ct * rad * (2.45f + jab * 0.85f);
+                float ly1 = py + ry * rad * 0.44f + st * rad * (2.45f + jab * 0.85f);
+                op_line_a(ops, lx0, ly0, lx1, ly1, fmaxf(1.2f, rad * 0.36f), 198, 180, 142, 255);
+                /* Bright steel lance tip */
+                float ltip0x = px + rx * rad * 0.44f + ct * rad * (1.92f + jab * 0.80f);
+                float ltip0y = py + ry * rad * 0.44f + st * rad * (1.92f + jab * 0.80f);
+                op_line_a(ops, ltip0x, ltip0y, lx1, ly1, fmaxf(1.5f, rad * 0.44f), 244, 248, 252, 255);
+                if (atk_t > 0.085f && ops->poly_a) {
+                    float ath = swarm->atk_anim_dir[i];
+                    float ac = cosf(ath), as = sinf(ath);
+                    float arx = -as, ary = ac;
+                    uint8_t wa = (uint8_t)(165.0f * fminf(1.0f, atk_t / 0.15f));
+                    float wxs[3] = {
+                        px + ac * rad * 1.45f + arx * rad * 0.65f,
+                        px + ac * rad * 3.35f,
+                        px + ac * rad * 1.45f - arx * rad * 0.65f
+                    };
+                    float wys[3] = {
+                        py + as * rad * 1.45f + ary * rad * 0.65f,
+                        py + as * rad * 3.35f,
+                        py + as * rad * 1.45f - ary * rad * 0.65f
+                    };
+                    op_poly_a(ops, wxs, wys, 3, 255, 248, 220, wa);
+                }
+            }
+        } else if (swarm->unit_type[i] == UNIT_ARCHER) {
+            /* Phase V3 Archers: compact torso + quiver + curved bow arc in faction-cohesive tint */
+            float sh = rad * 0.46f;
+            float rad_sh = rad * 0.52f;
+            float lsx = px - rx * sh + ct * sh_step;
+            float lsy = py - ry * sh + st * sh_step;
+            float rsx = px + rx * sh - ct * sh_step;
+            float rsy = py + ry * sh - st * sh_step;
+            ops->disk(ops->ctx, lsx, lsy, rad_sh, r, g, b);
+            ops->disk(ops->ctx, rsx, rsy, rad_sh, r, g, b);
+            op_line_a(ops, lsx, lsy, rsx, rsy, rad_sh * 1.75f, r, g, b, 255);
+            /* Quiver dot on back-right */
+            op_disk_a(ops, px - ct * rad * 0.55f + rx * rad * 0.35f,
+                      py - st * rad * 0.55f + ry * rad * 0.35f,
+                      rad * 0.28f, 92, 66, 44, 240);
+            if (swarm->state[i] == AGENT_ACTIVE) {
+                /* Curved bow arc in faction-cohesive secondary tint */
+                uint8_t br = (swarm->faction[i] == 1) ? 136 : 196;
+                uint8_t bg = (swarm->faction[i] == 1) ? 194 : 118;
+                uint8_t bb = (swarm->faction[i] == 1) ? 232 : 76;
+                float bow_r = rad * 1.08f;
+                draw_arc_a(ops, px, py, bow_r, th - 0.92f, th + 0.92f, 4,
+                           fmaxf(1.3f, rad * 0.44f), br, bg, bb, 255);
+                /* Bowstring + nocked arrow draw pulse */
+                float b0x = px + cosf(th - 0.92f) * bow_r;
+                float b0y = py + sinf(th - 0.92f) * bow_r;
+                float b1x = px + cosf(th + 0.92f) * bow_r;
+                float b1y = py + sinf(th + 0.92f) * bow_r;
+                op_line_a(ops, b0x, b0y, b1x, b1y, 0.75f, 224, 218, 204, 155);
+                if (atk_t > 0.0f) {
+                    /* Release flash tick on shot */
+                    float u = fminf(1.0f, atk_t / 0.14f);
+                    op_line_a(ops, px + ct * rad * 0.35f, py + st * rad * 0.35f,
+                              px + ct * rad * (1.75f + 0.4f * (1.0f - u)),
+                              py + st * rad * (1.75f + 0.4f * (1.0f - u)),
+                              1.1f, 255, 244, 204, (uint8_t)(210.0f * u));
+                }
             }
         } else {
-            float sh = swarm->r[i] * 0.56f;
-            float rad_sh = swarm->r[i] * 0.62f;
-            ops->disk(ops->ctx, swarm->x[i] - st * sh, swarm->y[i] + ct * sh, rad_sh, r, g, b);
-            ops->disk(ops->ctx, swarm->x[i] + st * sh, swarm->y[i] - ct * sh, rad_sh, r, g, b);
-            if (is_combat && swarm->state[i] == AGENT_ACTIVE) {
-                float fx = swarm->x[i] + ct * swarm->r[i] * 0.92f;
-                float fy = swarm->y[i] + st * swarm->r[i] * 0.92f;
-                float sw_len = swarm->r[i] * 0.88f;
-                if (swarm->unit_type[i] == UNIT_ARCHER) {
-                    ops->thick_line(ops->ctx, fx - st * sw_len, fy + ct * sw_len,
-                                    fx + st * sw_len, fy - ct * sw_len, 1.8f, 150, 108, 48);
+            /* Phase V3 Infantry: capsule shoulders + curved front shield arc (braced wall) + right-hand weapon tick */
+            int braced = 0;
+            if (mob_ok && swarm->state[i] == AGENT_ACTIVE) {
+                int doc = mob_doctrine(world, mob);
+                int shp = mob_formation_shape(world, mob);
+                braced = (doc == DRILL_BRACE || shp == FORM_SQUARE || shp == FORM_RING);
+            }
+            float sh = rad * 0.54f;
+            float rad_sh = rad * 0.58f;
+            float lsx = px - rx * sh + ct * sh_step;
+            float lsy = py - ry * sh + st * sh_step;
+            float rsx = px + rx * sh - ct * sh_step;
+            float rsy = py + ry * sh - st * sh_step;
+            /* Capsule shoulders */
+            ops->disk(ops->ctx, lsx, lsy, rad_sh, r, g, b);
+            ops->disk(ops->ctx, rsx, rsy, rad_sh, r, g, b);
+            op_line_a(ops, lsx, lsy, rsx, rsy, rad_sh * 1.85f, r, g, b, 255);
+
+            if (swarm->state[i] == AGENT_ACTIVE) {
+                /* Right-hand weapon tick (gladius/spear) with 0.15s forward jab */
+                float w0x = px + rx * rad * 0.58f + ct * rad * (0.10f + jab * 0.55f);
+                float w0y = py + ry * rad * 0.58f + st * rad * (0.10f + jab * 0.55f);
+                float w1x = px + rx * rad * 0.58f + ct * rad * (1.42f + jab * 0.92f);
+                float w1y = py + ry * rad * 0.58f + st * rad * (1.42f + jab * 0.92f);
+                op_line_a(ops, w0x, w0y, w1x, w1y, fmaxf(1.25f, rad * 0.38f), 228, 234, 244, 255);
+
+                /* Front curved shield arc (thickened & locked wide in DRILL_BRACE / FORM_SQUARE) */
+                float shield_r = rad * 1.04f;
+                float a_lo = braced ? (th - 1.15f) : (th - 1.02f);
+                float a_hi = braced ? (th + 1.15f) : (th + 0.62f);
+                float sh_w = braced ? fmaxf(2.15f, rad * 0.74f) : fmaxf(1.55f, rad * 0.52f);
+                /* Dark metallic shield rim outline for crisp contrast */
+                draw_arc_a(ops, px, py, shield_r, a_lo, a_hi, braced ? 4 : 3,
+                           sh_w + 0.8f, 44, 48, 56, 220);
+                /* Shield face */
+                if (braced) {
+                    draw_arc_a(ops, px, py, shield_r, a_lo, a_hi, 4, sh_w, 242, 238, 222, 255);
                 } else {
-                    ops->thick_line(ops->ctx, fx - st * sw_len, fy + ct * sw_len,
-                                    fx + st * sw_len, fy - ct * sw_len, 2.2f, 238, 234, 218);
+                    uint8_t s_r = (swarm->faction[i] == 1) ? 214 : 230;
+                    uint8_t s_g = (swarm->faction[i] == 1) ? 224 : 206;
+                    uint8_t s_b = (swarm->faction[i] == 1) ? 236 : 186;
+                    draw_arc_a(ops, px, py, shield_r, a_lo, a_hi, 3, sh_w, s_r, s_g, s_b, 255);
+                }
+
+                /* 2-3 frame translucent slash/thrust wedge during melee strike */
+                if (atk_t > 0.085f && ops->poly_a) {
+                    float ath = swarm->atk_anim_dir[i];
+                    float ac = cosf(ath), as = sinf(ath);
+                    float arx = -as, ary = ac;
+                    uint8_t wa = (uint8_t)(165.0f * fminf(1.0f, atk_t / 0.15f));
+                    float wxs[4] = {
+                        px + ac * rad * 0.95f - arx * rad * 0.55f,
+                        px + ac * rad * 2.25f - arx * rad * 0.25f,
+                        px + ac * rad * 2.35f + arx * rad * 0.65f,
+                        px + ac * rad * 0.95f + arx * rad * 0.75f
+                    };
+                    float wys[4] = {
+                        py + as * rad * 0.95f - ary * rad * 0.55f,
+                        py + as * rad * 2.25f - ary * rad * 0.25f,
+                        py + as * rad * 2.35f + ary * rad * 0.65f,
+                        py + as * rad * 0.95f + ary * rad * 0.75f
+                    };
+                    op_poly_a(ops, wxs, wys, 4, 255, 250, 226, wa);
+                }
+
+                /* 1-2 frame white/gold spark arc along front shield edge on shield block */
+                if (blk_t > 0.0f) {
+                    float bu = fminf(1.0f, blk_t / 0.12f);
+                    uint8_t ba_gold  = (uint8_t)(230.0f * bu);
+                    uint8_t ba_white = (uint8_t)(250.0f * bu);
+                    draw_arc_a(ops, px, py, rad * 1.18f, th - 0.85f, th + 0.85f, 3,
+                               fmaxf(2.0f, rad * 0.72f), 255, 214, 96, ba_gold);
+                    draw_arc_a(ops, px, py, rad * 1.18f, th - 0.52f, th + 0.52f, 2,
+                               fmaxf(1.2f, rad * 0.40f), 255, 255, 245, ba_white);
                 }
             }
         }
@@ -422,7 +795,7 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
         uint8_t hg = (uint8_t)(g * 0.68f);
         uint8_t hb = (uint8_t)(b * 0.68f);
         float head_off = 0.12f;
-        float head_rad = 0.54f;
+        float head_rad = 0.52f;
         int king_cornered = 0;
         if (is_combat && swarm->state[i] == AGENT_ROUTING) {
             /* Crisp white retreat marker on top of faction-colored routing soldier */
@@ -437,7 +810,6 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
                 head_off = -0.18f;
                 head_rad = 0.44f;
             } else if (king_cornered) {
-                /* Lowered / hunched cornered posture: crown retreats & desaturates under capture pressure */
                 float t = fminf(1.0f, cap * 1.25f);
                 hr = (uint8_t)(255.0f - 18.0f * t);
                 hg = (uint8_t)(196.0f + 42.0f * t);
@@ -450,39 +822,34 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
         } else if (is_combat && swarm->role[i] == ROLE_LEADER) {
             hr = 255; hg = 248; hb = 218;
         } else if (is_combat && swarm->unit_type[i] == UNIT_CAVALRY) {
-            hr = r; hg = g; hb = b;
+            /* Offset rider dot slightly aft on saddle with bright faction helmet */
+            head_off = -0.14f;
+            head_rad = 0.48f;
+            hr = (uint8_t)fminf(255.0f, (float)r * 1.12f + 16.0f);
+            hg = (uint8_t)fminf(255.0f, (float)g * 1.12f + 16.0f);
+            hb = (uint8_t)fminf(255.0f, (float)b * 1.12f + 16.0f);
         }
-        ops->disk(ops->ctx, swarm->x[i] + ct * swarm->r[i] * head_off,
-                  swarm->y[i] + st * swarm->r[i] * head_off, swarm->r[i] * head_rad, hr, hg, hb);
-
-        /* Subtle melee clash sparks at high-pressure combat fronts */
-        if (is_combat && swarm->state[i] == AGENT_ACTIVE &&
-            world_agent_pressure(world, i) > 260.0f && ((i * 37u) & 7u) == 0u) {
-            float spx = swarm->x[i] + ct * swarm->r[i] * 1.15f;
-            float spy = swarm->y[i] + st * swarm->r[i] * 1.15f;
-            ops->disk(ops->ctx, spx, spy, 1.4f, 255, 224, 128);
-        }
+        ops->disk(ops->ctx, px + ct * rad * head_off,
+                  py + st * rad * head_off, rad * head_rad, hr, hg, hb);
 
         if (is_combat && swarm->role[i] == ROLE_LEADER && swarm->state[i] == AGENT_ACTIVE) {
-            ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 4.0f, 1.0f, 1.8f, 252, 218, 86);
-            float px = swarm->x[i];
-            float py = swarm->y[i] - swarm->r[i] * 0.4f;
-            ops->thick_line(ops->ctx, px, py, px, py - 19.0f, 1.8f, 52, 40, 28);
-            ops->thick_line(ops->ctx, px + 1.0f, py - 18.0f, px + 12.0f, py - 14.5f, 3.6f, r, g, b);
-            ops->thick_line(ops->ctx, px + 1.0f, py - 18.0f, px + 12.0f, py - 14.5f, 1.3f, 255, 220, 92);
+            ops->ring_arc(ops->ctx, px, py, rad + 4.0f, 1.0f, 1.8f, 252, 218, 86);
+            float lpx = px;
+            float lpy = py - rad * 0.4f;
+            ops->thick_line(ops->ctx, lpx, lpy, lpx, lpy - 19.0f, 1.8f, 52, 40, 28);
+            ops->thick_line(ops->ctx, lpx + 1.0f, lpy - 18.0f, lpx + 12.0f, lpy - 14.5f, 3.6f, r, g, b);
+            ops->thick_line(ops->ctx, lpx + 1.0f, lpy - 18.0f, lpx + 12.0f, lpy - 14.5f, 1.3f, 255, 220, 92);
         } else if (is_combat && swarm->role[i] == ROLE_KING) {
             float cap = swarm->capture[i];
             int pinned = world_king_pinned(world, swarm->faction[i]);
             if (king_cornered) {
-                /* Distressed warning halo replaces proud royal gold when guard is gone, pinned, or under pressure */
                 uint8_t wr = 242;
                 uint8_t wg = (cap > 0.25f || pinned >= 2) ? 68 : 142;
                 uint8_t wb = (cap > 0.25f || pinned >= 2) ? 54 : 52;
-                ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 5.2f, 1.0f, 2.2f, wr, wg, wb);
-                ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 8.2f, 0.75f, 1.3f, 255, 198, 120);
+                ops->ring_arc(ops->ctx, px, py, rad + 5.2f, 1.0f, 2.2f, wr, wg, wb);
+                ops->ring_arc(ops->ctx, px, py, rad + 8.2f, 0.75f, 1.3f, 255, 198, 120);
                 if (pinned > 0) {
-                    /* Cornered / boundary-pinned warning brackets around halo (2=border, 4=corner) */
-                    float br_r = swarm->r[i] + 10.5f;
+                    float br_r = rad + 10.5f;
                     float tick = 4.2f;
                     int n_br = (pinned >= 2) ? 4 : 2;
                     uint8_t pr = (pinned >= 2) ? 242 : 248;
@@ -490,62 +857,52 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
                     uint8_t pb = (pinned >= 2) ? 52  : 46;
                     for (int bi = 0; bi < n_br; ++bi) {
                         float ang = 0.785398f + (float)bi * 1.570796f;
-                        float cxp = swarm->x[i] + cosf(ang) * br_r;
-                        float cyp = swarm->y[i] + sinf(ang) * br_r;
+                        float cxp = px + cosf(ang) * br_r;
+                        float cyp = py + sinf(ang) * br_r;
                         float tx = -sinf(ang) * tick;
                         float ty =  cosf(ang) * tick;
                         ops->thick_line(ops->ctx, cxp - tx, cyp - ty, cxp + tx, cyp + ty, 2.0f, pr, pg, pb);
                     }
                 }
                 if (cap < 0.55f) {
-                    /* Hunched defensive guard bar in front of cornered King */
-                    float fx = swarm->x[i] + ct * swarm->r[i] * 0.72f;
-                    float fy = swarm->y[i] + st * swarm->r[i] * 0.72f;
-                    float px = -st * swarm->r[i] * 0.72f;
-                    float py =  ct * swarm->r[i] * 0.72f;
-                    ops->thick_line(ops->ctx, fx - px, fy - py, fx + px, fy + py, 2.0f, 224, 212, 182);
+                    float kfx = px + ct * rad * 0.72f;
+                    float kfy = py + st * rad * 0.72f;
+                    float kpx = -st * rad * 0.72f;
+                    float kpy =  ct * rad * 0.72f;
+                    ops->thick_line(ops->ctx, kfx - kpx, kfy - kpy, kfx + kpx, kfy + kpy, 2.0f, 224, 212, 182);
                 }
             } else {
-                ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 5.5f, 1.0f, 2.4f, 255, 204, 38);
-                ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 8.5f, 1.0f, 1.1f, 255, 238, 145);
+                ops->ring_arc(ops->ctx, px, py, rad + 5.5f, 1.0f, 2.4f, 255, 204, 38);
+                ops->ring_arc(ops->ctx, px, py, rad + 8.5f, 1.0f, 1.1f, 255, 238, 145);
             }
             if (cap > 0.01f) {
-                /* Subtle track + bold crimson capture fill arc reflecting rapid capture progress */
-                ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 11.5f,
-                              1.0f, 1.5f, 44, 28, 32);
-                ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 11.5f,
-                              cap, 3.2f + cap * 1.4f, 236, 42, 42);
+                ops->ring_arc(ops->ctx, px, py, rad + 11.5f, 1.0f, 1.5f, 44, 28, 32);
+                ops->ring_arc(ops->ctx, px, py, rad + 11.5f, cap, 3.2f + cap * 1.4f, 236, 42, 42);
             }
             if ((king_cornered && cap >= 0.50f) || swarm->state[i] == AGENT_CAPTURED) {
-                /* Raised white surrender pennant cue when yielding or captured */
-                float sx = swarm->x[i] + swarm->r[i] * 0.45f;
-                float sy = swarm->y[i] - swarm->r[i] * 0.25f;
+                float sx = px + rad * 0.45f;
+                float sy = py - rad * 0.25f;
                 ops->thick_line(ops->ctx, sx, sy, sx, sy - 15.0f, 1.6f, 68, 56, 48);
                 ops->thick_line(ops->ctx, sx + 1.0f, sy - 14.0f, sx + 10.5f, sy - 11.5f, 4.2f, 248, 248, 245);
                 ops->thick_line(ops->ctx, sx + 1.0f, sy - 14.0f, sx + 10.5f, sy - 11.5f, 1.1f, 226, 62, 58);
             }
             if (swarm->state[i] == AGENT_CAPTURED) {
-                float d = swarm->r[i] * 1.2f;
-                ops->thick_line(ops->ctx, swarm->x[i] - d, swarm->y[i] - d,
-                                swarm->x[i] + d, swarm->y[i] + d, 2.6f, 224, 38, 38);
-                ops->thick_line(ops->ctx, swarm->x[i] - d, swarm->y[i] + d,
-                                swarm->x[i] + d, swarm->y[i] - d, 2.6f, 224, 38, 38);
+                float d = rad * 1.2f;
+                ops->thick_line(ops->ctx, px - d, py - d, px + d, py + d, 2.6f, 224, 38, 38);
+                ops->thick_line(ops->ctx, px - d, py + d, px + d, py - d, 2.6f, 224, 38, 38);
             }
         }
         if (swarm->state[i] == AGENT_FALLEN) {
-            float d = swarm->r[i] * 0.75f;
-            ops->thick_line(ops->ctx, swarm->x[i] - d, swarm->y[i] - d,
-                            swarm->x[i] + d, swarm->y[i] + d, 2.0f, 220, 40, 40);
-            ops->thick_line(ops->ctx, swarm->x[i] - d, swarm->y[i] + d,
-                            swarm->x[i] + d, swarm->y[i] - d, 2.0f, 220, 40, 40);
+            float d = rad * 0.75f;
+            ops->thick_line(ops->ctx, px - d, py - d, px + d, py + d, 2.0f, 220, 40, 40);
+            ops->thick_line(ops->ctx, px - d, py + d, px + d, py - d, 2.0f, 220, 40, 40);
         }
     }
 
-    /* 8. Parabolic 3D ballistic arrow volleys & NATO-style Tactical Unit Banners */
+    /* 8. Parabolic 3D ballistic arrow volleys & Repelled NATO-style Tactical Unit Banners */
     if (is_combat) {
-        float S = world_px_per_meter(world);
-        if (S < 0.1f) S = 10.0f;
-        float shaft_px  = 0.90f * S; /* ~0.90 m world-space arrow shaft */
+        float S = S_px;
+        float shaft_px  = 0.90f * S;
         float shadow_w  = fmaxf(0.32f, 0.042f * S);
         float shaft_w   = fmaxf(0.50f, 0.060f * S);
         float fletch_w  = fmaxf(0.65f, 0.080f * S);
@@ -563,7 +920,7 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
             float p1 = prog;
             float p0 = p1 - dp;
             if (p0 < 0.0f) p0 = 0.0f;
-            float pf = p0 + (p1 - p0) * 0.30f; /* subtle tail fletching segment */
+            float pf = p0 + (p1 - p0) * 0.30f;
             float arc_h = fminf(2.8f * S, dist * 0.14f);
             float gx0 = x0 + dx * p0;
             float gy0 = y0 + dy * p0;
@@ -574,67 +931,88 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
             float lift0 = sinf(3.14159265f * p0) * arc_h;
             float liftf = sinf(3.14159265f * pf) * arc_h;
             float lift1 = sinf(3.14159265f * p1) * arc_h;
-            /* Ground shadow */
-            ops->thick_line(ops->ctx, gx0, gy0, gx1, gy1, shadow_w, 108, 112, 102);
-            /* Crisp wooden shaft */
+            op_line_a(ops, gx0, gy0, gx1, gy1, shadow_w, 72, 76, 68, 120);
             ops->thick_line(ops->ctx, gx0, gy0 - lift0, gx1, gy1 - lift1, shaft_w, 224, 214, 188);
-            /* Subtle faction-colored fletching at tail */
-            uint8_t fr = (fac == 1) ? 145 : 255;
-            uint8_t fg = (fac == 1) ? 205 : 195;
-            uint8_t fb = (fac == 1) ? 255 : 110;
+            /* Faction-cohesive fletching: cool sky-blue for Blue, crimson-bronze for Red */
+            uint8_t fr = (fac == 1) ? 132 : 226;
+            uint8_t fg = (fac == 1) ? 198 : 96;
+            uint8_t fb = (fac == 1) ? 255 : 74;
             ops->thick_line(ops->ctx, gx0, gy0 - lift0, gxf, gyf - liftf, fletch_w, fr, fg, fb);
-            /* Small bright arrowhead tip */
             ops->disk(ops->ctx, gx1, gy1 - lift1, head_r, 255, 250, 228);
         }
         if (swarm->count >= 350) {
-            int bn = world_mob_banner_count(world);
+            BannerLayout banners[SCENE_MAX_BANNERS];
+            float vscale = (ui && ui->view_scale > 0.25f) ? ui->view_scale : 1.0f;
+            int bn = scene_compute_banner_layout(world, vscale, banners, SCENE_MAX_BANNERS);
             for (int b = 0; b < bn; ++b) {
-                float cx, cy;
-                uint8_t fac = 0, ut = 0;
-                int alive_n = 0, init_n = 1;
-                if (!world_mob_banner_info(world, b, &cx, &cy, &fac, &ut, &alive_n, &init_n)) continue;
-                float frac = init_n > 0 ? (float)alive_n / (float)init_n : 1.0f;
+                const BannerLayout *bl = &banners[b];
+                float frac = bl->initial_n > 0 ? (float)bl->alive_n / (float)bl->initial_n : 1.0f;
                 if (frac > 1.0f) frac = 1.0f;
-                uint8_t br = (fac == 1) ? 56  : 220;
-                uint8_t bg = (fac == 1) ? 132 : 64;
-                uint8_t bb = (fac == 1) ? 236 : 64;
-                float bx = cx;
-                float by = cy - 16.0f;
+                uint8_t br = (bl->faction == 1) ? 56  : 216;
+                uint8_t bg = (bl->faction == 1) ? 132 : 66;
+                uint8_t bb = (bl->faction == 1) ? 236 : 62;
+                float bx = bl->bx;
+                float by = bl->by;
 
-                /* Dark slate NATO banner plate (24x12) + faction border */
-                ops->thick_line(ops->ctx, bx - 12.0f, by, bx + 12.0f, by, 12.0f, 18, 22, 32);
+                /* Subtle leader stem if badge was repelled away from dense melee */
+                float disp = hypotf(bx - bl->wx, by - bl->wy);
+                if (disp > 8.0f) {
+                    op_line_a(ops, bx, by + 9.0f, bl->cx, bl->cy, 1.0f, br, bg, bb, 115);
+                }
+
+                /* Dark slate NATO banner plate (24x12 crisp rect) + faction border */
+                if (ops->poly_a) {
+                    float pxs[4] = { bx - 12.2f, bx + 12.2f, bx + 12.2f, bx - 12.2f };
+                    float pys[4] = { by - 6.0f,  by - 6.0f,  by + 6.0f,  by + 6.0f  };
+                    op_poly_a(ops, pxs, pys, 4, 18, 22, 32, 232);
+                } else {
+                    op_line_a(ops, bx - 12.0f, by, bx + 12.0f, by, 12.0f, 18, 22, 32, 232);
+                }
                 ops->thick_line(ops->ctx, bx - 12.5f, by - 6.0f, bx + 12.5f, by - 6.0f, 1.4f, br, bg, bb);
                 ops->thick_line(ops->ctx, bx - 12.5f, by + 6.0f, bx + 12.5f, by + 6.0f, 1.4f, br, bg, bb);
                 ops->thick_line(ops->ctx, bx - 12.0f, by - 6.0f, bx - 12.0f, by + 6.0f, 2.2f, br, bg, bb);
                 ops->thick_line(ops->ctx, bx + 12.0f, by - 6.0f, bx + 12.0f, by + 6.0f, 1.4f, br, bg, bb);
 
                 /* Crisp NATO unit-type emblem inside the plate */
-                if (ut == UNIT_CAVALRY) {
-                    /* Cavalry diagonal slash */
-                    ops->thick_line(ops->ctx, bx - 7.0f, by + 4.0f, bx + 7.0f, by - 4.0f, 1.6f, 245, 222, 118);
-                } else if (ut == UNIT_ARCHER) {
-                    /* Archer chevron + dot */
-                    ops->thick_line(ops->ctx, bx - 6.5f, by + 2.5f, bx, by - 3.5f, 1.6f, 240, 212, 132);
-                    ops->thick_line(ops->ctx, bx + 6.5f, by + 2.5f, bx, by - 3.5f, 1.6f, 240, 212, 132);
-                    ops->disk(ops->ctx, bx, by + 2.5f, 1.4f, 245, 232, 175);
+                if (bl->unit_type == UNIT_CAVALRY) {
+                    ops->thick_line(ops->ctx, bx - 7.0f, by + 4.0f, bx + 7.0f, by - 4.0f, 1.6f, 240, 226, 152);
+                } else if (bl->unit_type == UNIT_ARCHER) {
+                    /* Faction-cohesive archer chevron + dot (silver-blue vs crimson-gold/bronze) */
+                    uint8_t ar = (bl->faction == 1) ? 186 : 232;
+                    uint8_t ag = (bl->faction == 1) ? 222 : 148;
+                    uint8_t ab = (bl->faction == 1) ? 252 : 108;
+                    ops->thick_line(ops->ctx, bx - 6.5f, by + 2.5f, bx, by - 3.5f, 1.6f, ar, ag, ab);
+                    ops->thick_line(ops->ctx, bx + 6.5f, by + 2.5f, bx, by - 3.5f, 1.6f, ar, ag, ab);
+                    ops->disk(ops->ctx, bx, by + 2.5f, 1.4f, ar, ag, ab);
                 } else {
-                    /* Infantry cross X */
                     ops->thick_line(ops->ctx, bx - 6.5f, by - 3.8f, bx + 6.5f, by + 3.8f, 1.4f, 228, 236, 248);
                     ops->thick_line(ops->ctx, bx - 6.5f, by + 3.8f, bx + 6.5f, by - 3.8f, 1.4f, 228, 236, 248);
                 }
 
                 /* Strength fill bar immediately below the plate */
                 float sy = by + 8.8f;
-                ops->thick_line(ops->ctx, bx - 12.0f, sy, bx + 12.0f, sy, 3.4f, 14, 16, 22);
+                if (ops->poly_a) {
+                    float sxs[4] = { bx - 12.2f, bx + 12.2f, bx + 12.2f, bx - 12.2f };
+                    float sys[4] = { sy - 1.7f,  sy - 1.7f,  sy + 1.7f,  sy + 1.7f  };
+                    op_poly_a(ops, sxs, sys, 4, 14, 16, 22, 232);
+                } else {
+                    op_line_a(ops, bx - 12.0f, sy, bx + 12.0f, sy, 3.4f, 14, 16, 22, 232);
+                }
                 float fill_x = (bx - 11.5f) + 23.0f * frac;
                 if (fill_x > bx - 11.0f) {
-                    ops->thick_line(ops->ctx, bx - 11.5f, sy, fill_x, sy, 2.2f, br, bg, bb);
+                    if (ops->poly_a) {
+                        float fxs[4] = { bx - 11.5f, fill_x, fill_x, bx - 11.5f };
+                        float fys[4] = { sy - 1.1f,  sy - 1.1f, sy + 1.1f, sy + 1.1f };
+                        op_poly_a(ops, fxs, fys, 4, br, bg, bb, 255);
+                    } else {
+                        ops->thick_line(ops->ctx, bx - 11.5f, sy, fill_x, sy, 2.2f, br, bg, bb);
+                    }
                 }
             }
         }
     }
 
-    /* 9. Stage 4 WEGO Deployment Zones & Ghost Order Arrows (Fog-of-Intent aware) */
+    /* 9. Stage 4 WEGO Deployment Zones & Phase V1 Tiered Order Overlays */
     int wego_ph = world_wego_phase(world);
     if (wego_ph == WEGO_DEPLOY) {
         for (uint8_t fac = 1; fac <= 2; ++fac) {
@@ -646,32 +1024,37 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
             float x0 = z.x, x1 = z.x + z.w;
             float y0 = z.y, y1 = z.y + z.h;
             float front_x = (fac == 1) ? x1 : x0;
-            /* Crisp dashed front line of deployment zone */
             for (float y = y0; y < y1; y += 18.0f) {
                 float y_end = y + 10.0f;
                 if (y_end > y1) y_end = y1;
-                ops->thick_line(ops->ctx, front_x, y, front_x, y_end, 2.2f, zr, zg, zb);
+                op_line_a(ops, front_x, y, front_x, y_end, 2.2f, zr, zg, zb, 210);
             }
-            /* Subtle outer zone perimeter */
             float perim_w = (fac == 1) ? 1.5f : 1.1f;
-            ops->thick_line(ops->ctx, x0, y0, x1, y0, perim_w, zr, zg, zb);
-            ops->thick_line(ops->ctx, x0, y1, x1, y1, perim_w, zr, zg, zb);
+            op_line_a(ops, x0, y0, x1, y0, perim_w, zr, zg, zb, 150);
+            op_line_a(ops, x0, y1, x1, y1, perim_w, zr, zg, zb, 150);
             float back_x = (fac == 1) ? x0 : x1;
-            ops->thick_line(ops->ctx, back_x, y0, back_x, y1, perim_w, zr, zg, zb);
-            /* Crisp corner L-brackets highlighting exact deployment bounds */
+            op_line_a(ops, back_x, y0, back_x, y1, perim_w, zr, zg, zb, 150);
             float bl = fminf(18.0f, 0.2f * fminf(z.w, z.h));
             float bw = (fac == 1) ? 2.6f : 1.8f;
-            ops->thick_line(ops->ctx, x0, y0, x0 + bl, y0, bw, zr, zg, zb);
-            ops->thick_line(ops->ctx, x0, y0, x0, y0 + bl, bw, zr, zg, zb);
-            ops->thick_line(ops->ctx, x1, y0, x1 - bl, y0, bw, zr, zg, zb);
-            ops->thick_line(ops->ctx, x1, y0, x1, y0 + bl, bw, zr, zg, zb);
-            ops->thick_line(ops->ctx, x0, y1, x0 + bl, y1, bw, zr, zg, zb);
-            ops->thick_line(ops->ctx, x0, y1, x0, y1 - bl, bw, zr, zg, zb);
-            ops->thick_line(ops->ctx, x1, y1, x1 - bl, y1, bw, zr, zg, zb);
-            ops->thick_line(ops->ctx, x1, y1, x1, y1 - bl, bw, zr, zg, zb);
+            op_line_a(ops, x0, y0, x0 + bl, y0, bw, zr, zg, zb, 230);
+            op_line_a(ops, x0, y0, x0, y0 + bl, bw, zr, zg, zb, 230);
+            op_line_a(ops, x1, y0, x1 - bl, y0, bw, zr, zg, zb, 230);
+            op_line_a(ops, x1, y0, x1, y0 + bl, bw, zr, zg, zb, 230);
+            op_line_a(ops, x0, y1, x0 + bl, y1, bw, zr, zg, zb, 230);
+            op_line_a(ops, x0, y1, x0, y1 - bl, bw, zr, zg, zb, 230);
+            op_line_a(ops, x1, y1, x1 - bl, y1, bw, zr, zg, zb, 230);
+            op_line_a(ops, x1, y1, x1, y1 - bl, bw, zr, zg, zb, 230);
         }
     }
+
     if (wego_ph != WEGO_OFF && wego_ph != WEGO_DEPLOY) {
+        int peek = (ui && ui->peek_orders) ? 1 : 0;
+        /* Tier 1 (WEGO_RESOLVE): hide order arrows, formation brackets & yellow anchor rings
+           by default; reveal them cleanly while holding Alt/Tab (peek_orders). */
+        if (wego_ph == WEGO_RESOLVE && !peek) {
+            return;
+        }
+
         int oc = world_wego_order_count(world);
         float S = world_px_per_meter(world);
         if (S < 1.0f) S = 18.0f;
@@ -680,6 +1063,29 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
             if (!world_wego_order_info(world, k, &o) || !o.active) continue;
             if (wego_ph == WEGO_PLAN_BLUE && o.faction != 1) continue;
             if (wego_ph == WEGO_PLAN_RED && o.faction != 2) continue;
+
+            /* Tier 2 (WEGO_PLAN): unselected orders render at ~25% alpha; selected/hovered at full brightness */
+            int is_focus = 0;
+            if (wego_ph == WEGO_RESOLVE) {
+                is_focus = peek;
+            } else if (ui) {
+                if (o.mob_id != MOB_NONE && o.mob_id >= 0 && o.mob_id < 64) {
+                    if ((ui->selected_mask & (1ULL << o.mob_id)) != 0 || ui->hovered_mob == o.mob_id) {
+                        is_focus = 1;
+                    }
+                }
+            } else {
+                is_focus = 1;
+            }
+
+            uint8_t base_alpha = (wego_ph == WEGO_RESOLVE) ? 196 : (is_focus ? 242 : 64);
+            uint8_t fade_alpha = (wego_ph == WEGO_RESOLVE) ? 132 : (is_focus ? 156 : 44);
+            uint8_t gold_alpha = (wego_ph == WEGO_RESOLVE) ? 184 : (is_focus ? 240 : 62);
+            if (o.persisted && !is_focus) {
+                base_alpha = 52;
+                fade_alpha = 36;
+                gold_alpha = 50;
+            }
 
             /* Find unit origin centroid */
             float ox = 0.0f, oy = 0.0f;
@@ -703,15 +1109,13 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
             uint8_t gr = (o.faction == 1) ? 45 : 225;
             uint8_t gg = (o.faction == 1) ? 130 : 68;
             uint8_t gb = (o.faction == 1) ? 245 : 62;
-            float lw = (wego_ph == WEGO_RESOLVE) ? 1.4f : 2.4f;
+            float lw = (wego_ph == WEGO_RESOLVE) ? 1.6f : (is_focus ? 2.4f : 1.5f);
             if (o.persisted) {
-                /* Continuing unfulfilled order from previous turn: dimmer ghost path */
                 gr = (uint8_t)((gr * 3 + 155 * 2) / 5);
                 gg = (uint8_t)((gg * 3 + 155 * 2) / 5);
                 gb = (uint8_t)((gb * 3 + 150 * 2) / 5);
-                lw *= 0.72f;
+                lw *= 0.78f;
             }
-            /* Faded color for segments beyond 1-turn reach */
             uint8_t fr = (uint8_t)((gr + 178) / 2);
             uint8_t fg = (uint8_t)((gg + 176) / 2);
             uint8_t fb = (uint8_t)((gb + 170) / 2);
@@ -722,7 +1126,6 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
                                                      o.persisted ? 0.0f : o.delay_s, &v_eff);
             (void)v_eff;
 
-            /* 1-turn reach arrow: solid/bright up to reach mark (with tick/ring), dashed/faded beyond */
             if (on > 0) {
                 ox /= (float)on;
                 oy /= (float)on;
@@ -732,84 +1135,82 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
                 if (dist > 6.0f) {
                     float ux = dx / dist;
                     float uy = dy / dist;
-                    float px = -uy;
-                    float py = ux;
+                    float px_v = -uy;
+                    float py_v = ux;
                     float solid_end = (reach < dist) ? reach : dist;
                     if (solid_end > 2.0f) {
-                        ops->thick_line(ops->ctx, ox, oy,
-                                        ox + ux * solid_end, oy + uy * solid_end,
-                                        lw, gr, gg, gb);
+                        op_line_a(ops, ox, oy, ox + ux * solid_end, oy + uy * solid_end,
+                                  lw, gr, gg, gb, base_alpha);
                     }
                     int multi_turn = (dist > reach + 4.0f);
                     if (multi_turn) {
                         float mx = ox + ux * reach;
                         float my = oy + uy * reach;
-                        /* 1-turn reach tick + ring */
-                        ops->ring_arc(ops->ctx, mx, my, 4.8f, 1.0f, 1.6f, gr, gg, gb);
-                        ops->thick_line(ops->ctx, mx - px * 6.5f, my - py * 6.5f,
-                                        mx + px * 6.5f, my + py * 6.5f, 1.8f, 250, 215, 70);
-                        /* Dashed/faded remainder beyond 1-turn reach */
+                        if (is_focus) {
+                            op_ring_a(ops, mx, my, 4.8f, 1.0f, 1.6f, gr, gg, gb, base_alpha);
+                            op_line_a(ops, mx - px_v * 6.5f, my - py_v * 6.5f,
+                                      mx + px_v * 6.5f, my + py_v * 6.5f, 1.8f, 250, 215, 70, gold_alpha);
+                        }
                         float seg = 9.0f;
                         for (float t = reach + 4.0f; t < dist - 8.0f; t += seg * 1.85f) {
                             float t1 = t + seg;
                             if (t1 > dist - 6.0f) t1 = dist - 6.0f;
-                            ops->thick_line(ops->ctx, ox + ux * t, oy + uy * t,
-                                            ox + ux * t1, oy + uy * t1,
-                                            lw * 0.78f, fr, fg, fb);
+                            op_line_a(ops, ox + ux * t, oy + uy * t,
+                                      ox + ux * t1, oy + uy * t1,
+                                      lw * 0.78f, fr, fg, fb, fade_alpha);
                         }
                     }
-                    /* Arrowhead */
                     float ax = o.anchor.x;
                     float ay = o.anchor.y;
                     uint8_t ar = multi_turn ? fr : gr;
                     uint8_t ag = multi_turn ? fg : gg;
                     uint8_t ab = multi_turn ? fb : gb;
-                    ops->thick_line(ops->ctx, ax, ay, ax - ux * 10.0f + px * 5.0f, ay - uy * 10.0f + py * 5.0f, lw, ar, ag, ab);
-                    ops->thick_line(ops->ctx, ax, ay, ax - ux * 10.0f - px * 5.0f, ay - uy * 10.0f - py * 5.0f, lw, ar, ag, ab);
+                    uint8_t aa = multi_turn ? fade_alpha : base_alpha;
+                    op_line_a(ops, ax, ay, ax - ux * 10.0f + px_v * 5.0f, ay - uy * 10.0f + py_v * 5.0f, lw, ar, ag, ab, aa);
+                    op_line_a(ops, ax, ay, ax - ux * 10.0f - px_v * 5.0f, ay - uy * 10.0f - py_v * 5.0f, lw, ar, ag, ab, aa);
                 }
             }
 
             /* Ghost formation footprint at anchor oriented along facing_rad */
-            float fx = cosf(o.facing_rad);
-            float fy = sinf(o.facing_rad);
-            float rx = -fy;
-            float ry = fx;
+            float ffx = cosf(o.facing_rad);
+            float ffy = sinf(o.facing_rad);
+            float rrx = -ffy;
+            float rry = ffx;
             float hw = (o.frontage_m > 1.0f ? 0.5f * o.frontage_m : 3.5f) * S;
             float hd = (o.target_ranks > 0 ? (float)o.target_ranks * 0.65f : 2.2f) * S;
             if (o.shape == FORM_WEDGE) {
-                float tipx = o.anchor.x + fx * 6.0f;
-                float tipy = o.anchor.y + fy * 6.0f;
-                float lx = o.anchor.x - fx * hd - rx * hw * 0.7f;
-                float ly = o.anchor.y - fy * hd - ry * hw * 0.7f;
-                float rpx = o.anchor.x - fx * hd + rx * hw * 0.7f;
-                float rpy = o.anchor.y - fy * hd + ry * hw * 0.7f;
-                ops->thick_line(ops->ctx, tipx, tipy, lx, ly, lw, gr, gg, gb);
-                ops->thick_line(ops->ctx, tipx, tipy, rpx, rpy, lw, gr, gg, gb);
-                ops->thick_line(ops->ctx, lx, ly, rpx, rpy, lw * 0.7f, gr, gg, gb);
+                float tipx = o.anchor.x + ffx * 6.0f;
+                float tipy = o.anchor.y + ffy * 6.0f;
+                float lx = o.anchor.x - ffx * hd - rrx * hw * 0.7f;
+                float ly = o.anchor.y - ffy * hd - rry * hw * 0.7f;
+                float rpx = o.anchor.x - ffx * hd + rrx * hw * 0.7f;
+                float rpy = o.anchor.y - ffy * hd + rry * hw * 0.7f;
+                op_line_a(ops, tipx, tipy, lx, ly, lw, gr, gg, gb, base_alpha);
+                op_line_a(ops, tipx, tipy, rpx, rpy, lw, gr, gg, gb, base_alpha);
+                op_line_a(ops, lx, ly, rpx, rpy, lw * 0.7f, gr, gg, gb, base_alpha);
             } else if (o.shape == FORM_RING) {
-                ops->ring_arc(ops->ctx, o.anchor.x, o.anchor.y, fmaxf(18.0f, hw * 0.6f), 1.0f, lw, gr, gg, gb);
+                op_ring_a(ops, o.anchor.x, o.anchor.y, fmaxf(18.0f, hw * 0.6f), 1.0f, lw, gr, gg, gb, base_alpha);
             } else if (o.shape == FORM_SQUARE) {
                 float srad = fmaxf(18.0f, hw * 0.55f);
-                float c0x = o.anchor.x + fx * srad - rx * srad, c0y = o.anchor.y + fy * srad - ry * srad;
-                float c1x = o.anchor.x + fx * srad + rx * srad, c1y = o.anchor.y + fy * srad + ry * srad;
-                float c2x = o.anchor.x - fx * srad + rx * srad, c2y = o.anchor.y - fy * srad + ry * srad;
-                float c3x = o.anchor.x - fx * srad - rx * srad, c3y = o.anchor.y - fy * srad - ry * srad;
-                ops->thick_line(ops->ctx, c0x, c0y, c1x, c1y, lw, gr, gg, gb);
-                ops->thick_line(ops->ctx, c1x, c1y, c2x, c2y, lw, gr, gg, gb);
-                ops->thick_line(ops->ctx, c2x, c2y, c3x, c3y, lw, gr, gg, gb);
-                ops->thick_line(ops->ctx, c3x, c3y, c0x, c0y, lw, gr, gg, gb);
+                float c0x = o.anchor.x + ffx * srad - rrx * srad, c0y = o.anchor.y + ffy * srad - rry * srad;
+                float c1x = o.anchor.x + ffx * srad + rrx * srad, c1y = o.anchor.y + ffy * srad + rry * srad;
+                float c2x = o.anchor.x - ffx * srad + rrx * srad, c2y = o.anchor.y - ffy * srad + rry * srad;
+                float c3x = o.anchor.x - ffx * srad - rrx * srad, c3y = o.anchor.y - ffy * srad - rry * srad;
+                op_line_a(ops, c0x, c0y, c1x, c1y, lw, gr, gg, gb, base_alpha);
+                op_line_a(ops, c1x, c1y, c2x, c2y, lw, gr, gg, gb, base_alpha);
+                op_line_a(ops, c2x, c2y, c3x, c3y, lw, gr, gg, gb, base_alpha);
+                op_line_a(ops, c3x, c3y, c0x, c0y, lw, gr, gg, gb, base_alpha);
             } else {
-                /* FORM_LINE / FORM_SKIRMISH */
-                float lx = o.anchor.x - rx * hw, ly = o.anchor.y - ry * hw;
-                float rpx = o.anchor.x + rx * hw, rpy = o.anchor.y + ry * hw;
-                ops->thick_line(ops->ctx, lx, ly, rpx, rpy, lw + 0.6f, gr, gg, gb);
-                ops->thick_line(ops->ctx, lx, ly, lx - fx * hd, ly - fy * hd, lw * 0.7f, gr, gg, gb);
-                ops->thick_line(ops->ctx, rpx, rpy, rpx - fx * hd, rpy - fy * hd, lw * 0.7f, gr, gg, gb);
-                ops->thick_line(ops->ctx, o.anchor.x, o.anchor.y,
-                                o.anchor.x + fx * 12.0f, o.anchor.y + fy * 12.0f, lw, 250, 215, 70);
+                float lx = o.anchor.x - rrx * hw, ly = o.anchor.y - rry * hw;
+                float rpx = o.anchor.x + rrx * hw, rpy = o.anchor.y + rry * hw;
+                op_line_a(ops, lx, ly, rpx, rpy, lw + 0.6f, gr, gg, gb, base_alpha);
+                op_line_a(ops, lx, ly, lx - ffx * hd, ly - ffy * hd, lw * 0.7f, gr, gg, gb, base_alpha);
+                op_line_a(ops, rpx, rpy, rpx - ffx * hd, rpy - ffy * hd, lw * 0.7f, gr, gg, gb, base_alpha);
+                op_line_a(ops, o.anchor.x, o.anchor.y,
+                          o.anchor.x + ffx * 12.0f, o.anchor.y + ffy * 12.0f, lw, 250, 215, 70, gold_alpha);
             }
             if (o.delay_s > 0.1f) {
-                ops->ring_arc(ops->ctx, o.anchor.x, o.anchor.y, 10.0f, 1.0f, 1.8f, 250, 200, 40);
+                op_ring_a(ops, o.anchor.x, o.anchor.y, 10.0f, 1.0f, 1.8f, 250, 200, 40, gold_alpha);
             }
         }
     }

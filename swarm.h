@@ -62,6 +62,15 @@ typedef struct {
     /* Stage 1 formations: persistent (file, rank) for file-closing & rank rotation */
     int16_t *form_file;
     int16_t *form_rank;
+    /* Visual-only animation state (never read by physics/combat or world_state_hash) */
+    float *render_facing;
+    float *stride_phase;
+    float *atk_anim_t;
+    float *atk_anim_dir;
+    float *block_anim_t;
+    float *death_anim_t;
+    float *death_dx;
+    float *death_dy;
 } Swarm;
 
 Swarm* swarm_create(size_t initial_capacity);

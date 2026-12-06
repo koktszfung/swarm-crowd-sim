@@ -277,6 +277,7 @@ int      world_arrow_info(const World *world, int idx, float *x0, float *y0, flo
 int      world_mob_banner_count(const World *world);
 int      world_mob_banner_info(const World *world, int idx, float *cx, float *cy, uint8_t *faction,
                                uint8_t *unit_type, int *alive_n, int *initial_n);
+MobId    world_mob_banner_id(const World *world, int idx);
 
 /* Stage 3: Player-designed Kingdom-style command hierarchies (e.g. 5 -> 100 -> 1000 -> General) */
 #define CMD_NONE      (-1)

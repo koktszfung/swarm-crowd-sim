@@ -14,7 +14,43 @@ typedef struct {
                        uint8_t R, uint8_t G, uint8_t B);
     void (*ring_arc)(void *ctx, float x, float y, float rad, float frac, float thick,
                      uint8_t R, uint8_t G, uint8_t B);
+    /* Alpha-aware & polygon primitives (Phases V1/V3) */
+    void (*disk_a)(void *ctx, float x, float y, float r,
+                   uint8_t R, uint8_t G, uint8_t B, uint8_t A);
+    void (*thick_line_a)(void *ctx, float x0, float y0, float x1, float y1, float thick,
+                         uint8_t R, uint8_t G, uint8_t B, uint8_t A);
+    void (*ring_arc_a)(void *ctx, float x, float y, float rad, float frac, float thick,
+                       uint8_t R, uint8_t G, uint8_t B, uint8_t A);
+    void (*poly_a)(void *ctx, const float *xs, const float *ys, int n,
+                   uint8_t R, uint8_t G, uint8_t B, uint8_t A);
 } DrawOps;
+
+/* Optional interactive UI visibility context (Phase V1 indicator hierarchy & badge layout).
+   Pass NULL in headless/non-interactive contexts. */
+typedef struct {
+    uint64_t selected_mask; /* bit (1ULL << mob_id) for selected mobs */
+    MobId hovered_mob;      /* MOB_NONE if no unit is hovered */
+    int peek_orders;        /* non-zero while Alt/Tab hold-to-peek is active during WEGO_RESOLVE */
+    float view_scale;       /* camera zoom scale (1.0f for headless PPM) */
+} SceneUiState;
+
+#define SCENE_MAX_BANNERS 64
+
+typedef struct {
+    MobId mob_id;
+    float cx, cy;       /* unit centroid in world coordinates */
+    float wx, wy;       /* un-repelled banner anchor (cx, cy - 16.0f) */
+    float bx, by;       /* screen-space repelled banner position in world coordinates */
+    uint8_t faction;
+    uint8_t unit_type;
+    int alive_n;
+    int initial_n;
+} BannerLayout;
+
+/* Compute non-overlapping NATO unit banner positions via 3 relaxation passes.
+   Shared between scene_draw.c (NATO plates) and main.c (count tags & banner picking). */
+int scene_compute_banner_layout(const World *world, float view_scale,
+                                BannerLayout *out, int max_out);
 
 /* Shared software alpha-blend pixel helper used by scene_draw.c and frames.c. */
 static inline void scene_rgb_blend(uint8_t *rgb, int w, int h, int x, int y,
@@ -30,3 +66,5 @@ static inline void scene_rgb_blend(uint8_t *rgb, int w, int h, int x, int y,
 /* Canonical single-source-of-truth world renderer.
    colour_mode: 0 = canonical mob/evac/combat styling, 1 = speed heatmap, 2 = pressure heatmap. */
 void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario, int colour_mode);
+void scene_draw_world_ex(const DrawOps *ops, World *world, const Scenario *scenario,
+                         int colour_mode, const SceneUiState *ui);

@@ -4447,6 +4447,18 @@ int world_mob_banner_info(const World *w, int idx, float *cx, float *cy, uint8_t
     return 0;
 }
 
+MobId world_mob_banner_id(const World *w, int idx) {
+    if (!w || !w->combat_enabled || idx < 0) return MOB_NONE;
+    int cur = 0;
+    for (int i = 0; i < MOB_MAX; ++i) {
+        const Mob *m = &w->mobs[i];
+        if (!m->alive || m->faction == 0 || m->centroid_n < 12) continue;
+        if (cur == idx) return i;
+        cur++;
+    }
+    return MOB_NONE;
+}
+
 typedef struct {
     uint32_t agent;
     float k1;
@@ -5694,6 +5706,7 @@ void mob_snap_formation(World *w, MobId id) {
         s->vx[a] = 0.0f;
         s->vy[a] = 0.0f;
         s->theta[a] = m->form_theta;
+        s->render_facing[a] = m->form_theta;
         if (w->terrain_enabled) {
             float zg = 0.0f;
             world_sample_terrain(w, nx, ny, &zg, NULL, NULL);
@@ -5733,6 +5746,7 @@ void mob_deploy_formation(World *w, MobId id, Vec2 anchor, float facing_rad,
         s->vx[(size_t)king_agent] = 0.0f;
         s->vy[(size_t)king_agent] = 0.0f;
         s->theta[(size_t)king_agent] = facing_rad;
+        s->render_facing[(size_t)king_agent] = facing_rad;
         if (w->terrain_enabled) {
             float zg = 0.0f;
             world_sample_terrain(w, kx, ky, &zg, NULL, NULL);
@@ -5987,6 +6001,14 @@ static void tick_combat(World *w) {
         float base_cd = is_cav ? ((cav_spd_a < 1.8f && v_close < 1.5f) ? 0.98f : 0.72f) : 0.86f;
         s->attack_cd[a] = (base_cd + world_randf(w) * 0.28f) * fatigue_cd;
 
+        /* Visual-only V3 melee swing & frontal shield-block feedback timers */
+        s->atk_anim_t[a] = 0.15f;
+        s->atk_anim_dir[a] = atan2f(ny, nx);
+        if (def_in_form && s->unit_type[b] == UNIT_INFANTRY &&
+            def_shape != FORM_SKIRMISH && (facing_dot >= 0.35f || def_360)) {
+            s->block_anim_t[b] = 0.12f;
+        }
+
         /* Grounded, capped physical knockback impulse (heavy shield push, not marble billiards) */
         float kb_m_s = is_cav ? (0.45f + 0.75f * fminf(1.0f, charge_bonus / 28.0f))
                               : (0.16f + 0.16f * fminf(1.0f, charge_bonus / 12.0f));
@@ -6005,6 +6027,11 @@ static void tick_combat(World *w) {
             s->state[b] = AGENT_DEAD;
             s->vx[b] = 0.0f;
             s->vy[b] = 0.0f;
+            /* Visual-only V3 hit-flash + knockback slide/fade into corpse */
+            s->death_anim_t[b] = 0.35f;
+            float slide_px = (is_cav ? 1.05f : 0.65f) * S;
+            s->death_dx[b] = nx * slide_px;
+            s->death_dy[b] = ny * slide_px;
             corpse_density_add(w, s->x[b], s->y[b]);
             int was_leader = (s->role[b] == ROLE_LEADER);
             if (was_leader) {
@@ -6623,6 +6650,8 @@ static void tick_ranged(World *w) {
 
         /* Orient toward firing direction, consume quiver ammo & draw stamina, reset cooldown */
         s->theta[a] = atan2f(ny, nx);
+        s->atk_anim_t[a] = 0.14f;
+        s->atk_anim_dir[a] = s->theta[a];
         if (is_archer) {
             if (s->ammo[a] > 0) s->ammo[a]--;
             float draw_fat = (s->stamina[a] < 0.35f) ? 1.30f :
@@ -6692,10 +6721,12 @@ static void tick_ranged(World *w) {
                 /* 360-deg testudo/shield circle overhead cover (~82% mitigation for arrows) */
                 arc_mult = is_archer ? 0.18f : 0.42f;
                 morale_shock = is_archer ? 0.012f : 0.016f;
+                s->block_anim_t[victim] = 0.12f;
             } else if (t_shielded_inf && t_shape == FORM_SQUARE) {
                 /* 4-faced shielded square (~80% mitigation for arrows, light suppression) */
                 arc_mult = is_archer ? 0.20f : 0.48f;
                 morale_shock = is_archer ? 0.018f : 0.026f;
+                s->block_anim_t[victim] = 0.12f;
             } else if (facing_dot < -0.20f) {
                 /* Rear arc: unshielded back, devastating lethality & morale shock */
                 arc_mult = 1.85f;
@@ -6707,6 +6738,7 @@ static void tick_ranged(World *w) {
             } else if (t_shielded_inf) {
                 /* Frontal arc of shielded infantry: sharp arrow block + light suppression;
                    heavy javelins partially pierce/weigh down frontal shields */
+                s->block_anim_t[victim] = 0.12f;
                 if (!is_archer) {
                     arc_mult = 0.52f;
                     morale_shock = 0.022f;
@@ -6737,6 +6769,9 @@ static void tick_ranged(World *w) {
             s->state[victim] = AGENT_DEAD;
             s->vx[victim] = 0.0f;
             s->vy[victim] = 0.0f;
+            s->death_anim_t[victim] = 0.35f;
+            s->death_dx[victim] = nx * (0.45f * S);
+            s->death_dy[victim] = ny * (0.45f * S);
             corpse_density_add(w, s->x[victim], s->y[victim]);
             if (s->role[victim] == ROLE_LEADER) {
                 Mob *mt_ldr = (victim < w->map_cap) ? mob_ptr(w, w->agent_mob[victim]) : NULL;
@@ -7584,6 +7619,94 @@ static void tick_target_pursuit(World *w) {
     }
 }
 
+/* Visual-only Phase V2/V3 animation update: turn-rate limited render_facing with low-speed
+   jitter deadzone, stride phase accumulation, and combat/death animation timer decay.
+   Strictly read-only on physics/combat state and never touches RNG or world_state_hash. */
+static void tick_visual_anims(World *w) {
+    if (!w || !w->combat_enabled || !w->swarm) return;
+    Swarm *s = w->swarm;
+    float S = w->px_per_meter > 0.1f ? w->px_per_meter : 25.0f;
+    float inv_S = 1.0f / S;
+
+    for (size_t a = 0; a < s->count; ++a) {
+        if (s->state[a] == AGENT_DEAD || s->state[a] == AGENT_CAPTURED) {
+            if (s->death_anim_t[a] > 0.0f) {
+                s->death_anim_t[a] = fmaxf(0.0f, s->death_anim_t[a] - PHYSICS_DT);
+            }
+            if (s->atk_anim_t[a] > 0.0f) {
+                s->atk_anim_t[a] = fmaxf(0.0f, s->atk_anim_t[a] - PHYSICS_DT);
+            }
+            if (s->block_anim_t[a] > 0.0f) {
+                s->block_anim_t[a] = fmaxf(0.0f, s->block_anim_t[a] - PHYSICS_DT);
+            }
+            continue;
+        }
+
+        float vx = s->vx[a];
+        float vy = s->vy[a];
+        float speed_ms = sqrtf(vx * vx + vy * vy) * inv_S;
+        const Mob *m = (a < w->map_cap) ? mob_ptr_c(w, w->agent_mob[a]) : NULL;
+
+        float form_facing = s->render_facing[a];
+        int has_form = (m && m->mode == MODE_FORMATION);
+        if (has_form) {
+            form_facing = m->form_theta;
+            if (m->form_shape == FORM_RING || m->form_shape == FORM_SQUARE) {
+                float rdx = s->x[a] - m->form_x;
+                float rdy = s->y[a] - m->form_y;
+                if (rdx * rdx + rdy * rdy > 1.0f) form_facing = atan2f(rdy, rdx);
+            }
+        }
+
+        float desired = s->render_facing[a];
+        if (s->atk_anim_t[a] > 0.0f) {
+            /* Smoothly turn toward attack target during swing/volley */
+            desired = s->atk_anim_dir[a];
+        } else if (s->state[a] == AGENT_ROUTING) {
+            if (speed_ms >= 0.20f) desired = atan2f(vy, vx);
+            else desired = s->theta[a];
+        } else if (speed_ms < 0.20f) {
+            /* Low-speed jitter deadzone: hold facing or align smoothly to formation facing */
+            desired = has_form ? form_facing : s->render_facing[a];
+        } else if (has_form) {
+            /* Marching formation faces velocity when far from slot; otherwise holds formation facing */
+            int far_from_slot = 0;
+            if (w->has_slot && a < w->map_cap && w->has_slot[a]) {
+                float sdx = w->slot_x[a] - s->x[a];
+                float sdy = w->slot_y[a] - s->y[a];
+                far_from_slot = (sdx * sdx + sdy * sdy > (1.8f * S) * (1.8f * S));
+            }
+            if (speed_ms >= 0.75f && far_from_slot) desired = atan2f(vy, vx);
+            else desired = form_facing;
+        } else {
+            desired = atan2f(vy, vx);
+        }
+
+        float max_rate = (s->unit_type[a] == UNIT_CAVALRY) ? 3.0f : 5.2f;
+        float max_step = max_rate * PHYSICS_DT;
+        float delta = wrap_angle(desired - s->render_facing[a]);
+        if (delta > max_step) delta = max_step;
+        else if (delta < -max_step) delta = -max_step;
+        s->render_facing[a] = wrap_angle(s->render_facing[a] + delta);
+
+        /* Stride phase accumulation for walking shoulder sway (speed > 0.25 m/s) */
+        if (speed_ms > 0.25f) {
+            float freq = (s->unit_type[a] == UNIT_CAVALRY) ? 7.5f : 9.5f;
+            float pace = fminf(2.2f, speed_ms / 1.35f);
+            float ph = s->stride_phase[a] + freq * pace * PHYSICS_DT;
+            if (ph > 6.2831853f) ph -= 6.2831853f;
+            s->stride_phase[a] = ph;
+        }
+
+        if (s->atk_anim_t[a] > 0.0f) {
+            s->atk_anim_t[a] = fmaxf(0.0f, s->atk_anim_t[a] - PHYSICS_DT);
+        }
+        if (s->block_anim_t[a] > 0.0f) {
+            s->block_anim_t[a] = fmaxf(0.0f, s->block_anim_t[a] - PHYSICS_DT);
+        }
+    }
+}
+
 void world_step(World *w) {
     if (!w || !ensure_maps(w)) return;
     clock_t t0 = w->skip_metrics ? (clock_t)0 : clock();
@@ -7790,6 +7913,7 @@ void world_step(World *w) {
         w->desy[a] *= w->spd[a];
     }
     step_evac_physics(w);
+    tick_visual_anims(w);
     if (!w->skip_metrics) {
         measure_overlap(w);
         w->last_step_ms = 1000.0 * (double)(clock() - t0) / (double)CLOCKS_PER_SEC;
