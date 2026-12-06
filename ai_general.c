@@ -187,8 +187,9 @@ GeneralGenome ai_general_preset(GeneralStyle style) {
     return g;
 }
 
-static WegoOrder make_ai_order(const World *w, uint8_t fac, MobId mob, Vec2 anchor, float facing,
-                               int shape, float frontage_m, int ranks, int drill, float delay_s) {
+static WegoOrder make_ai_order_margin(const World *w, uint8_t fac, MobId mob, Vec2 anchor, float facing,
+                                      int shape, float frontage_m, int ranks, int drill, float delay_s,
+                                      float edge_margin_m) {
     WegoOrder o;
     memset(&o, 0, sizeof(o));
     o.active = 1;
@@ -196,16 +197,22 @@ static WegoOrder make_ai_order(const World *w, uint8_t fac, MobId mob, Vec2 anch
     int cn = world_cmd_find_mob(w, mob);
     o.cmd_node = cn;
     o.mob_id = mob;
-    o.anchor = clamp_map(anchor.x, anchor.y);
+    float sp = (shape == FORM_WEDGE) ? 1.00f : 0.80f;
+    o.anchor = world_clamp_formation_anchor(w, mob, anchor, facing, shape, frontage_m, ranks, sp, edge_margin_m);
     o.facing_rad = facing;
     o.shape = shape;
     o.frontage_m = frontage_m;
     o.target_ranks = ranks;
-    o.spacing_m = (shape == FORM_WEDGE) ? 1.00f : 0.80f;
+    o.spacing_m = sp;
     o.doctrine = drill;
     float relay_s = (cn != CMD_NONE) ? world_cmd_node_relay_delay(w, cn) : 0.0f;
     o.delay_s = delay_s + relay_s;
     return o;
+}
+
+static WegoOrder make_ai_order(const World *w, uint8_t fac, MobId mob, Vec2 anchor, float facing,
+                               int shape, float frontage_m, int ranks, int drill, float delay_s) {
+    return make_ai_order_margin(w, fac, mob, anchor, facing, shape, frontage_m, ranks, drill, delay_s, 4.5f);
 }
 
 /* Sample nearby terrain to find highest ground within ~6.5 m */
@@ -519,6 +526,8 @@ void world_wego_ai_deploy_genome(World *w, uint8_t faction, const GeneralGenome 
         }
 
         separate_anchor(&anchor, placed, n_placed, zone, 58.0f);
+        anchor = world_clamp_formation_anchor(w, mid, anchor, base_face, FORM_LINE, front_m, ranks, 0.78f, 4.5f);
+        anchor = clamp_zone(anchor.x, anchor.y, zone);
         placed[n_placed++] = anchor;
 
         mob_set_doctrine(w, mid, doc);
@@ -548,9 +557,12 @@ void world_wego_ai_deploy_genome(World *w, uint8_t faction, const GeneralGenome 
         }
 
         separate_anchor(&anchor, placed, n_placed, zone, 54.0f);
+        float aface = atan2f(300.0f - anchor.y, 400.0f - anchor.x);
+        anchor = world_clamp_formation_anchor(w, mid, anchor, aface, FORM_SKIRMISH, 12.0f, 2, 0.80f, 4.5f);
+        anchor = clamp_zone(anchor.x, anchor.y, zone);
+        aface = atan2f(300.0f - anchor.y, 400.0f - anchor.x);
         placed[n_placed++] = anchor;
 
-        float aface = atan2f(300.0f - anchor.y, 400.0f - anchor.x);
         mob_set_doctrine(w, mid, DRILL_SKIRMISH);
         mob_set_formation_flex(w, mid, 0.0f);
         mob_deploy_formation(w, mid, anchor, aface, FORM_SKIRMISH, 12.0f, 2, 0.80f);
@@ -567,11 +579,36 @@ void world_wego_ai_deploy_genome(World *w, uint8_t faction, const GeneralGenome 
         Vec2 anchor = clamp_zone(ax, ay, zone);
 
         separate_anchor(&anchor, placed, n_placed, zone, 58.0f);
+        anchor = world_clamp_formation_anchor(w, mid, anchor, base_face, FORM_WEDGE, 0.0f, 0, 1.05f, 4.5f);
+        anchor = clamp_zone(anchor.x, anchor.y, zone);
         placed[n_placed++] = anchor;
 
         mob_set_doctrine(w, mid, DRILL_NONE);
         mob_set_formation_flex(w, mid, 0.0f);
         mob_deploy_formation(w, mid, anchor, base_face, FORM_WEDGE, 0.0f, 0, 1.05f);
+    }
+
+    /* 4b. Deploy King & Royal Guard 12m behind combat center of mass, >= 9m away from borders/corners */
+    if (has_king && n_placed > 0) {
+        MobId kmob = world_agent_mob(w, (size_t)king_a);
+        if (kmob != MOB_NONE) {
+            float cmx = 0.0f, cmy = 0.0f;
+            for (int k = 0; k < n_placed; ++k) {
+                cmx += placed[k].x;
+                cmy += placed[k].y;
+            }
+            cmx /= (float)n_placed;
+            cmy /= (float)n_placed;
+            float kpad = fmaxf(9.0f * S, 85.0f);
+            if (kpad > 0.32f * (float)WIN_HEIGHT) kpad = 0.32f * (float)WIN_HEIGHT;
+            Vec2 kpos = vec2(clampf_val(cmx - fwd * 12.0f * S, kpad, (float)WIN_WIDTH - kpad),
+                             clampf_val(cmy, kpad, (float)WIN_HEIGHT - kpad));
+            kpos = clamp_zone(kpos.x, kpos.y, zone);
+            kpos.x = clampf_val(kpos.x, kpad, (float)WIN_WIDTH - kpad);
+            kpos.y = clampf_val(kpos.y, kpad, (float)WIN_HEIGHT - kpad);
+            mob_set_retreat(w, kmob, kpos);
+            mob_deploy_formation(w, kmob, kpos, base_face, FORM_LINE, 0.0f, 1, 0.80f);
+        }
     }
 
     /* 5. Build general-specific command hierarchy (squads, regiments, hop delay) */
@@ -626,16 +663,21 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
     float en_strength_frac = (en_total_combat > 0) ? ((float)en_active_combat / (float)en_total_combat) : 0.0f;
     int enemy_broken = (en_total_combat > 0 && en_strength_frac < g.cleanup_broken_frac);
 
-    /* Count friendly combat mobs and check whether vanguard is already engaged (for reserve timing) */
+    /* Count friendly combat mobs, battle-line center of mass, and engagement state */
     int friendly_combat_mobs = 0;
     int my_engaged = 0;
     float my_line_cx = 0.0f, my_line_cy = 0.0f;
     int my_line_n = 0;
+    float army_cm_x = 0.0f, army_cm_y = 0.0f;
+    int army_cm_w = 0;
     for (int i = 0; i < slots; ++i) {
         const MobIntel *al = &info[i];
         if (!al->alive || al->faction != faction) continue;
         if (is_royal_guard_or_king(w, al, S, has_my_king, my_kx, my_ky, g.king_guard_radius_m)) continue;
         friendly_combat_mobs++;
+        army_cm_x += al->cx * (float)al->alive_n;
+        army_cm_y += al->cy * (float)al->alive_n;
+        army_cm_w += al->alive_n;
         if (al->unit_type == UNIT_INFANTRY && al->ai_mode != AI_RESERVE) {
             my_line_cx += al->cx;
             my_line_cy += al->cy;
@@ -651,6 +693,10 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
     if (my_line_n > 0) {
         my_line_cx /= (float)my_line_n;
         my_line_cy /= (float)my_line_n;
+    }
+    if (army_cm_w > 0) {
+        army_cm_x /= (float)army_cm_w;
+        army_cm_y /= (float)army_cm_w;
     }
 
     /* Find closest enemy threat to our King */
@@ -691,6 +737,33 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
     float w_tac = g.w_tac;
     float king_rescue_r = 16.5f + g.king_guard_radius_m; /* ~24.0 m at default 7.5 m */
     float fwd = (faction == 1) ? 1.0f : -1.0f;
+
+    /* Steer friendly King & Royal Guard 10-15m behind active battle line, >= 9m from borders/corners */
+    if (has_my_king && army_cm_w > 0) {
+        MobId kmob = world_agent_mob(w, (size_t)my_king_a);
+        if (kmob != MOB_NONE) {
+            float kpad = fmaxf(9.0f * S, 85.0f);
+            if (kpad > 0.32f * (float)WIN_HEIGHT) kpad = 0.32f * (float)WIN_HEIGHT;
+            float stand_m = clampf_val(12.5f + (g.w_def - g.w_agg) * 2.0f, 10.0f, 15.0f);
+            float tx = army_cm_x - fwd * stand_m * S;
+            float ty = army_cm_y;
+            /* Sidestep away from nearby enemy threat without retreating into a corner */
+            if (king_threat >= 0 && d_king_threat < 14.0f) {
+                const MobIntel *kt = &info[king_threat];
+                float ex = tx - kt->cx;
+                float ey = ty - kt->cy;
+                float ed = hypotf(ex, ey);
+                if (ed > 1e-3f) {
+                    tx += (ex / ed) * 4.5f * S;
+                    ty += (ey / ed) * 4.5f * S;
+                }
+            }
+            tx = clampf_val(tx, kpad, (float)WIN_WIDTH - kpad);
+            ty = clampf_val(ty, kpad, (float)WIN_HEIGHT - kpad);
+            mob_set_goal(w, kmob, vec2(tx, ty));
+            mob_set_retreat(w, kmob, vec2(tx, ty));
+        }
+    }
 
     int king_rescuer_assigned = 0;
 
@@ -756,8 +829,8 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                 mob_set_formation_flex(w, me->id, 0.0f);
                 world_wego_queue_order(w, &aord);
             } else {
-                WegoOrder kord = make_ai_order(w, faction, me->id, vec2(en_kx, en_ky), kface,
-                                               FORM_WEDGE, 0.0f, 0, DRILL_PUSH, 0.0f);
+                WegoOrder kord = make_ai_order_margin(w, faction, me->id, vec2(en_kx, en_ky), kface,
+                                                      FORM_WEDGE, 0.0f, 0, DRILL_PUSH, 0.0f, 1.5f);
                 mob_set_formation_flex(w, me->id, 0.0f);
                 mob_set_target_king(w, me->id, enemy_fac);
                 world_wego_queue_order(w, &kord);
@@ -793,8 +866,8 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                 king_cap_play = np;
                 plays[np].score = (90.0f + (16.0f - d_en_king) * 2.5f) * w_agg;
                 plays[np].flex_m = 0.0f;
-                plays[np].order = make_ai_order(w, faction, me->id, vec2(en_kx, en_ky), kface,
-                                                FORM_WEDGE, 0.0f, 0, DRILL_PUSH, 0.0f);
+                plays[np].order = make_ai_order_margin(w, faction, me->id, vec2(en_kx, en_ky), kface,
+                                                       FORM_WEDGE, 0.0f, 0, DRILL_PUSH, 0.0f, 1.5f);
                 np++;
             }
 
@@ -944,8 +1017,8 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                 king_cap_play = np;
                 plays[np].score = (94.0f + (16.0f - d_en_king) * 2.5f) * w_agg;
                 plays[np].flex_m = 0.0f;
-                plays[np].order = make_ai_order(w, faction, me->id, vec2(en_kx, en_ky), kface,
-                                                FORM_WEDGE, 0.0f, 0, DRILL_PUSH, 0.0f);
+                plays[np].order = make_ai_order_margin(w, faction, me->id, vec2(en_kx, en_ky), kface,
+                                                       FORM_WEDGE, 0.0f, 0, DRILL_PUSH, 0.0f, 1.5f);
                 np++;
             }
 
@@ -1098,7 +1171,11 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
         if (rand_amt > 0.01f && best_p != king_cap_play) {
             float jx = (world_randf(w) - 0.5f) * 2.0f * (rand_amt * 1.4f * S);
             float jy = (world_randf(w) - 0.5f) * 2.0f * (rand_amt * 1.4f * S);
-            chosen.anchor = clamp_map(chosen.anchor.x + jx, chosen.anchor.y + jy);
+            chosen.anchor = world_clamp_formation_anchor(w, me->id,
+                                                         vec2(chosen.anchor.x + jx, chosen.anchor.y + jy),
+                                                         chosen.facing_rad, chosen.shape,
+                                                         chosen.frontage_m, chosen.target_ranks,
+                                                         chosen.spacing_m, 4.5f);
         }
         mob_set_formation_flex(w, me->id, plays[best_p].flex_m);
         world_wego_queue_order(w, &chosen);

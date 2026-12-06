@@ -222,6 +222,9 @@ void     mob_set_formation_auto(World *world, MobId id, Vec2 anchor, float facin
 void     mob_snap_formation(World *world, MobId id);
 void     mob_deploy_formation(World *world, MobId id, Vec2 anchor, float facing_rad,
                               int shape, float frontage_m, int target_ranks, float spacing_m);
+Vec2     world_clamp_formation_anchor(const World *world, MobId id, Vec2 anchor, float facing_rad,
+                                      int shape, float frontage_m, int target_ranks, float spacing_m,
+                                      float edge_margin_m);
 int      mob_formation_info(const World *world, MobId id, Vec2 *anchor, float *facing_rad,
                             int *shape, float *frontage_m, int *target_ranks, float *spacing_m);
 void     mob_set_formation_shape(World *world, MobId id, int shape, int anchor_agent, float offset_m);
@@ -241,6 +244,8 @@ int      world_king_agent(const World *world, uint8_t faction);
 float    world_king_capture(const World *world, uint8_t faction);
 int      world_king_captured(const World *world, uint8_t faction);
 int      world_king_isolated(const World *world, uint8_t faction);
+int      world_king_pinned(const World *world, uint8_t faction);
+int      world_king_abandoned(const World *world, uint8_t faction);
 int      world_leaders_alive(const World *world, uint8_t faction);
 void     world_faction_stats(const World *world, uint8_t faction, int *active, int *routing, int *dead);
 int      world_arrow_count(const World *world);

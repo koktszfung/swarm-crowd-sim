@@ -379,7 +379,8 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
         } else if (is_combat && swarm->role[i] == ROLE_KING) {
             float cap = swarm->capture[i];
             int isolated = world_king_isolated(world, swarm->faction[i]);
-            king_cornered = (swarm->state[i] == AGENT_ACTIVE && (isolated || cap > 0.20f));
+            int pinned = world_king_pinned(world, swarm->faction[i]);
+            king_cornered = (swarm->state[i] == AGENT_ACTIVE && (isolated || pinned > 0 || cap > 0.20f));
             if (swarm->state[i] == AGENT_CAPTURED) {
                 hr = 216; hg = 210; hb = 204;
                 head_off = -0.18f;
@@ -420,13 +421,31 @@ void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario
             ops->thick_line(ops->ctx, px + 1.0f, py - 18.0f, px + 12.0f, py - 14.5f, 1.3f, 255, 220, 92);
         } else if (is_combat && swarm->role[i] == ROLE_KING) {
             float cap = swarm->capture[i];
+            int pinned = world_king_pinned(world, swarm->faction[i]);
             if (king_cornered) {
-                /* Distressed warning halo replaces proud royal gold when guard is gone or under pressure */
+                /* Distressed warning halo replaces proud royal gold when guard is gone, pinned, or under pressure */
                 uint8_t wr = 242;
-                uint8_t wg = (cap > 0.25f) ? 74 : 146;
-                uint8_t wb = (cap > 0.25f) ? 58 : 54;
+                uint8_t wg = (cap > 0.25f || pinned >= 2) ? 68 : 142;
+                uint8_t wb = (cap > 0.25f || pinned >= 2) ? 54 : 52;
                 ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 5.2f, 1.0f, 2.2f, wr, wg, wb);
                 ops->ring_arc(ops->ctx, swarm->x[i], swarm->y[i], swarm->r[i] + 8.2f, 0.75f, 1.3f, 255, 198, 120);
+                if (pinned > 0) {
+                    /* Cornered / boundary-pinned warning brackets around halo (2=border, 4=corner) */
+                    float br_r = swarm->r[i] + 10.5f;
+                    float tick = 4.2f;
+                    int n_br = (pinned >= 2) ? 4 : 2;
+                    uint8_t pr = (pinned >= 2) ? 242 : 248;
+                    uint8_t pg = (pinned >= 2) ? 56  : 158;
+                    uint8_t pb = (pinned >= 2) ? 52  : 46;
+                    for (int bi = 0; bi < n_br; ++bi) {
+                        float ang = 0.785398f + (float)bi * 1.570796f;
+                        float cxp = swarm->x[i] + cosf(ang) * br_r;
+                        float cyp = swarm->y[i] + sinf(ang) * br_r;
+                        float tx = -sinf(ang) * tick;
+                        float ty =  cosf(ang) * tick;
+                        ops->thick_line(ops->ctx, cxp - tx, cyp - ty, cxp + tx, cyp + ty, 2.0f, pr, pg, pb);
+                    }
+                }
                 if (cap < 0.55f) {
                     /* Hunched defensive guard bar in front of cornered King */
                     float fx = swarm->x[i] + ct * swarm->r[i] * 0.72f;

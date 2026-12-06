@@ -187,27 +187,35 @@ static void build_war_shukai(World *w, Scenario *sc, uint32_t seed) {
                                   2.0f * S, 0.06f * S, 0.0f, 1.0f, 0.0f, 0x2B59C3u);
     /* 1. Blue Center Shield Wall */
     MobId b_center = mob_create(w, b_inf_p);
-    mob_spawn_rect(w, b_center, (size_t)inf_center, region_rect(210.0f, 210.0f, 115.0f, 180.0f), seed + 1u);
+    mob_spawn_rect(w, b_center, (size_t)inf_center, region_rect(235.0f, 195.0f, 95.0f, 210.0f), seed + 1u);
     mob_assign_masses(w, b_center, 85.0f, 95.0f);
     mob_set_faction(w, b_center, 1);
     mob_set_unit_type(w, b_center, UNIT_INFANTRY);
-    mob_set_formation_auto(w, b_center, vec2(325.0f, 300.0f), 0.0f, FORM_LINE, 0.0f, 5, 0.78f);
+    {
+        Vec2 anc = world_clamp_formation_anchor(w, b_center, vec2(325.0f, 300.0f), 0.0f,
+                                                FORM_LINE, 26.0f, 0, 0.78f, 4.5f);
+        mob_set_formation_auto(w, b_center, anc, 0.0f, FORM_LINE, 26.0f, 0, 0.78f);
+    }
     mob_set_doctrine(w, b_center, DRILL_YIELD);
     mob_set_tactical_ai(w, b_center, AI_HOLD_COUNTER);
-    mob_set_retreat(w, b_center, vec2(35.0f, 300.0f));
+    mob_set_retreat(w, b_center, vec2(85.0f, 300.0f));
 
     /* 2. Blue Northern Hilltop Archers */
     MobParams b_arch_p = b_inf_p;
     b_arch_p.v0 = 1.55f * S;
     b_arch_p.colour = 0x38BDF8u;
     MobId b_arch = mob_create(w, b_arch_p);
-    mob_spawn_rect(w, b_arch, (size_t)arch_n, region_rect(200.0f, 80.0f, 105.0f, 75.0f), seed + 7u);
+    mob_spawn_rect(w, b_arch, (size_t)arch_n, region_rect(195.0f, 75.0f, 105.0f, 75.0f), seed + 7u);
     mob_assign_masses(w, b_arch, 70.0f, 80.0f);
     mob_set_faction(w, b_arch, 1);
     mob_set_unit_type(w, b_arch, UNIT_ARCHER);
-    mob_set_formation_auto(w, b_arch, vec2(265.0f, 118.0f), 0.30f, FORM_SKIRMISH, 0.0f, 2, 0.80f);
+    {
+        Vec2 anc = world_clamp_formation_anchor(w, b_arch, vec2(265.0f, 128.0f), 0.25f,
+                                                FORM_SKIRMISH, 18.0f, 0, 0.65f, 4.5f);
+        mob_set_formation_auto(w, b_arch, anc, 0.25f, FORM_SKIRMISH, 18.0f, 0, 0.65f);
+    }
     mob_set_doctrine(w, b_arch, DRILL_SKIRMISH);
-    mob_set_retreat(w, b_arch, vec2(35.0f, 110.0f));
+    mob_set_retreat(w, b_arch, vec2(85.0f, 130.0f));
 
     /* 3. Blue Southern Heavy Cavalry Wing (with mounted Leader embedded inside the mob) */
     MobParams b_cav_p = b_inf_p;
@@ -215,42 +223,50 @@ static void build_war_shukai(World *w, Scenario *sc, uint32_t seed) {
     b_cav_p.tau = 0.85f;
     b_cav_p.colour = 0x1D4ED8u;
     MobId b_cav = mob_create(w, b_cav_p);
-    mob_spawn_rect(w, b_cav, (size_t)cav_n, region_rect(155.0f, 435.0f, 125.0f, 95.0f), seed + 13u);
+    mob_spawn_rect(w, b_cav, (size_t)cav_n, region_rect(170.0f, 415.0f, 115.0f, 95.0f), seed + 13u);
     mob_set_faction(w, b_cav, 1);
     mob_set_unit_type(w, b_cav, UNIT_CAVALRY);
     int b_cav_ldr = first_agent(w, b_cav);
     if (b_cav_ldr >= 0) world_set_agent_role(w, (size_t)b_cav_ldr, ROLE_LEADER, 450.0f, 540.0f, 0.37f * S);
-    mob_set_formation_auto(w, b_cav, vec2(270.0f, 485.0f), 0.0f, FORM_WEDGE, 0.0f, 0, 1.05f);
-    mob_set_retreat(w, b_cav, vec2(35.0f, 485.0f));
+    {
+        Vec2 anc = world_clamp_formation_anchor(w, b_cav, vec2(275.0f, 460.0f), 0.0f,
+                                                FORM_WEDGE, 0.0f, 0, 1.05f, 4.5f);
+        mob_set_formation_auto(w, b_cav, anc, 0.0f, FORM_WEDGE, 0.0f, 0, 1.05f);
+    }
+    mob_set_retreat(w, b_cav, vec2(85.0f, 460.0f));
 
     /* 4. Blue Reserve / Flank Corps */
     MobParams b_res_p = b_inf_p;
     b_res_p.v0 = 1.45f * S;
     b_res_p.colour = 0x60A5FAu;
     MobId b_res = mob_create(w, b_res_p);
-    mob_spawn_rect(w, b_res, (size_t)flank_n, region_rect(125.0f, 235.0f, 75.0f, 130.0f), seed + 19u);
+    mob_spawn_rect(w, b_res, (size_t)flank_n, region_rect(140.0f, 225.0f, 68.0f, 150.0f), seed + 19u);
     mob_assign_masses(w, b_res, 84.0f, 94.0f);
     mob_set_faction(w, b_res, 1);
     mob_set_unit_type(w, b_res, UNIT_INFANTRY);
-    mob_set_formation_auto(w, b_res, vec2(190.0f, 300.0f), 0.0f, FORM_LINE, 0.0f, 4, 0.78f);
+    {
+        Vec2 anc = world_clamp_formation_anchor(w, b_res, vec2(205.0f, 300.0f), 0.0f,
+                                                FORM_LINE, 18.0f, 0, 0.78f, 4.5f);
+        mob_set_formation_auto(w, b_res, anc, 0.0f, FORM_LINE, 18.0f, 0, 0.78f);
+    }
     mob_set_tactical_ai(w, b_res, AI_RESERVE);
-    mob_set_retreat(w, b_res, vec2(35.0f, 300.0f));
+    mob_set_retreat(w, b_res, vec2(85.0f, 300.0f));
 
-    /* 5. Blue King + 42-man Elite Royal Guard Ring */
+    /* 5. Blue King + Elite Royal Guard Ring (positioned rear-center, safely away from borders) */
     MobParams bk_p = b_inf_p;
     bk_p.v0 = 1.15f * S;
     bk_p.colour = 0x1E3A8Au;
     MobId bk_mob = mob_create(w, bk_p);
-    world_place_in_mob(w, bk_mob, 0.30f * S, 95.0f, 300.0f);
+    world_place_in_mob(w, bk_mob, 0.30f * S, 120.0f, 300.0f);
     int b_king = first_agent(w, bk_mob);
     mob_set_faction(w, bk_mob, 1);
     if (b_king >= 0) world_set_agent_role(w, (size_t)b_king, ROLE_KING, 550.0f, 105.0f, 0.30f * S);
-    mob_set_goal(w, bk_mob, vec2(95.0f, 300.0f));
+    mob_set_goal(w, bk_mob, vec2(120.0f, 300.0f));
     mob_set_approach(w, bk_mob, 10.0f, 28.0f);
-    mob_set_retreat(w, bk_mob, vec2(35.0f, 300.0f));
+    mob_set_retreat(w, bk_mob, vec2(110.0f, 300.0f));
 
     MobId b_guard = mob_create(w, b_inf_p);
-    mob_spawn_disc(w, b_guard, (size_t)guard_n, region_disc(95.0f, 300.0f, 36.0f), seed + 23u);
+    mob_spawn_disc(w, b_guard, (size_t)guard_n, region_disc(120.0f, 300.0f, 32.0f), seed + 23u);
     mob_assign_masses(w, b_guard, 92.0f, 104.0f);
     mob_set_faction(w, b_guard, 1);
     mob_set_unit_type(w, b_guard, UNIT_INFANTRY);
@@ -260,37 +276,45 @@ static void build_war_shukai(World *w, Scenario *sc, uint32_t seed) {
             if (world_agent_mob(w, a) == b_guard) gs->hp[a] = 210.0f;
         }
     }
-    mob_set_formation(w, b_guard, vec2(95.0f, 300.0f), 0.0f, 14, 0.70f);
+    mob_set_formation(w, b_guard, vec2(120.0f, 300.0f), 0.0f, 14, 0.70f);
     mob_set_formation_shape(w, b_guard, FORM_RING, b_king, 0.0f);
     mob_set_doctrine(w, b_guard, DRILL_BRACE);
-    mob_set_retreat(w, b_guard, vec2(35.0f, 300.0f));
+    mob_set_retreat(w, b_guard, vec2(110.0f, 300.0f));
 
     /* ==================== RED ARMY (EAST — SYMMETRIC COMBINED ARMS) ==================== */
     MobParams r_inf_p = params_of(1.35f * S, 0.55f, 0.22f * S, 0.24f * S,
                                   2.0f * S, 0.06f * S, 0.0f, 1.0f, 0.0f, 0xD1495Bu);
     /* 1. Red Center Shield Wall */
     MobId r_center = mob_create(w, r_inf_p);
-    mob_spawn_rect(w, r_center, (size_t)inf_center, region_rect(475.0f, 210.0f, 115.0f, 180.0f), seed + 31u);
+    mob_spawn_rect(w, r_center, (size_t)inf_center, region_rect(470.0f, 195.0f, 95.0f, 210.0f), seed + 31u);
     mob_assign_masses(w, r_center, 85.0f, 95.0f);
     mob_set_faction(w, r_center, 2);
     mob_set_unit_type(w, r_center, UNIT_INFANTRY);
-    mob_set_formation_auto(w, r_center, vec2(475.0f, 300.0f), 3.14159265f, FORM_LINE, 0.0f, 5, 0.78f);
+    {
+        Vec2 anc = world_clamp_formation_anchor(w, r_center, vec2(475.0f, 300.0f), 3.14159265f,
+                                                FORM_LINE, 26.0f, 0, 0.78f, 4.5f);
+        mob_set_formation_auto(w, r_center, anc, 3.14159265f, FORM_LINE, 26.0f, 0, 0.78f);
+    }
     mob_set_doctrine(w, r_center, DRILL_PUSH);
     mob_set_tactical_ai(w, r_center, AI_HOLD_COUNTER);
-    mob_set_retreat(w, r_center, vec2(765.0f, 300.0f));
+    mob_set_retreat(w, r_center, vec2(715.0f, 300.0f));
 
     /* 2. Red Northern Hilltop Archers (symmetric twin ridge) */
     MobParams r_arch_p = r_inf_p;
     r_arch_p.v0 = 1.55f * S;
     r_arch_p.colour = 0xF59E0Bu;
     MobId r_arch = mob_create(w, r_arch_p);
-    mob_spawn_rect(w, r_arch, (size_t)arch_n, region_rect(495.0f, 80.0f, 105.0f, 75.0f), seed + 43u);
+    mob_spawn_rect(w, r_arch, (size_t)arch_n, region_rect(500.0f, 75.0f, 105.0f, 75.0f), seed + 43u);
     mob_assign_masses(w, r_arch, 70.0f, 80.0f);
     mob_set_faction(w, r_arch, 2);
     mob_set_unit_type(w, r_arch, UNIT_ARCHER);
-    mob_set_formation_auto(w, r_arch, vec2(535.0f, 118.0f), 2.84f, FORM_SKIRMISH, 0.0f, 2, 0.80f);
+    {
+        Vec2 anc = world_clamp_formation_anchor(w, r_arch, vec2(535.0f, 128.0f), 2.89159265f,
+                                                FORM_SKIRMISH, 18.0f, 0, 0.65f, 4.5f);
+        mob_set_formation_auto(w, r_arch, anc, 2.89159265f, FORM_SKIRMISH, 18.0f, 0, 0.65f);
+    }
     mob_set_doctrine(w, r_arch, DRILL_SKIRMISH);
-    mob_set_retreat(w, r_arch, vec2(765.0f, 110.0f));
+    mob_set_retreat(w, r_arch, vec2(715.0f, 130.0f));
 
     /* 3. Red Southern Heavy Cavalry Wing (with mounted Leader embedded inside the mob) */
     MobParams r_cav_p = r_inf_p;
@@ -298,42 +322,50 @@ static void build_war_shukai(World *w, Scenario *sc, uint32_t seed) {
     r_cav_p.tau = 0.85f;
     r_cav_p.colour = 0xB91C1Cu;
     MobId r_cav = mob_create(w, r_cav_p);
-    mob_spawn_rect(w, r_cav, (size_t)cav_n, region_rect(520.0f, 435.0f, 125.0f, 95.0f), seed + 53u);
+    mob_spawn_rect(w, r_cav, (size_t)cav_n, region_rect(515.0f, 415.0f, 115.0f, 95.0f), seed + 53u);
     mob_set_faction(w, r_cav, 2);
     mob_set_unit_type(w, r_cav, UNIT_CAVALRY);
     int r_cav_ldr = first_agent(w, r_cav);
     if (r_cav_ldr >= 0) world_set_agent_role(w, (size_t)r_cav_ldr, ROLE_LEADER, 450.0f, 540.0f, 0.37f * S);
-    mob_set_formation_auto(w, r_cav, vec2(530.0f, 485.0f), 3.14159265f, FORM_WEDGE, 0.0f, 0, 1.05f);
-    mob_set_retreat(w, r_cav, vec2(765.0f, 485.0f));
+    {
+        Vec2 anc = world_clamp_formation_anchor(w, r_cav, vec2(525.0f, 460.0f), 3.14159265f,
+                                                FORM_WEDGE, 0.0f, 0, 1.05f, 4.5f);
+        mob_set_formation_auto(w, r_cav, anc, 3.14159265f, FORM_WEDGE, 0.0f, 0, 1.05f);
+    }
+    mob_set_retreat(w, r_cav, vec2(715.0f, 460.0f));
 
     /* 4. Red Reserve / Flank Corps */
     MobParams r_res_p = r_inf_p;
     r_res_p.v0 = 1.45f * S;
     r_res_p.colour = 0xE76F51u;
     MobId r_res = mob_create(w, r_res_p);
-    mob_spawn_rect(w, r_res, (size_t)flank_n, region_rect(600.0f, 235.0f, 75.0f, 130.0f), seed + 37u);
+    mob_spawn_rect(w, r_res, (size_t)flank_n, region_rect(592.0f, 225.0f, 68.0f, 150.0f), seed + 37u);
     mob_assign_masses(w, r_res, 84.0f, 94.0f);
     mob_set_faction(w, r_res, 2);
     mob_set_unit_type(w, r_res, UNIT_INFANTRY);
-    mob_set_formation_auto(w, r_res, vec2(610.0f, 300.0f), 3.14159265f, FORM_LINE, 0.0f, 4, 0.78f);
+    {
+        Vec2 anc = world_clamp_formation_anchor(w, r_res, vec2(595.0f, 300.0f), 3.14159265f,
+                                                FORM_LINE, 18.0f, 0, 0.78f, 4.5f);
+        mob_set_formation_auto(w, r_res, anc, 3.14159265f, FORM_LINE, 18.0f, 0, 0.78f);
+    }
     mob_set_tactical_ai(w, r_res, AI_RESERVE);
-    mob_set_retreat(w, r_res, vec2(765.0f, 300.0f));
+    mob_set_retreat(w, r_res, vec2(715.0f, 300.0f));
 
-    /* 5. Red King + 42-man Elite Royal Guard Ring */
+    /* 5. Red King + Elite Royal Guard Ring (positioned rear-center, safely away from borders) */
     MobParams rk_p = r_inf_p;
     rk_p.v0 = 1.15f * S;
     rk_p.colour = 0x991B1Bu;
     MobId rk_mob = mob_create(w, rk_p);
-    world_place_in_mob(w, rk_mob, 0.30f * S, 705.0f, 300.0f);
+    world_place_in_mob(w, rk_mob, 0.30f * S, 680.0f, 300.0f);
     int r_king = first_agent(w, rk_mob);
     mob_set_faction(w, rk_mob, 2);
     if (r_king >= 0) world_set_agent_role(w, (size_t)r_king, ROLE_KING, 550.0f, 105.0f, 0.30f * S);
-    mob_set_goal(w, rk_mob, vec2(705.0f, 300.0f));
+    mob_set_goal(w, rk_mob, vec2(680.0f, 300.0f));
     mob_set_approach(w, rk_mob, 10.0f, 28.0f);
-    mob_set_retreat(w, rk_mob, vec2(765.0f, 300.0f));
+    mob_set_retreat(w, rk_mob, vec2(690.0f, 300.0f));
 
     MobId r_guard = mob_create(w, r_inf_p);
-    mob_spawn_disc(w, r_guard, (size_t)guard_n, region_disc(705.0f, 300.0f, 36.0f), seed + 61u);
+    mob_spawn_disc(w, r_guard, (size_t)guard_n, region_disc(680.0f, 300.0f, 32.0f), seed + 61u);
     mob_assign_masses(w, r_guard, 92.0f, 104.0f);
     mob_set_faction(w, r_guard, 2);
     mob_set_unit_type(w, r_guard, UNIT_INFANTRY);
@@ -343,10 +375,10 @@ static void build_war_shukai(World *w, Scenario *sc, uint32_t seed) {
             if (world_agent_mob(w, a) == r_guard) gs->hp[a] = 210.0f;
         }
     }
-    mob_set_formation(w, r_guard, vec2(705.0f, 300.0f), 3.14159265f, 14, 0.70f);
+    mob_set_formation(w, r_guard, vec2(680.0f, 300.0f), 3.14159265f, 14, 0.70f);
     mob_set_formation_shape(w, r_guard, FORM_RING, r_king, 0.0f);
     mob_set_doctrine(w, r_guard, DRILL_BRACE);
-    mob_set_retreat(w, r_guard, vec2(765.0f, 300.0f));
+    mob_set_retreat(w, r_guard, vec2(690.0f, 300.0f));
 
     Swarm *sw = world_swarm(w);
     for (size_t i = 0; i < sw->count; ++i) {

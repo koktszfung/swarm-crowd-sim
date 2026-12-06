@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "common.h"
 #include "mob.h"
 #include "ai_general.h"
 
@@ -801,6 +802,106 @@ static void check_target_fleeing_soldiers(void) {
     world_destroy(w);
 }
 
+static int run_king_pin_bench(float kx, float ky, int *out_pinned) {
+    World *w = world_create(128, 32);
+    assert(w != NULL);
+    world_seed(w, 121u);
+    world_enable_combat(w, 1);
+    world_set_evac_physics(w, 1, 2, 14.0f);
+
+    /* Blue army fighting far away so army is NOT collapsed (>15% active), plus King + 2 enemies */
+    MobId b_line = mob_create(w, test_infantry());
+    mob_spawn_rect(w, b_line, 40, region_rect(420.0f, 260.0f, 60.0f, 80.0f), 121u);
+    mob_set_faction(w, b_line, 1); mob_set_unit_type(w, b_line, UNIT_INFANTRY);
+    mob_set_formation_auto(w, b_line, vec2(450.0f, 300.0f), 0.0f, FORM_LINE, 10.0f, 4, 0.80f);
+
+    MobId bkm = mob_create(w, test_infantry());
+    world_place_in_mob(w, bkm, 4.2f, kx, ky);
+    int ka = world_king_agent(w, 1);
+    (void)ka;
+    Swarm *s = world_swarm(w);
+    size_t kidx = s->count - 1;
+    mob_set_faction(w, bkm, 1);
+    world_set_agent_role(w, kidx, ROLE_KING, 550.0f, 105.0f, 4.2f);
+    mob_set_goal(w, bkm, vec2(kx, ky));
+
+    MobId r_atk = mob_create(w, test_infantry());
+    mob_spawn_rect(w, r_atk, 3, region_rect(kx + 10.0f, ky + 4.0f, 14.0f, 14.0f), 122u);
+    mob_set_faction(w, r_atk, 2); mob_set_unit_type(w, r_atk, UNIT_INFANTRY);
+    mob_set_goal(w, r_atk, vec2(kx, ky));
+
+    int cap_step = 999;
+    for (int st = 1; st <= 500; ++st) {
+        world_step(w);
+        if (world_king_captured(w, 1)) {
+            cap_step = st;
+            break;
+        }
+    }
+    if (out_pinned) *out_pinned = world_king_pinned(w, 1);
+    world_destroy(w);
+    return cap_step;
+}
+
+static void check_bounds_and_corner_pinning(void) {
+    /* 1. Footprint-aware clamp keeps wide formation strictly inside map bounds */
+    World *w = world_create(256, 32);
+    assert(w != NULL);
+    world_seed(w, 131u);
+    world_enable_combat(w, 1);
+    world_set_panic_contagion(w, 1);
+    world_set_evac_physics(w, 1, 2, 12.0f);
+
+    MobId inf = mob_create(w, test_infantry());
+    mob_spawn_rect(w, inf, 80, region_rect(100.0f, 200.0f, 80.0f, 120.0f), 131u);
+    mob_set_faction(w, inf, 1); mob_set_unit_type(w, inf, UNIT_INFANTRY);
+
+    Vec2 clamped = world_clamp_formation_anchor(w, inf, vec2(5.0f, 5.0f), 0.0f, FORM_LINE, 18.0f, 4, 0.80f, 4.5f);
+    mob_deploy_formation(w, inf, clamped, 0.0f, FORM_LINE, 18.0f, 4, 0.80f);
+    Swarm *s = world_swarm(w);
+    float min_x = 1e9f, max_x = -1e9f, min_y = 1e9f, max_y = -1e9f;
+    for (size_t a = 0; a < s->count; ++a) {
+        if (s->x[a] < min_x) min_x = s->x[a];
+        if (s->x[a] > max_x) max_x = s->x[a];
+        if (s->y[a] < min_y) min_y = s->y[a];
+        if (s->y[a] > max_y) max_y = s->y[a];
+    }
+    assert(min_x >= 45.0f && max_x <= (float)WIN_WIDTH - 45.0f);
+    assert(min_y >= 45.0f && max_y <= (float)WIN_HEIGHT - 45.0f);
+
+    /* 2. AI King positioning stays behind battle line and >= 9m from borders (not corner) */
+    mob_deploy_formation(w, inf, vec2(440.0f, 320.0f), 0.0f, FORM_LINE, 18.0f, 4, 0.80f);
+    MobId bkm = mob_create(w, test_infantry());
+    world_place_in_mob(w, bkm, 3.6f, 25.0f, 25.0f); /* deliberately start in top-left corner (> 22m from inf) */
+    size_t kidx = s->count - 1;
+    mob_set_faction(w, bkm, 1);
+    world_set_agent_role(w, kidx, ROLE_KING, 550.0f, 105.0f, 3.6f);
+    MobId r_inf = mob_create(w, test_infantry());
+    mob_spawn_rect(w, r_inf, 60, region_rect(580.0f, 240.0f, 80.0f, 120.0f), 132u);
+    mob_set_faction(w, r_inf, 2); mob_set_unit_type(w, r_inf, UNIT_INFANTRY);
+
+    /* Before AI moves him, corner King is >22m from battle line -> abandoned=1 */
+    for (int st = 0; st < 20; ++st) world_step(w);
+    assert(world_king_abandoned(w, 1) == 1);
+
+    /* AI deploy repositions King rear-center >= 9m from borders and restores command presence */
+    world_wego_ai_deploy(w, 1, GEN_TACTICIAN);
+    assert(s->x[kidx] >= 90.0f && s->x[kidx] <= (float)WIN_WIDTH - 90.0f);
+    assert(s->y[kidx] >= 90.0f && s->y[kidx] <= (float)WIN_HEIGHT - 90.0f);
+    for (int st = 0; st < 20; ++st) world_step(w);
+    assert(world_king_abandoned(w, 1) == 0);
+    world_destroy(w);
+
+    /* 3. Corner-pinned King (within 4m of two edges) surrenders much faster than open-field King */
+    int pin_open = 0, pin_corner = 0;
+    int t_open   = run_king_pin_bench(240.0f, 300.0f, &pin_open);
+    int t_corner = run_king_pin_bench(24.0f,   24.0f, &pin_corner);
+    assert(pin_open == 0 && pin_corner == 2);
+    assert(t_corner < t_open);
+    printf("  OK Bounds & Corner Pinning: clamp_y=[%.0f..%.0f], open_cap=%.2fs vs corner_cap=%.2fs (pin=%d)\n",
+           min_y, max_y, t_open * 0.01f, t_corner * 0.01f, pin_corner);
+}
+
 int main(void) {
     const int ns[] = {1, 7, 15, 50, 137, 250};
     const int shapes[] = {FORM_LINE, FORM_WEDGE, FORM_RING, FORM_SQUARE, FORM_SKIRMISH};
@@ -829,6 +930,7 @@ int main(void) {
     printf("=== Phase 2.5 Dynamic King Surrender & Fleeing Pursuit Tests ===\n");
     check_king_surrender();
     check_target_fleeing_soldiers();
+    check_bounds_and_corner_pinning();
     printf("ALL FORMATION, DOCTRINE, HIERARCHY, WEGO & AI TESTS PASSED\n");
     return 0;
 }

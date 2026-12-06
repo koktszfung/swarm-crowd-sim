@@ -14,7 +14,7 @@
 #define FLOW_W 100
 #define FLOW_H 75
 #define FLOW_N (FLOW_W * FLOW_H)
-#define FLOW_CACHE 24
+#define FLOW_CACHE 128
 #define HEAP_MAX (FLOW_N * 8)
 #define CSR_MAX_W 80
 #define CSR_MAX_H 60
@@ -265,6 +265,8 @@ struct World {
     int faction_init_combat[3];
     uint8_t king_isolated[3];
     uint8_t king_collapsed[3];
+    uint8_t king_pinned[3];     /* 0=open, 1=border pinned (<4m), 2=corner pinned (<4m from 2 edges) */
+    uint8_t king_abandoned[3];  /* 1=King >22m from active combat army while engaged */
     ArrowTrace arrows[ARROW_MAX];
     int arrow_count;
     /* Optimization (W2): flat CSR counting-sort spatial grid & 2-tier slow-force cache */
@@ -438,10 +440,9 @@ static int alloc_flow(World *w) {
         !w->smoke || !w->smoke_tmp || !w->height || !w->corpse_density) return 0;
     for (int i = 0; i < FLOW_N; ++i) w->ground[i] = 1.0f;
     for (int i = 0; i < FLOW_CACHE; ++i) {
-        w->flow[i].dist = malloc(sizeof(float) * FLOW_N);
-        w->flow[i].dx = malloc(sizeof(float) * FLOW_N);
-        w->flow[i].dy = malloc(sizeof(float) * FLOW_N);
-        if (!w->flow[i].dist || !w->flow[i].dx || !w->flow[i].dy) return 0;
+        w->flow[i].dist = NULL;
+        w->flow[i].dx = NULL;
+        w->flow[i].dy = NULL;
         w->flow[i].valid = 0;
     }
     return 1;
@@ -1191,8 +1192,29 @@ static FlowField *flow_for_goal(World *w, float gx, float gy) {
         if (f->valid && f->epoch == w->wall_epoch && f->cost_epoch == w->cost_epoch &&
             f->gx == goal_x && f->gy == goal_y) return f;
     }
-    FlowField *f = &w->flow[w->flow_clock % FLOW_CACHE];
-    w->flow_clock++;
+    FlowField *f = NULL;
+#ifdef _OPENMP
+    #pragma omp critical(flow_cache)
+#endif
+    {
+        for (int i = 0; i < FLOW_CACHE; ++i) {
+            FlowField *cand = &w->flow[i];
+            if (cand->valid && cand->epoch == w->wall_epoch && cand->cost_epoch == w->cost_epoch &&
+                cand->gx == goal_x && cand->gy == goal_y) {
+                f = cand;
+                break;
+            }
+        }
+        if (!f) {
+            f = &w->flow[w->flow_clock % FLOW_CACHE];
+            w->flow_clock++;
+            if (!f->dist) f->dist = malloc(sizeof(float) * FLOW_N);
+            if (!f->dx)   f->dx   = malloc(sizeof(float) * FLOW_N);
+            if (!f->dy)   f->dy   = malloc(sizeof(float) * FLOW_N);
+            if (!f->dist || !f->dx || !f->dy) {
+                f->valid = 0;
+                f = NULL;
+            } else {
     for (int i = 0; i < FLOW_N; ++i) {
         f->dist[i] = 1.0e30f;
         f->dx[i] = 0.0f;
@@ -1279,11 +1301,14 @@ static FlowField *flow_for_goal(World *w, float gx, float gy) {
             f->dy[i] = sy / len;
         }
     }
-    f->valid = 1;
     f->epoch = w->wall_epoch;
     f->cost_epoch = w->cost_epoch;
     f->gx = goal_x;
     f->gy = goal_y;
+    f->valid = 1;
+            }
+        }
+    }
     return f;
 }
 
@@ -1317,6 +1342,12 @@ float world_flow_length(World *w, float x0, float y0, float x1, float y1) {
 }
 
 static void flow_sample(const World *w, const FlowField *f, float x, float y, float *dx, float *dy, float *dist_px) {
+    if (!f || !f->dist || !f->dx || !f->dy) {
+        *dx = 0.0f;
+        *dy = 0.0f;
+        *dist_px = 1.0e20f;
+        return;
+    }
     int cx = (int)floorf(x / FLOW_CELL);
     int cy = (int)floorf(y / FLOW_CELL);
     if (cx < 0) cx = 0;
@@ -1441,6 +1472,7 @@ static void prefer_direction(World *w, size_t a, Mob *m, Steer *st, float *goal_
             uint8_t fac = s->faction[a];
             float S = w->px_per_meter > 0.1f ? w->px_per_meter : 25.0f;
             float min_pull2 = (3.5f * S) * (3.5f * S);
+            float max_king_rally2 = (22.0f * S) * (22.0f * S);
             float tx = 0.0f, ty = 0.0f;
             int found = 0;
             float best_d2 = 1e30f;
@@ -1452,6 +1484,8 @@ static void prefer_direction(World *w, size_t a, Mob *m, Steer *st, float *goal_
                 float rdx = w->rally_x[i] - x;
                 float rdy = w->rally_y[i] - y;
                 float d2 = rdx * rdx + rdy * rdy;
+                /* King's rally support only applies within tactical command range (<= 22m) */
+                if (w->rally_is_king[i] && d2 > max_king_rally2) continue;
                 if (w->rally_is_king[i]) king_idx = i;
                 if (d2 < near_d2) { near_d2 = d2; near_idx = i; }
                 if (d2 >= min_pull2 && d2 < best_d2) {
@@ -1545,8 +1579,11 @@ static void prefer_direction(World *w, size_t a, Mob *m, Steer *st, float *goal_
             if (dx * dx + dy * dy <= threat_r2) { threatened = 1; break; }
         }
         if (threatened) {
-            gx = m->retreat_x;
-            gy = m->retreat_y;
+            /* Evade threat while staying >= 8m away from borders/corners so King never pins himself */
+            float safe_pad = fmaxf(8.0f * S, 76.0f);
+            if (safe_pad > 0.30f * (float)WIN_HEIGHT) safe_pad = 0.30f * (float)WIN_HEIGHT;
+            gx = fmaxf(safe_pad, fminf((float)WIN_WIDTH  - safe_pad, m->retreat_x));
+            gy = fmaxf(safe_pad, fminf((float)WIN_HEIGHT - safe_pad, m->retreat_y));
             has_goal = 1;
         } else if (active_goal(m, &gx, &gy)) {
             has_goal = 1;
@@ -3362,17 +3399,45 @@ static void tick_panic_contagion(World *w) {
     int ch = w->csr_h;
     int has_walls = (w->walls && w->walls->count > 0);
 
-    /* Collect living Leaders & Kings for morale/rally aura in combat mode */
+    /* Collect living Leaders & Kings for morale/rally aura in combat mode, and check King command presence */
     size_t aura_idx[32];
     int aura_n = 0;
+    float fac_cm_x[3] = {0.0f, 0.0f, 0.0f};
+    float fac_cm_y[3] = {0.0f, 0.0f, 0.0f};
+    int fac_cm_n[3] = {0, 0, 0};
     if (w->combat_enabled) {
+        w->king_abandoned[0] = w->king_abandoned[1] = w->king_abandoned[2] = 0;
+        for (int mid = 0; mid < MOB_MAX; ++mid) {
+            const Mob *cm = &w->mobs[mid];
+            if (!cm->alive || cm->centroid_n <= 0) continue;
+            if (cm->faction != 1 && cm->faction != 2) continue;
+            /* Exclude solo King & Royal Guard ring from battle-line center of mass */
+            if (cm->centroid_n <= 2) continue;
+            if (cm->form_shape == FORM_RING && cm->form_anchor_agent >= 0) continue;
+            fac_cm_x[cm->faction] += cm->centroid_x * (float)cm->centroid_n;
+            fac_cm_y[cm->faction] += cm->centroid_y * (float)cm->centroid_n;
+            fac_cm_n[cm->faction] += cm->centroid_n;
+        }
+        for (int f = 1; f <= 2; ++f) {
+            if (fac_cm_n[f] > 0) {
+                fac_cm_x[f] /= (float)fac_cm_n[f];
+                fac_cm_y[f] /= (float)fac_cm_n[f];
+            }
+        }
         for (size_t i = 0; i < s->count && aura_n < 32; ++i) {
             if (s->state[i] == AGENT_ACTIVE && (s->role[i] == ROLE_LEADER || s->role[i] == ROLE_KING)) {
                 aura_idx[aura_n++] = i;
+                if (s->role[i] == ROLE_KING && (s->faction[i] == 1 || s->faction[i] == 2) &&
+                    fac_cm_n[s->faction[i]] > 0) {
+                    uint8_t kf = s->faction[i];
+                    float kdist_m = hypotf(s->x[i] - fac_cm_x[kf], s->y[i] - fac_cm_y[kf]) / S;
+                    if (kdist_m > 22.0f) w->king_abandoned[kf] = 1;
+                }
             }
         }
     }
     float r_aura2 = (7.5f * S) * (7.5f * S);
+    float r_king_aura2 = (22.0f * S) * (22.0f * S);
     size_t n = s->count < w->map_cap ? s->count : w->map_cap;
 
     for (size_t a = 0; a < n; ++a) {
@@ -3437,18 +3502,22 @@ static void tick_panic_contagion(World *w) {
             }
         }
         int near_leader = 0;
+        int near_king_cmd = 0;
         if (w->combat_enabled && aura_n > 0 && s->faction[a] != 0) {
             for (int i = 0; i < aura_n; ++i) {
                 size_t ldr = aura_idx[i];
                 if (ldr == a || s->faction[ldr] != s->faction[a]) continue;
                 float ldx = s->x[ldr] - s->x[a];
                 float ldy = s->y[ldr] - s->y[a];
-                if (ldx * ldx + ldy * ldy <= r_aura2) {
+                float ld2 = ldx * ldx + ldy * ldy;
+                if (ld2 <= r_aura2) {
                     if (!w->terrain_enabled || world_terrain_los_clear(w, s->x[a], s->y[a], 1.65f,
                                                                        s->x[ldr], s->y[ldr], 2.0f)) {
                         near_leader = 1;
                         break;
                     }
+                } else if (s->role[ldr] == ROLE_KING && ld2 <= r_king_aura2) {
+                    near_king_cmd = 1;
                 }
             }
         }
@@ -3483,6 +3552,13 @@ static void tick_panic_contagion(World *w) {
             }
             if (nb_steady >= 3 && nb_routing == 0) dp -= 0.04f;
             if (near_leader) dp -= 0.12f;
+            else if (near_king_cmd) dp -= 0.03f;
+            /* Mild army-wide morale recovery penalty when King abandons the battle line (>22m away) */
+            if (s->role[a] != ROLE_KING && (s->faction[a] == 1 || s->faction[a] == 2) &&
+                w->king_abandoned[s->faction[a]]) {
+                if (dp < 0.0f) dp *= 0.65f;
+                if (nb_enemy > 0) dp += 0.030f;
+            }
             if (dp > 0.0f && ma_mor && ma_mor->mode == MODE_FORMATION) {
                 if (ma_mor->form_shape == FORM_RING) dp *= 0.65f; /* last-stand shield circle steadiness */
                 if (ma_mor->doctrine == DRILL_BRACE) dp *= 0.65f; /* locked shield-wall steadiness vs shock */
@@ -3730,6 +3806,16 @@ int world_king_captured(const World *w, uint8_t faction) {
 int world_king_isolated(const World *w, uint8_t faction) {
     if (!w || faction < 1 || faction > 2) return 0;
     return w->king_isolated[faction] ? 1 : 0;
+}
+
+int world_king_pinned(const World *w, uint8_t faction) {
+    if (!w || faction < 1 || faction > 2) return 0;
+    return (int)w->king_pinned[faction];
+}
+
+int world_king_abandoned(const World *w, uint8_t faction) {
+    if (!w || faction < 1 || faction > 2) return 0;
+    return w->king_abandoned[faction] ? 1 : 0;
 }
 
 int world_leaders_alive(const World *w, uint8_t faction) {
@@ -4370,6 +4456,158 @@ static void refresh_formations(World *w) {
     free(heap_buf);
 }
 
+Vec2 world_clamp_formation_anchor(const World *w, MobId id, Vec2 anchor, float facing_rad,
+                                  int shape, float frontage_m, int target_ranks, float spacing_m,
+                                  float edge_margin_m) {
+    if (!w) return anchor;
+    float S = w->px_per_meter > 0.1f ? w->px_per_meter : 18.0f;
+    float margin_px = fmaxf(24.0f, (edge_margin_m > 0.0f ? edge_margin_m : 4.5f) * S);
+    float max_m = 0.25f * (float)(WIN_HEIGHT < WIN_WIDTH ? WIN_HEIGHT : WIN_WIDTH);
+    if (margin_px > max_m) margin_px = max_m;
+
+    int n = 0;
+    int anchor_agent = -1;
+    int form_cols = 0;
+    int doctrine = DRILL_NONE;
+    if (mob_ok(w, id)) {
+        const Mob *m = &w->mobs[id];
+        anchor_agent = m->form_anchor_agent;
+        form_cols = m->form_cols;
+        doctrine = m->doctrine;
+        const Swarm *s = w->swarm;
+        if (s) {
+            for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+                if (w->agent_mob[a] == id && s->state[a] == AGENT_ACTIVE) n++;
+            }
+            if (n == 0) {
+                for (size_t a = 0; a < s->count && a < w->map_cap; ++a) {
+                    if (w->agent_mob[a] == id && s->state[a] != AGENT_DEAD) n++;
+                }
+            }
+        }
+    }
+    if (n <= 0) n = 1;
+
+    float sp_m = spacing_m > 0.35f ? spacing_m : 0.78f;
+    if (shape == FORM_SQUARE) sp_m = fminf(sp_m, 0.72f);
+    else if (shape == FORM_RING) sp_m = fminf(sp_m, 0.70f);
+    if (doctrine == DRILL_BRACE && (shape == FORM_LINE || shape == FORM_SQUARE)) {
+        sp_m *= 0.82f;
+    }
+    float sp = sp_m * S;
+
+    float lat_min = 0.0f, lat_max = 0.0f, dep_min = 0.0f, dep_max = 0.0f;
+    if (shape == FORM_LINE || shape == FORM_SKIRMISH) {
+        float eff_sp_m = (shape == FORM_SKIRMISH) ? (sp_m * 2.0f) : sp_m;
+        float eff_sp = eff_sp_m * S;
+        int cols;
+        if (frontage_m > 0.1f) {
+            cols = (int)lroundf(frontage_m / (eff_sp_m > 0.1f ? eff_sp_m : 0.75f));
+        } else if (target_ranks > 0) {
+            cols = (n + target_ranks - 1) / target_ranks;
+        } else if (form_cols > 0) {
+            cols = form_cols;
+        } else {
+            cols = (n + 3) / 4;
+        }
+        if (cols < 1) cols = 1;
+        if (cols > n) cols = n;
+        int rows = (n + cols - 1) / cols;
+        float half_w = 0.5f * (float)(cols - 1) * eff_sp;
+        float stag = (shape == FORM_SKIRMISH && rows > 1) ? (0.5f * eff_sp) : 0.0f;
+        lat_min = -half_w;
+        lat_max = half_w + stag;
+        dep_max = 0.0f;
+        dep_min = -(float)(rows > 1 ? (rows - 1) : 0) * eff_sp * 0.92f;
+    } else if (shape == FORM_WEDGE) {
+        int max_w = form_cols > 0 ? form_cols : n;
+        int row = 0, placed = 0, widest = 1;
+        int dep_off = (anchor_agent >= 0) ? 1 : 0;
+        while (placed < n) {
+            int row_cap = (anchor_agent >= 0) ? (2 + 2 * row) : (1 + 2 * row);
+            if (row_cap > max_w) row_cap = max_w;
+            int actual = n - placed;
+            if (actual > row_cap) actual = row_cap;
+            if (actual > widest) widest = actual;
+            placed += actual;
+            row++;
+        }
+        float half_w = 0.5f * (float)(widest - 1) * sp * 0.95f;
+        lat_min = -half_w;
+        lat_max = half_w;
+        dep_max = 0.0f;
+        dep_min = -(float)((row > 0 ? (row - 1) : 0) + dep_off) * sp * 0.88f;
+    } else if (shape == FORM_RING) {
+        float base_r_m = (anchor_agent >= 0) ? 1.25f : 0.85f;
+        int placed = 0, ring = 0;
+        float max_r_m = base_r_m;
+        while (placed < n) {
+            float rad_m = base_r_m + (float)ring * sp_m;
+            int cap = (int)floorf((2.0f * 3.14159265f * rad_m) / sp_m);
+            if (cap < 6) cap = 6;
+            max_r_m = rad_m;
+            placed += cap;
+            ring++;
+        }
+        float rp = max_r_m * S;
+        lat_min = -rp; lat_max = rp;
+        dep_min = -rp; dep_max = rp;
+    } else if (shape == FORM_SQUARE) {
+        int depth = target_ranks > 0 ? target_ranks : 3;
+        if (n < 16 && depth > 1) depth = 1;
+        else if (n < 36 && depth > 2) depth = 2;
+        int outer_side = (n >= 24) ? (2 * depth + 1) : 2;
+        for (;;) {
+            int cap = 0;
+            for (int k = 0; k < depth; ++k) {
+                int sk = outer_side - 2 * k;
+                if (sk >= 1) cap += square_shell_cap(sk);
+            }
+            if (cap >= n) break;
+            outer_side++;
+        }
+        float half = 0.5f * (float)(outer_side - 1) * sp;
+        lat_min = -half; lat_max = half;
+        dep_min = -half; dep_max = half;
+    }
+
+    float fx = cosf(facing_rad);
+    float fy = sinf(facing_rad);
+    float rx = -fy;
+    float ry = fx;
+    const float lats[2] = {lat_min, lat_max};
+    const float deps[2] = {dep_min, dep_max};
+    float dx_min = 1e9f, dx_max = -1e9f, dy_min = 1e9f, dy_max = -1e9f;
+    for (int il = 0; il < 2; ++il) {
+        for (int idp = 0; idp < 2; ++idp) {
+            float dx = rx * lats[il] + fx * deps[idp];
+            float dy = ry * lats[il] + fy * deps[idp];
+            if (dx < dx_min) dx_min = dx;
+            if (dx > dx_max) dx_max = dx;
+            if (dy < dy_min) dy_min = dy;
+            if (dy > dy_max) dy_max = dy;
+        }
+    }
+
+    float x_lo = margin_px - dx_min;
+    float x_hi = ((float)WIN_WIDTH - margin_px) - dx_max;
+    float y_lo = margin_px - dy_min;
+    float y_hi = ((float)WIN_HEIGHT - margin_px) - dy_max;
+    float cx = anchor.x;
+    float cy = anchor.y;
+    if (x_lo > x_hi) cx = 0.5f * (x_lo + x_hi);
+    else {
+        if (cx < x_lo) cx = x_lo;
+        if (cx > x_hi) cx = x_hi;
+    }
+    if (y_lo > y_hi) cy = 0.5f * (y_lo + y_hi);
+    else {
+        if (cy < y_lo) cy = y_lo;
+        if (cy > y_hi) cy = y_hi;
+    }
+    return vec2(cx, cy);
+}
+
 void mob_snap_formation(World *w, MobId id) {
     Mob *m = mob_ptr(w, id);
     if (!m || !w->swarm || !w->slot_x || !w->slot_y || !w->has_slot) return;
@@ -4585,9 +4823,9 @@ void mob_snap_formation(World *w, MobId id) {
                 square_shell_xy(sk, j, cnt, sp, &lat, &dep);
                 s->form_rank[a] = (int16_t)k;
                 s->form_file[a] = (int16_t)j;
-                w->slot_x[a] = m->form_x + rx * lat + fx * dep;
-                w->slot_y[a] = m->form_y + ry * lat + fy * dep;
-                w->has_slot[a] = 1;
+                    w->slot_x[a] = m->form_x + rx * lat + fx * dep;
+                    w->slot_y[a] = m->form_y + ry * lat + fy * dep;
+                    w->has_slot[a] = 1;
             }
             placed += cnt;
         }
@@ -4885,6 +5123,8 @@ static void tick_combat(World *w) {
             if (kfac == 1 || kfac == 2) {
                 if (w->king_collapsed[kfac])     cap_hit = 0.085f;
                 else if (w->king_isolated[kfac]) cap_hit = 0.045f;
+                if (w->king_pinned[kfac] >= 2)   cap_hit *= 1.80f;
+                else if (w->king_pinned[kfac] == 1) cap_hit *= 1.40f;
             }
             s->capture[b] = fminf(1.0f, s->capture[b] + cap_hit);
         } else {
@@ -5045,29 +5285,37 @@ static void tick_king_capture(World *w) {
         int act_c  = (kfac == 1 || kfac == 2) ? fac_active[kfac] : 0;
         int army_collapsed = (init_c == 0)
                              ? (n_guard == 0)
-                             : (act_c * 100 <= init_c * 12 || act_c <= 2);
+                             : (act_c * 100 <= init_c * 15 || act_c <= 2);
         int guard_gone = (ring_guards_alive == 0 && n_guard <= 1);
+        /* Boundary/corner pinning: map edges act as pinning obstacles (2.0x border, 3.0x corner), not free armor */
+        float pin_edge_px = 4.0f * S;
+        int near_x = (s->x[k] < pin_edge_px || s->x[k] > (float)WIN_WIDTH - pin_edge_px) ? 1 : 0;
+        int near_y = (s->y[k] < pin_edge_px || s->y[k] > (float)WIN_HEIGHT - pin_edge_px) ? 1 : 0;
+        int border_edges = near_x + near_y;
+        float pin_mult = (border_edges >= 2) ? 3.0f : (border_edges == 1 ? 2.0f : 1.0f);
         if (kfac == 1 || kfac == 2) {
             w->king_isolated[kfac]  = (uint8_t)((guard_gone || army_collapsed) ? 1 : 0);
             w->king_collapsed[kfac] = (uint8_t)(army_collapsed ? 1 : 0);
+            w->king_pinned[kfac]    = (uint8_t)border_edges;
         }
 
+        int min_en_contested = (border_edges >= 2) ? 2 : (border_edges == 1 ? 3 : 5);
         if (army_collapsed && n_enemy_wide >= 1 && n_guard <= 1) {
-            /* Army collapsed: near-immediate surrender (~0.7–1.2s) once any enemy reaches the King */
-            float rate = 0.72f + 0.14f * fminf(6.0f, (float)n_enemy_wide);
+            /* Army collapsed (<15%): near-immediate surrender once any enemy reaches the King */
+            float rate = (0.72f + 0.14f * fminf(6.0f, (float)n_enemy_wide)) * pin_mult;
             s->capture[k] = fminf(1.0f, s->capture[k] + rate * dt_tick);
-        } else if (guard_gone && (n_enemy >= 2 || n_enemy_wide >= 3)) {
-            /* Isolated King (Royal Guard wiped out/routed): 2.5x-3.5x faster capture scaling with odds */
-            float rate = 0.30f + 0.045f * fminf(8.0f, (float)n_enemy_wide);
+        } else if (guard_gone && (n_enemy >= (border_edges > 0 ? 1 : 2) || n_enemy_wide >= (border_edges > 0 ? 2 : 3))) {
+            /* Isolated King (Royal Guard wiped out/routed): 2.5x-3.5x faster capture, boosted by corner pinning */
+            float rate = (0.30f + 0.045f * fminf(8.0f, (float)n_enemy_wide)) * pin_mult;
             s->capture[k] = fminf(1.0f, s->capture[k] + rate * dt_tick);
-        } else if (n_enemy >= 5 && (n_enemy >= (n_guard * 3) / 2 + 2 || n_guard <= 2)) {
-            /* Contested encirclement: scales smoothly with local outnumbering odds */
+        } else if (n_enemy >= min_en_contested && (n_enemy >= (n_guard * 3) / 2 + 2 || n_guard <= 2 || border_edges >= 2)) {
+            /* Contested encirclement: scales with local outnumbering odds and boundary/corner pinning */
             float odds = (float)n_enemy / (float)(n_guard + 1);
             float spd = sqrtf(s->vx[k] * s->vx[k] + s->vy[k] * s->vy[k]) / S;
-            float rate = 0.11f + 0.035f * fminf(6.0f, odds) + (spd < 0.25f ? 0.02f : 0.0f);
+            float rate = (0.11f + 0.035f * fminf(6.0f, odds) + (spd < 0.25f ? 0.02f : 0.0f)) * pin_mult;
             s->capture[k] = fminf(1.0f, s->capture[k] + rate * dt_tick);
         } else if (s->capture[k] > 0.0f) {
-            float decay = (army_collapsed || guard_gone) ? 0.05f : 0.16f;
+            float decay = (army_collapsed || guard_gone || border_edges > 0) ? 0.05f : 0.16f;
             s->capture[k] = fmaxf(0.0f, s->capture[k] - decay * dt_tick);
         }
 
@@ -5269,6 +5517,34 @@ static void tick_tactical_ai(World *w) {
                 m->goal_y = w->mobs[best_em].centroid_y;
             }
         }
+    }
+
+    /* Keep live-mode Kings positioned ~12m behind active friendly battle line, >= 9m from borders/corners */
+    for (uint8_t fac = 1; fac <= 2; ++fac) {
+        int ka = world_king_agent(w, fac);
+        if (ka < 0 || (size_t)ka >= s->count || s->state[(size_t)ka] != AGENT_ACTIVE) continue;
+        MobId kmob = ((size_t)ka < w->map_cap) ? w->agent_mob[(size_t)ka] : MOB_NONE;
+        if (kmob == MOB_NONE) continue;
+        float cmx = 0.0f, cmy = 0.0f;
+        int cmn = 0;
+        for (int mid = 0; mid < MOB_MAX; ++mid) {
+            const Mob *cm = &w->mobs[mid];
+            if (!cm->alive || cm->faction != fac || cm->centroid_n <= 2) continue;
+            if (cm->form_shape == FORM_RING && cm->form_anchor_agent == ka) continue;
+            cmx += cm->centroid_x * (float)cm->centroid_n;
+            cmy += cm->centroid_y * (float)cm->centroid_n;
+            cmn += cm->centroid_n;
+        }
+        if (cmn <= 0) continue;
+        cmx /= (float)cmn;
+        cmy /= (float)cmn;
+        float fwd = (fac == 1) ? 1.0f : -1.0f;
+        float pad = fmaxf(9.0f * S, 85.0f);
+        if (pad > 0.32f * (float)WIN_HEIGHT) pad = 0.32f * (float)WIN_HEIGHT;
+        float tx = fmaxf(pad, fminf((float)WIN_WIDTH  - pad, cmx - fwd * 12.0f * S));
+        float ty = fmaxf(pad, fminf((float)WIN_HEIGHT - pad, cmy));
+        mob_set_goal(w, kmob, vec2(tx, ty));
+        mob_set_retreat(w, kmob, vec2(tx, ty));
     }
 }
 
@@ -6288,13 +6564,24 @@ void world_step(World *w) {
                 w->rally_is_king[idx] = (s->role[a] == ROLE_KING) ? 1 : 0;
             }
         }
+        for (int e = 0; e < w->exit_count; ++e) {
+            (void)flow_for_goal(w, w->exits[e].x, w->exits[e].y);
+        }
+        float S_pw = w->px_per_meter > 0.1f ? w->px_per_meter : 25.0f;
+        float king_pad = fmaxf(8.0f * S_pw, 76.0f);
+        if (king_pad > 0.30f * (float)WIN_HEIGHT) king_pad = 0.30f * (float)WIN_HEIGHT;
         for (int i = 0; i < MOB_MAX; ++i) {
             Mob *m = &w->mobs[i];
             if (!m->alive) continue;
             float gx, gy;
             if (active_goal(m, &gx, &gy)) (void)flow_for_goal(w, gx, gy);
             if (m->mode == MODE_FORMATION) (void)flow_for_goal(w, m->form_x, m->form_y);
-            if (m->has_retreat) (void)flow_for_goal(w, m->retreat_x, m->retreat_y);
+            if (m->has_retreat) {
+                (void)flow_for_goal(w, m->retreat_x, m->retreat_y);
+                float krx = fmaxf(king_pad, fminf((float)WIN_WIDTH  - king_pad, m->retreat_x));
+                float kry = fmaxf(king_pad, fminf((float)WIN_HEIGHT - king_pad, m->retreat_y));
+                (void)flow_for_goal(w, krx, kry);
+            }
             if (m->centroid_n >= 4 && (m->faction == 1 || m->faction == 2)) {
                 int f = m->faction;
                 float cx = clamp_on_map_x(m->centroid_x);
