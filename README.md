@@ -4,11 +4,17 @@
 
 ## Authorship
 
-Authorship: This project was created by Tsz-Fung Kok (@koktszfung) together with AI. The original prototype is koktszfung/Swarm; the bug fixes, wall anti-tunneling, metric evacuation engine, medieval war simulator, evolutionary AI general, and visual overhaul in this repository were written by AI coding agents directed and reviewed by Tsz-Fung Kok.
+This project was created by Tsz-Fung Kok (@koktszfung) together with AI. The original prototype is [koktszfung/Swarm](https://github.com/koktszfung/Swarm) (MIT licensed; see [LICENSE](LICENSE)); the metric evacuation engine, wall anti-tunneling, medieval combined-arms war simulator, evolutionary AI general, and visual overhaul in this repository were written by AI coding agents directed and reviewed by Tsz-Fung Kok.
 
-A 2D/2.5D metric crowd evacuation and ancient/medieval combined-arms war simulator in C17, SDL2, and OpenMP. Agents are stored as a Structure of Arrays (`swarm.c`). The unified physics engine (`mob.c`) runs metric Helbing social-force + contact physics over a cache-packed flat CSR spatial grid, 2-tier force splitting, Clash-Zone Substep LOD, and bit-for-bit deterministic OpenMP parallelism. Segment walls (`walls.c`) use swept anti-tunneling and 2D LOS raycasting. Interactive SDL2 rendering (`render.c`) and headless PPM capture (`frames.c`) share a single canonical world renderer (`scene_draw.c`) and geometric general portrait renderer (`portrait_draw.c`).
+---
 
-This repository is based on [Swarm](https://github.com/koktszfung/Swarm) by Don Kok (MIT licensed; see [LICENSE](LICENSE)). Design docs: [EVACUATION_PLAN.md](EVACUATION_PLAN.md), [WAR_SIM_INTEGRATION.md](WAR_SIM_INTEGRATION.md), [OPTIMIZATION_PLAN.md](OPTIMIZATION_PLAN.md), [STRATEGY_AND_WEGO_PLAN.md](STRATEGY_AND_WEGO_PLAN.md), and [EVOLUTIONARY_GENERAL_PLAN.md](EVOLUTIONARY_GENERAL_PLAN.md).
+## Overview
+
+Swarm is a deterministic 2D/2.5D metric crowd and ancient/medieval combined-arms war simulator written in C17, SDL2, and OpenMP.
+
+- **Design Philosophy:** *Player = Grand Strategy; Soldiers = Micro-Doctrine.* The player designs command posture, deploys formations, selects unit doctrines, and issues simultaneous turn-based (**WEGO**) orders while soldiers execute local drill automatically through emergent physics (Helbing contacts, stamina, morale contagion, 2.5D slopes, and 2.5D line-of-sight).
+- **Engine:** Agents live in a Structure of Arrays (`swarm.c`). The unified physics engine (`mob.c`) runs metric Helbing social-force and stiff contact physics over a cache-packed flat CSR spatial grid, 2-tier slow/fast force splitting, Clash-Zone Substep LOD, and bit-for-bit deterministic gather-only OpenMP parallelism.
+- **Rendering:** Interactive SDL2 rendering (`render.c`) and headless PPM/video capture (`frames.c`) share a single canonical world renderer (`scene_draw.c`) and geometric general portrait renderer (`portrait_draw.c`).
 
 ## Screenshots
 
@@ -21,6 +27,8 @@ This repository is based on [Swarm](https://github.com/koktszfung/Swarm) by Don 
 | ![Shukai Plains](docs/war_shukai.png) | ![Combat Close-Up](docs/combat_closeup.png) |
 
 *Snapshots show unobstructed `WEGO_RESOLVE` combat, repelled NATO unit banners, distinct infantry/cavalry/archer silhouettes with combat action cues, and reactive geometric general portraits (`STRATEGIST` vs. `WARLORD` across `NEUTRAL`, `TRIUMPH`, and `ALARMED` states).*
+
+---
 
 ## Build & Test
 
@@ -35,13 +43,15 @@ make debug    # unoptimized debug build (-O0 -g)
 make asan     # AddressSanitizer + UBSan build
 ```
 
-Windows, [MSYS2](https://www.msys2.org/) `ucrt64`, with SDL2 and SDL2_ttf installed:
+Windows ([MSYS2](https://www.msys2.org/) `ucrt64`, with SDL2 and SDL2_ttf installed):
 
 ```sh
 gcc main.c swarm.c mob.c walls.c scenario.c scene_draw.c portrait_draw.c frames.c render.c ai_general.c -o main.exe -O2 -fopenmp -Wall -Wextra -std=c17 -LC:/msys64/ucrt64/lib -IC:/msys64/ucrt64/include/SDL2 -lmingw32 -lSDL2main -lSDL2 -lSDL2_ttf -lm
 ```
 
-Zero third-party C source dependencies beyond SDL2, SDL2_ttf, and libm. The Windows font tried first is `C:\Windows\Fonts\ARIAL.TTF`; on Linux, Liberation Sans and DejaVu Sans are probed automatically.
+Zero third-party C source dependencies beyond SDL2, SDL2_ttf, and `libm`. On Windows, `C:\Windows\Fonts\ARIAL.TTF` is tried first; on Linux, Liberation Sans and DejaVu Sans are probed automatically.
+
+---
 
 ## Scenarios
 
@@ -52,13 +62,15 @@ Four combined-arms battlefields are selectable via `--scenario NAME` or hotkeys 
 - **`war_choke_pass` (`F7`, `2,000` soldiers):** Asymmetric gorge defile — impassable canyon walls create a narrow central pass and northern flank trail; Red braces the choke with high-ground archers; timeout favors Defender.
 - **`war_hammer_anvil` (`F8`, `2,000` soldiers):** Asymmetric mobile shock vs. heavy infantry — Blue fields dual heavy cavalry wings and a pinning screen against Red's dense infantry anvil and anti-cavalry square.
 
-*(Note: Legacy single-purpose scenarios `evac_*`, `war_ridge`, `war_king`, and `war_cannae` were removed from `scenario.c` during UI streamlining, though the underlying evacuation physics, smoke/fire, multi-exit routing, and 2.5D terrain subsystems remain intact in `mob.c`. Standalone formation, doctrine, counter, and AI-vs-AI arena matchups are exercised via `tools/test_formations.c` and `tools/bench_balance.c`.)*
+*(Note: Underlying crowd evacuation subsystems—smoke/fire diffusion, multi-exit dynamic routing, social groups, pre-evacuation social proof, and crush incapacitation—remain intact in `mob.c` even though legacy single-purpose `evac_*` scenarios were removed from `scenario.c`.)*
 
 Environment overrides: `SWARM_SECONDS` quits after a wall-clock duration, `SWARM_LOG` writes a per-frame CSV, `SWARM_SUMMARY` writes the run summary, `SWARM_NOVSYNC=1` skips vsync, and `SWARM_N` overrides total soldier count.
 
+---
+
 ## Headless & Media Capture
 
-Physics steps use a fixed `dt` of 0.01 s. The RNG (`xorshift32` in `common.h`) is seeded and OpenMP loops are gather-only, so the same seed repeats bit-for-bit across `OMP_NUM_THREADS=1` and multi-threaded runs.
+Physics steps use a fixed `dt` of `0.01 s`. The PRNG (`xorshift32` in `common.h`) is seeded and OpenMP loops are gather-only, so the same seed repeats bit-for-bit across `OMP_NUM_THREADS=1` and multi-threaded runs.
 
 ```sh
 # Headless WEGO simulation + CSV + PPM frames
@@ -78,46 +90,88 @@ Physics steps use a fixed `dt` of 0.01 s. The RNG (`xorshift32` in `common.h`) i
 ./main --bench
 ```
 
-## Architecture
+---
+
+## Architecture & Simulation Systems
+
+### Module Map
 
 | Module | Responsibility |
 | --- | --- |
 | `common.h` | Shared constants, `xorshift32` PRNG, window/physics parameters |
-| `swarm.h` / `swarm.c` | Structure-of-Arrays (SoA) agent storage (75 kg metric default mass, kinematics, states, combat, morale, stamina, formations, visual-only animation state) |
-| `walls.h` / `walls.c` | Segment wall storage, swept anti-tunneling (`wall_block_tunnel`), and 2D LOS raycasting |
-| `mob.h` / `mob.c` | Unified metric Helbing + CSR spatial grid + OpenMP engine, Dijkstra flow fields, smoke, 2.5D terrain, corpse-density grid, combined-arms combat, dynamic split/merge, morale cohesion & on-map rallying, tactical AI, WEGO orders |
+| `swarm.h` / `swarm.c` | Structure-of-Arrays (SoA) agent storage (metric mass, kinematics, states, combat, morale, stamina, formations, visual-only animation state) |
+| `walls.h` / `walls.c` | Segment wall storage, CSR wall spatial grid, swept anti-tunneling (`wall_block_tunnel`), and 2D LOS raycasting (`walls_los_clear`) |
+| `mob.h` / `mob.c` | Unified metric Helbing + CSR spatial grid + OpenMP engine, anisotropic 2.5D Dijkstra flow fields, smoke/fire grid, corpse-density grid, combined-arms combat, dynamic split/merge, morale cohesion & on-map rallying, command hierarchies, tactical AI, WEGO orders |
 | `ai_general.h` / `ai_general.c` | Utility-scored & GA-evolvable AI General (`GeneralGenome` with 28 knobs; `GEN_TACTICIAN`, `GEN_AGGRESSIVE`, `GEN_DEFENSIVE`, `GEN_CHAMPION`) for pre-battle deployment, hierarchy construction, and blind WEGO planning |
-| `scenario.h` / `scenario.c` | `war_shukai`, `war_ridge_assault`, `war_choke_pass`, and `war_hammer_anvil` setups, deploy zones, timeout rules, metrics, HUD state, and CSV/CLI reporting |
-| `scene_draw.h` / `scene_draw.c` | Canonical `DrawOps` world renderer (terrain, smoke, damped soldier silhouettes & combat cues, ballistic arrows, King halos, repelled NATO banners, tiered WEGO overlays) |
+| `scenario.h` / `scenario.c` | `war_shukai`, `war_ridge_assault`, `war_choke_pass`, and `war_hammer_anvil` setups, deployment rects, timeout rules, metrics, HUD state, and CSV/CLI reporting |
+| `scene_draw.h` / `scene_draw.c` | Canonical `DrawOps` world renderer (pre-baked hillshaded terrain, smoke, damped soldier silhouettes & combat cues, ballistic arrows, King halos, repelled NATO banners, tiered WEGO overlays) |
 | `portrait_draw.h` / `portrait_draw.c` | Ancient-era geometric general portraits (`STRATEGIST`, `WARLORD`, `BASTION`) with live battlefield mood evaluation (`NEUTRAL`, `TRIUMPH`, `ALARMED`) |
 | `render.h` / `render.c` | Interactive SDL2 backend (alpha/polygon geometry, dashed rings, portrait backend, camera, glyph atlas) |
 | `frames.c` | Headless software rasterizer + PPM/video frame composer backed by `scene_draw_world` and `portrait_draw_general` |
 | `main.c` | CLI (`--headless`, `--shot`, `--record`, `--bench`, `--wego`, `--ai-vs-ai`, `--*-general`, `--*-genome`) and interactive SDL2 loop |
+| `tools/bench_balance.c` | Headless deterministic pacing, doctrine/formation round-robin, intended-counter, and AI General benchmark suite |
+| `tools/train_general.c` | Headless OpenMP battle-parallel Genetic Algorithm trainer for `GeneralGenome` with Hall-of-Fame evaluation |
+| `tools/test_formations.c` | Unit and integration test suite for formations, doctrines, hierarchies, WEGO, King surrender, scenarios, and split/merge |
 
-### Highlights
-- **Visual Readability & Combat Feedback (`scene_draw.c`, `portrait_draw.c`, `render.c`, `frames.c`):**
-  - **Tiered Indicator Hierarchy:** `WEGO_RESOLVE` hides order arrows, formation brackets, and anchor rings by default (hold `Alt` or `Tab` to peek); `WEGO_PLAN` dims unselected orders to ~`25%` opacity while highlighting the selected or hovered unit. Selection and King aura rings use thin low-opacity dashed rings, and NATO unit banners run 3-pass screen-space repulsion so stacked melee icons separate cleanly.
-  - **Anti-Spin Damping & Distinct Silhouettes:** A visual-only damped `render_facing` angle (`5.2 rad/s` infantry/archers, `3.0 rad/s` cavalry) with a `< 0.20 m/s` low-speed jitter deadzone eliminates spin-in-place jitter without altering simulation physics. Infantry display capsule shoulders, walking sway, curved front shield arcs (thickened and locked wide in `DRILL_BRACE` / `FORM_SQUARE` / `FORM_RING`), weapon jabs + slash wedges, and white/gold shield-block sparks; Cavalry display elongated warhorses, saddle cloths, and extended lances; Archers display quivers and curved bows in faction-cohesive tints; dying soldiers play a `0.10 s` hit-flash and `0.25 s` knockback slide into muted fallen silhouettes.
-  - **Reactive General Portraits:** Pure geometric vector portraits (triangles, quads, circles) sit in the top-left (Blue) and top-right (Red) HUD corners in both SDL2 and headless PPM output, shifting dynamically between `NEUTRAL`, `TRIUMPH` (enemy routs / momentum), and `ALARMED` (heavy casualties / friendly routs / isolated or pinned King, with a dramatic half-face shadow cut and pulsing crimson border).
-- **CPU Engine & Corpse-Density Slowdown (`mob.c`):** Flat counting-sort CSR spatial grid with contiguous packed hot arrays (`csr_x/y/vx/vy/r/mass/agg/faction`), 2-tier slow/fast force splitting, Clash-Zone Substep LOD (`in_contact`), and lock-free OpenMP parallel steering & Helbing contacts (`~2.9 µs/agent` at 4,000+ soldiers, bit-for-bit deterministic across thread counts). Fallen soldiers increment a lightweight `corpse_density[FLOW_W * FLOW_H]` grid (without re-inserting dead into CSR), smoothly bogging down movement over dense carnage (`0.50×` floor for infantry, `0.40×` for cavalry).
-- **Arbitrary-$N$ Parametric Formations & Dynamic Split/Merge (`mob.c`, `swarm.c`):** `mob_set_formation_auto` scales `FORM_LINE`, `FORM_WEDGE`, `FORM_RING`, `FORM_SQUARE` (hollow anti-cavalry square), and `FORM_SKIRMISH` (loose 2.2× staggered order) smoothly for any soldier count $N \ge 1$, with persistent `(form_file, form_rank)` file-closing. Units can dynamically split into wings (`[U]`) or front/rear echelons (`[Shift+U]`) and merge adjacent same-type mobs (`[M]`) with size guardrails and 3-turn reorganization cooldowns.
-- **Soldier Micro-AI, Unit Doctrines & Morale Cohesion (`mob.c`):** `mob_set_doctrine` equips units with automatic drill: `DRILL_ROTATE_RANKS`, `DRILL_BRACE`, `DRILL_ELASTIC_HOLD` / `DRILL_YIELD`, `DRILL_PUSH`, and `DRILL_SKIRMISH`. A morale cohesion gate prevents lone routs inside dense steady blocks unless depleted or under leader-decapitation shock, while routing soldiers retreat on-map to friendly Leaders/King/rear anchors and rally back once safe.
-- **Player-Designed Command Hierarchies (`mob.c`):** `world_cmd_build_hierarchy` and `world_cmd_issue_order` let players compose *Kingdom*-style org charts (e.g., 5-man *Go* squads → Companies → Regiments → General) or flat instant-reaction strike units, balancing per-hop order relay latency against decapitation panic resilience.
-- **Simultaneous Turn-Based WEGO & Evolutionary AI General (`mob.c`, `ai_general.c`, `tools/train_general.c`):** Launch with `--wego` or click `[V] WEGO` to deploy inside your pre-battle zone (`WEGO_DEPLOY`), then plan blind turns (`PLAN BLUE` → optional `PLAN RED` hotseat or automatic AI General response → `4.0 s` simultaneous `RESOLVE`). Unfulfilled orders farther than `2.0 m` persist automatically as dimmer ghost paths, and `make train` evolves `GeneralGenome` weights across all four scenarios.
+### Physics, 2.5D Terrain & Performance
+
+- **CPU Engine (`mob.c`):** Flat counting-sort CSR spatial grid with contiguous packed hot arrays (`csr_x/y/vx/vy/r/mass/agg/faction`), 2-tier slow/fast force splitting, decimated TTC avoidance (`20 Hz`) and morale contagion (`10 Hz`), Clash-Zone Substep LOD (`in_contact`), and lock-free gather-only OpenMP parallelism (`~2.9 µs/agent` at 4,000+ soldiers, bit-for-bit deterministic across thread counts).
+- **2.5D Terrain (`mob.c`, `walls.c`):** Bilinearly interpolated heightfield (`World.height`) with Tobler's walking speed curve ($v_{\text{eff}} = v_0 e^{-3.5 |s + 0.05|}$), downslope gravity vs. boot traction, auto-extracted cliff walls and ballistic cliff falls, anisotropic slope-weighted Dijkstra flow fields, and 2.5D heightfield LOS raymarching (`world_terrain_los_clear`) for reverse-slope shelter and high-ground overwatch.
+- **Corpse-Density Slowdown (`mob.c`):** Fallen soldiers increment a lightweight `corpse_density[FLOW_W * FLOW_H]` grid (without re-inserting `AGENT_DEAD` into CSR), smoothly slowing movement over dense carnage (`0.50×` floor for infantry, `0.40×` for cavalry).
+
+### Formations, Unit Doctrines & Combat
+
+- **Arbitrary-$N$ Parametric Formations & File-Closing (`mob.c`, `swarm.c`):** `mob_set_formation_auto` scales `FORM_LINE`, `FORM_WEDGE`, `FORM_RING`, `FORM_SQUARE` (hollow anti-cavalry square), and `FORM_SKIRMISH` (`2.2×` loose staggered order) for any soldier count $N \ge 1$. Persistent `(form_file, form_rank)` coordinates ensure rear-rank soldiers step straight forward to plug frontline gaps without cross-streaming.
+- **Dynamic Split & Merge:** Units can split on the fly into Left/Right Wings (`[U]`) or Front/Rear Echelons (`[Shift+U]`) and merge adjacent same-type mobs (`[M]`) with size guardrails, command-tree/WEGO sync, and 3-turn reorganization cooldowns.
+- **Unit Doctrines (`mob_set_doctrine`):**
+
+| Doctrine | Automatic Soldier Drill | Physical Trade-Off |
+| --- | --- | --- |
+| `DRILL_ROTATE_RANKS` | Cyclically rotates fatigued front-rank files to the rear (`stamina` recovery). | Wins long attrition grinds vs. static lines; vulnerable to timed cavalry/`PUSH` shock during swaps. |
+| `DRILL_BRACE` | Tighter spacing, locked frontal shields, high knockback resistance and anti-`PUSH` counter-thrust. | Stops cavalry charges and frontal pushes cold; slower movement and turning (vulnerable to flanking). |
+| `DRILL_ELASTIC_HOLD` | Yields linearly under heavy frontal pressure (`mob_set_formation_flex`) without breaking ranks. | Absorbs shock and draws enemies into double-envelopment pockets; surrenders ground if mistimed. |
+| `DRILL_PUSH` | High aggression and momentum impact bonus; burns stamina rapidly. | Shatters thin or rotating lines; stalls and exhausts against deep braced infantry. |
+| `DRILL_SKIRMISH` | Maintains standoff range with javelin harassment; halts kiting on exhaustion or cornering. | Harasses safely while conceding ground; cannot stall infinitely. |
+
+- **Morale Cohesion & On-Map Rallying:** A cohesion gate prevents lone routs inside dense steady blocks unless depleted (`< 55%`) or under leader-decapitation shock. Routing soldiers retreat on-map toward friendly Leaders, Kings, or rear anchors and rally back into combat once safe.
+- **Tactical Leaders & Physics-Driven King Surrender:** Unit `ROLE_LEADER`s anchor dynamic wheeling and project morale/rally auras (triggering decapitation shock and succession delay on death). Faction `ROLE_KING`s are unkillable by HP damage and are instead **captured via physical encirclement** (`AGENT_CAPTURED`), scaling capture speed with Royal Guard loss, outnumbering, and army collapse to trigger army-wide surrender.
+
+### Command Hierarchies, WEGO & Evolutionary AI General
+
+- **Command Hierarchies (`world_cmd_build_hierarchy`):** Supports *Kingdom*-style org charts (e.g., 5-man *Go* squads via `group_id` → Companies → Regiments → General) or flat instant-reaction strike units, balancing per-hop order relay latency (`cmd_hop_delay_s`) against decapitation panic resilience.
+- **Simultaneous WEGO Loop:** `WEGO_DEPLOY` (pre-battle repositioning, facing, ranks, and auto-deploy inside faction zones) → `WEGO_PLAN_BLUE` (optional `WEGO_PLAN_RED` hotseat or automatic AI response) → `4.0 s` (`400`-tick) simultaneous `WEGO_RESOLVE`. Unfulfilled orders farther than `2.0 m` persist automatically as dimmer ghost paths with 1-turn reach previews.
+- **Parametric AI General (`GeneralGenome`, 28 knobs):** Drives both pre-battle deployment and blind WEGO planning across 7 knob groups: *Personality & Stochasticity*, *Deployment & Wing Posture*, *Formation Geometry & Drill*, *Tempo/Risk & King Posture*, *Ranged & Split/Merge Control*, *Command Hierarchy Organization*, and *Role Adaptation / Focus-Fire / Echelon Timing*. Includes presets `GEN_TACTICIAN`, `GEN_AGGRESSIVE`, `GEN_DEFENSIVE`, and GA-evolved `GEN_CHAMPION`, plus runtime `--blue-genome` / `--red-genome` loading and `make train` (`tools/train_general.c`) with battle-level OpenMP parallelism and Hall-of-Fame evaluation.
+
+### Visual Readability & Portraits
+
+- **Tiered Indicator Hierarchy (`scene_draw.c`):** `WEGO_RESOLVE` hides order arrows, formation brackets, and anchor rings by default (hold `Alt` or `Tab` to peek); `WEGO_PLAN` dims unselected orders to ~`25%` opacity while highlighting selected/hovered units. NATO banners run 3-pass screen-space repulsion to stay readable in dense melees.
+- **Anti-Spin Silhouettes & Combat Cues:** Visual-only damped `render_facing` (`5.2 rad/s` infantry/archers, `3.0 rad/s` cavalry) with a `< 0.20 m/s` deadzone removes spin jitter without altering physics. Distinct silhouettes show shields, weapon jabs/slash wedges, shield-block sparks, warhorse lances, bows/quivers, and `0.10 s` hit-flash + `0.25 s` knockback death slides.
+- **Reactive General Portraits (`portrait_draw.c`):** Geometric vector portraits (`STRATEGIST`, `WARLORD`, `BASTION`) sit in the top-left/top-right HUD corners and dynamically react (`NEUTRAL`, `TRIUMPH`, `ALARMED`) to momentum, routs, casualties, and King danger.
+
+### Engineering Invariants
+
+- **Friendly vs. Enemy Friction:** Keep lower contact friction between friendlies (`mu_friendly`) than against enemies (`mu_enemy`) so rear ranks can step forward to close files while frontlines lock against opposing shield walls.
+- **Cavalry Anti-Tunneling Bound:** Substep size must satisfy $v_{\max} \cdot \Delta t_{\text{sub}} < 0.5 \, r_{\min}$ alongside `wall_block_tunnel` so galloping cavalry never tunnel through thin walls or ranks.
+- **Stable Agent Indices:** Never swap-pop (`swarm_remove`) dead soldiers mid-battle while mobs/command nodes reference agent indices; mark them `AGENT_DEAD`, exclude them from CSR, and record them in `corpse_density`.
+- **Determinism:** Route all simulation randomness through `world_randf(world)` (never `rand()`) and keep OpenMP loops gather-only so `world_state_hash(world)` stays bit-for-bit identical across thread counts.
+
+---
 
 ## Balance & Pacing Benchmark
 
-Run the deterministic headless round-robin suite (`tools/bench_balance.c`) to verify combat pacing, timeout rates, doctrine balance, formation matchups, intended tactical counters, and AI General WEGO battles:
+Run the deterministic headless suite (`tools/bench_balance.c`) to verify combat pacing (`40–100 s` / `10–25` WEGO turns), timeout rate (`< 5%`), doctrine parity (`<= 60%` max win rate), intended counters, and AI General matchups:
 
 ```sh
 make bench                           # 10 fixed seeds/matchup (~590 deterministic battles)
 ./bench_balance --seeds 12           # custom seed count
 ```
 
-Latest verified results (full iteration log in [balance_log.md](balance_log.md)):
+Latest verified results:
 - **5×5 Core Doctrine Round-Robin:** Median duration **104.0 s (26.0 WEGO turns)**, timeout rate **4.4%**, symmetric overall win rates between **40.0% and 57.5%** (`SKIRMISH` 57.5%, `PUSH` 51.2%, `ROTATE` 50.0%, `BRACE` 50.0%, `ELASTIC` 40.0%).
 - **Intended Counter Suite (9/9 passing, 0.0% timeouts):** `PUSH` beats thin/rotating lines (`10/0`) and loses to deep `BRACE` (`0/10`); `ROTATE` beats static lines (`10/0`) and loses to timed `CAV+PUSH` shock (`10/0`); `BRACE` stops cavalry charges (`10/0`) and loses to 2-wing flanking (`10/0`); `SKIRMISH` harasses while conceding ground without stalling; `BRACE+CAV` beats Archer-Heavy (`10/0`); and `PIN+FLANK ARCHERS` beats infantry (`7/3`).
 - **AI General 3×3 WEGO Round-Robin:** Median duration **58.0 s (14.5 turns)**, **0.0% timeouts** (`Defensive` 75.0%, `Aggressive` 45.0%, `Tactician` 30.0%).
+
+---
 
 ## Controls
 
@@ -127,7 +181,7 @@ Latest verified results (full iteration log in [balance_log.md](balance_log.md))
 | Left-click / Left-drag | Select unit banner/soldier or box-select friendly units |
 | `Tab` | During planning: cycle to next unordered friendly unit. During `WEGO_RESOLVE`: hold to peek all active orders |
 | `Alt` (hold) | Peek all active orders during `WEGO_RESOLVE` (or `Alt+Left-drag` to pan camera) |
-| Right-click / Right-drag | Issue move/attack order or deploy formation line & facing (with 1-turn reach preview) |
+| Right-click / Right-drag | Issue move/attack order, focus-fire/pursue enemy (including routing units), or deploy formation line & facing (with 1-turn reach preview) |
 | `U` / `Shift+U` / `M` | Split selected unit into Left/Right Wings / Front/Rear Echelons / Merge 2 adjacent same-type units |
 | `V` / `H` / `B` / `N` | Toggle WEGO mode / 2P hotseat / AI-vs-AI spectator / AI-vs-AI auto-advance |
 | `Q` / `E` / `X` | (WEGO) Cycle Formation (`LINE`, `WEDGE`, `RING`, `SQUARE`, `SKIRMISH`), Doctrine, Timing Delay |
@@ -142,11 +196,41 @@ Latest verified results (full iteration log in [balance_log.md](balance_log.md))
 | `WASD`, Mouse wheel, Mid-drag | Pan & zoom camera |
 | `F` / `-` `=` / `R` (`Home`) | Focus camera on selection / zoom / reset camera |
 
+---
+
 ## CI & Regression Tests
 
-GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs `make test`, which compiles with `-O2 -fopenmp -Wall -Wextra -Werror -std=c17` and executes:
-1. [tools/test_formations.c](tools/test_formations.c) — Arbitrary-$N$ formations ($N \in \{1, 7, 15, 50, 137, 250\}$ across all 5 shapes), file-closing, Roman rank rotation, Shield Wall vs. Cavalry, Skirmish kiting, *Kingdom*-style command hierarchy trade-offs, WEGO simultaneous commits, `GeneralGenome` & `WEGO_DEPLOY`, dynamic King surrender & fleeing pursuit, Phase 3A asymmetric deploy rects & timeout rules, and Phase 3B dynamic split/merge & cooldown sync.
-2. [tools/test_regression.sh](tools/test_regression.sh) — Bit-for-bit OpenMP determinism (`OMP_NUM_THREADS=1` vs `2` across `war_shukai`, `war_ridge_assault`, `war_choke_pass`, and `war_hammer_anvil`), `crossings=0 nan=0` health checks, timeout winner assertions, and headless PPM render smoke tests.
+GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs `make test`, compiling with `-O2 -fopenmp -Wall -Wextra -Werror -std=c17` and executing:
+1. [tools/test_formations.c](tools/test_formations.c) — Arbitrary-$N$ formations ($N \in \{1, 7, 15, 50, 137, 250\}$ across all 5 shapes), file-closing, Roman rank rotation, Shield Wall vs. Cavalry, Skirmish kiting, *Kingdom*-style command hierarchy trade-offs, WEGO simultaneous commits, `GeneralGenome` & `WEGO_DEPLOY`, dynamic King surrender & fleeing pursuit, asymmetric deploy rects & timeout rules, and dynamic split/merge & cooldown sync.
+2. [tools/test_regression.sh](tools/test_regression.sh) — Bit-for-bit OpenMP determinism (`OMP_NUM_THREADS=1` vs `2` across all 4 battlefields), `crossings=0 nan=0` health checks, timeout winner assertions, and headless PPM render smoke tests.
+
+---
+
+## Upcoming Plan
+
+Prioritized next phases building on the current deterministic WEGO war simulator:
+
+### Phase U1 — True Fog of War & Per-Faction Tactical Threat Maps
+- **2.5D Fog of War & Last-Known Ghosts:** Combine `world_terrain_los_clear`, `walls_los_clear`, and smoke density to hide unspotted enemy units behind ridges and canyon walls during `WEGO_PLAN` / `WEGO_RESOLVE`, rendering faded last-known-position markers until re-spotted by cavalry scouts or hilltop overwatch.
+- **Per-Faction Threat / Kill-Zone Cost Grid:** Extend `flow_for_goal` Dijkstra costs with per-faction enemy spearwall, archer kill-zone, and high-carnage penalties so flanking orders automatically route around heavy fire and congested melees.
+
+### Phase U2 — Deterministic Turn Replay & Tactical Analytics Overlays
+- **WEGO Turn Replay & `.swarmrec` Stream:** Snapshot turn-start state (or seed + order log) so players can instantly replay the previous `4.0 s` resolution turn, scrub back through key clashes, or export compact binary replays decoupled from SDL2.
+- **Toggleable Battlefield Heatmaps:** Add hotkey-toggleable overlays in `scene_draw.c` for unit density, morale/panic pressure, corpse-drag / crush pressure, and archer LOS/range arcs, plus click-to-inspect force/stamina/morale breakdowns.
+
+### Phase U3 — Interactive Command Hierarchy Designer & Data-Driven Scenarios
+- **In-UI Org Chart & Army Customizer (`WEGO_DEPLOY`):** Let human players configure per-corps command depth (flat instant-reaction strike wings vs. deep panic-resilient decimal trees `5 → 25 → 100 → 1000`) and point-budgeted force compositions before Turn 1.
+- **External Scenario & Map Loader:** Load heightfields, wall polylines, deployment zones, and unit rosters from compact text/JSON files so new battlefields (e.g., river bridgehead, walled siege breach, forest ambush) can be authored without recompiling `scenario.c`.
+
+### Phase U4 — Co-Evolutionary AI Generals & Expanded Asymmetric Matchups
+- **Elo Ladder & Specialist Genomes (`tools/train_general.c`):** Evolve Attacker/Defender role-specialist and generalist champions against a rolling Hall-of-Fame Elo pool, and add lightweight in-battle opponent adaptation (detecting repeated cavalry flanks or archer focus-fire across WEGO turns).
+- **AI Style Re-Centering:** Tune baseline `GEN_TACTICIAN` / `GEN_AGGRESSIVE` / `GEN_DEFENSIVE` utility weights so all three hand-crafted personalities sit closer to ~`50%` in the 3×3 WEGO round-robin while preserving distinct playstyles.
+
+### Phase U5 — Core Library Boundary & Audio Feedback
+- **`libswarm_core` Target:** Split pure C17 simulation files (`swarm.c`, `walls.c`, `mob.c`, `ai_general.c`, `scenario.c`) into a zero-dependency static library with a clean read-only SoA view for external renderers or FFI.
+- **Tactical Audio Cues:** Add optional lightweight SDL2 audio feedback (order-relay horns, shield-wall impact, bowstring/arrow volleys, rout and King-capture stingers).
+
+---
 
 ## License
 
