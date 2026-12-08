@@ -433,36 +433,38 @@ GeneralGenome ai_general_preset(GeneralStyle style) {
             break;
 
         case GEN_CHAMPION:
-            /* Phase 4 GA-evolved Champion general (75% win / 75% King capture vs baselines + HoF) */
-            g.w_agg                  = 1.607f;
-            g.w_def                  = 1.153f;
-            g.w_tac                  = 1.210f;
-            g.randomness             = 0.023f;
-            g.wing_asymmetry         = -0.011f;
-            g.reserve_frac           = 0.194f;
-            g.crest_affinity         = 0.564f;
-            g.inf_frontage_m         = 11.910f;
-            g.inf_ranks              = 2;
-            g.elastic_flex_m         = 6.090f;
-            g.brace_bias             = 0.702f;
-            g.rotate_stamina_thresh  = 0.950f;
-            g.cav_delay_prob         = 0.026f;
-            g.cav_delay_s            = 0.000f;
-            g.cleanup_broken_frac    = 0.267f;
-            g.king_guard_radius_m    = 7.466f;
-            g.retreat_panic_thresh   = 0.701f;
-            g.archer_standoff_m      = 19.863f;
-            g.kite_dist_m            = 12.831f;
-            g.split_flank_thresh     = 1.000f;
-            g.merge_depleted_frac    = 0.199f;
-            g.cmd_squad_size         = 14;
-            g.cmd_group_by           = 2;
-            g.cmd_hop_delay_s        = 0.264f;
-            g.defender_posture_shift = 0.153f;
-            g.inf_wedge_bias         = 0.130f;
-            g.focus_fire_bias        = 0.477f;
-            g.split_echelon_bias     = 0.208f;
-            g.order_delay_s          = 0.325f;
+            /* Phase 4 Sep-CMA-ES + Multi-Fidelity evolved Champion (HoF g4, fixed difficulty):
+             * 88.3% win / 79.2% KCap (120-battle 5-seed decisive: 82.5% Tac, 92.5% Agg, 90.0% Def),
+             * 97.5% (39/40) H2H vs legacy Champion, +15.9% survival (t=+8.19) on 72 full 2000-agent 96s battles. */
+            g.w_agg                  = 1.011f;
+            g.w_def                  = 1.732f;
+            g.w_tac                  = 0.797f;
+            g.randomness             = 0.120f;
+            g.wing_asymmetry         = -0.829f;
+            g.reserve_frac           = 0.335f;
+            g.crest_affinity         = 1.333f;
+            g.inf_frontage_m         = 12.300f;
+            g.inf_ranks              = 3;
+            g.elastic_flex_m         = 2.378f;
+            g.brace_bias             = 0.207f;
+            g.rotate_stamina_thresh  = 0.556f;
+            g.cav_delay_prob         = 0.116f;
+            g.cav_delay_s            = 1.103f;
+            g.cleanup_broken_frac    = 0.158f;
+            g.king_guard_radius_m    = 4.138f;
+            g.retreat_panic_thresh   = 0.797f;
+            g.archer_standoff_m      = 17.281f;
+            g.kite_dist_m            = 12.152f;
+            g.split_flank_thresh     = 0.904f;
+            g.merge_depleted_frac    = 0.414f;
+            g.cmd_squad_size         = 8;
+            g.cmd_group_by           = 1;
+            g.cmd_hop_delay_s        = 0.450f;
+            g.defender_posture_shift = -0.028f;
+            g.inf_wedge_bias         = 0.208f;
+            g.focus_fire_bias        = 0.705f;
+            g.split_echelon_bias     = 0.046f;
+            g.order_delay_s          = 0.022f;
             break;
 
         case GEN_TACTICIAN:

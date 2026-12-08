@@ -1201,7 +1201,8 @@ static void check_phase3b_split_merge(void) {
         assert(ai_general_parse_style("champion", &ps) == 1 && ps == GEN_CHAMPION);
         assert(strcmp(ai_general_style_name(GEN_CHAMPION), "Champion") == 0);
         GeneralGenome ch = ai_general_preset(GEN_CHAMPION);
-        assert(ch.w_agg > 1.50f && ch.split_flank_thresh >= 0.99f);
+        assert(ch.w_def > 1.50f && ch.inf_ranks >= 3 && ch.focus_fire_bias >= 0.65f);
+        assert(ch.randomness >= 0.10f && ch.cmd_hop_delay_s >= 0.40f);
 
         const char *tmp_gpath = "/tmp/test_evolved_genome.h";
         FILE *gfp = fopen(tmp_gpath, "w");
