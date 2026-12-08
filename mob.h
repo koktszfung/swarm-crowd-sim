@@ -262,6 +262,8 @@ int      mob_ammo_remaining(const World *world, MobId id);
 void     mob_set_target_king(World *world, MobId id, uint8_t enemy_faction);
 void     mob_set_target_mob(World *world, MobId id, MobId target_mob);
 MobId    mob_target_mob(const World *world, MobId id);
+void     mob_set_ai_last_plan(World *world, MobId id, int play_type, MobId target_mob, int turn);
+void     mob_get_ai_last_plan(const World *world, MobId id, int *out_play_type, MobId *out_target_mob, int *out_turn);
 int      world_set_agent_role(World *world, size_t agent, uint8_t role, float hp, float mass, float radius);
 int      world_king_agent(const World *world, uint8_t faction);
 float    world_king_capture(const World *world, uint8_t faction);

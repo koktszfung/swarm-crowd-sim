@@ -112,6 +112,9 @@ typedef struct {
     float leader_shock_timer;
     int reorganize_cd_turn;
     float reorganize_cd_s;
+    int ai_last_play;
+    MobId ai_last_target;
+    int ai_last_turn;
 } Mob;
 
 typedef struct {
@@ -718,6 +721,9 @@ MobId mob_create(World *world, MobParams params) {
         m->leader = -1;
         m->form_anchor_agent = -1;
         m->target_mob = MOB_NONE;
+        m->ai_last_play = 0;
+        m->ai_last_target = MOB_NONE;
+        m->ai_last_turn = -1;
         m->mover = -1;
         m->mode = MODE_NONE;
         m->keep_right = 0.0f;
@@ -1110,6 +1116,9 @@ MobId mob_merge(World *w, MobId dst, MobId src) {
         if (!w->mobs[k].alive) continue;
         if (w->mobs[k].target_mob == src) {
             w->mobs[k].target_mob = (k == dst) ? MOB_NONE : dst;
+        }
+        if (w->mobs[k].ai_last_target == src) {
+            w->mobs[k].ai_last_target = (k == dst) ? MOB_NONE : dst;
         }
     }
 
@@ -4320,6 +4329,22 @@ void mob_set_target_mob(World *w, MobId id, MobId target_mob) {
 MobId mob_target_mob(const World *w, MobId id) {
     const Mob *m = mob_ptr_c(w, id);
     return m ? m->target_mob : MOB_NONE;
+}
+
+void mob_set_ai_last_plan(World *w, MobId id, int play_type, MobId target_mob, int turn) {
+    Mob *m = mob_ptr(w, id);
+    if (!m) return;
+    if (target_mob == id) target_mob = MOB_NONE;
+    m->ai_last_play = play_type;
+    m->ai_last_target = target_mob;
+    m->ai_last_turn = turn;
+}
+
+void mob_get_ai_last_plan(const World *w, MobId id, int *out_play_type, MobId *out_target_mob, int *out_turn) {
+    const Mob *m = mob_ptr_c(w, id);
+    if (out_play_type)  *out_play_type  = m ? m->ai_last_play : 0;
+    if (out_target_mob) *out_target_mob = m ? m->ai_last_target : MOB_NONE;
+    if (out_turn)       *out_turn       = m ? m->ai_last_turn : -1;
 }
 
 int world_set_agent_role(World *w, size_t agent, uint8_t role, float hp, float mass, float radius) {

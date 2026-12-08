@@ -1224,6 +1224,145 @@ static void check_phase3b_split_merge(void) {
     printf("  OK Phase 3B/4 Split/Merge & Expanded AI Knobs: guardrails, cooldown, sync, wedge, focus-fire & role shift verified\n");
 }
 
+static void check_phase2_ai_improvements(void) {
+    /* 1. Edge-aware perception: deep cavalry wedge & infantry line whose centroids are ~12.5m apart
+          (beyond 10.5m) still trigger anti-cav SQUARE because front-to-front edge distance < 10.5m */
+    {
+        World *w = world_create(200, 16);
+        assert(w != NULL);
+        world_seed(w, 201u);
+        world_enable_combat(w, 1);
+        world_set_evac_physics(w, 1, 2, 12.0f);
+        MobId inf = mob_create(w, test_infantry());
+        MobId cav = mob_create(w, test_infantry());
+        mob_spawn_rect(w, inf, 60, region_rect(200.0f, 240.0f, 80.0f, 120.0f), 201u);
+        mob_spawn_rect(w, cav, 40, region_rect(350.0f, 240.0f, 80.0f, 120.0f), 202u);
+        mob_set_faction(w, inf, 1); mob_set_unit_type(w, inf, UNIT_INFANTRY);
+        mob_set_faction(w, cav, 2); mob_set_unit_type(w, cav, UNIT_CAVALRY);
+        /* Deploy deep 6-rank line (front at x=260, body West) & cav wedge (tip at x=360, body East):
+           front-to-front ~8.3m (< 10.5m square trigger) while centroids are ~14m apart (> 11.5m) */
+        mob_deploy_formation(w, inf, vec2(260.0f, 300.0f), 0.0f, FORM_LINE, 8.0f, 6, 0.85f);
+        mob_deploy_formation(w, cav, vec2(360.0f, 300.0f), 3.14159265f, FORM_WEDGE, 0.0f, 0, 1.15f);
+        world_wego_set_phase(w, WEGO_PLAN_BLUE, 1, 0);
+        world_wego_ai_plan(w, 1, GEN_DEFENSIVE, 0.0f);
+        WegoOrder o;
+        assert(world_wego_order_count(w) == 1 && world_wego_order_info(w, 0, &o));
+        assert(o.shape == FORM_SQUARE && o.doctrine == DRILL_BRACE);
+        world_destroy(w);
+    }
+
+    /* 2. Army-level target allocation & saturation cap: 2 equal Blue infantry mobs facing 2 equal Red
+          infantry mobs should split targets rather than both dogpiling the slightly closer Red mob */
+    {
+        World *w = world_create(240, 16);
+        assert(w != NULL);
+        world_seed(w, 211u);
+        world_enable_combat(w, 1);
+        world_set_evac_physics(w, 1, 2, 12.0f);
+        MobId b1 = mob_create(w, test_infantry());
+        MobId b2 = mob_create(w, test_infantry());
+        MobId r1 = mob_create(w, test_infantry());
+        MobId r2 = mob_create(w, test_infantry());
+        mob_spawn_rect(w, b1, 40, region_rect(180.0f, 160.0f, 60.0f, 80.0f), 211u);
+        mob_spawn_rect(w, b2, 40, region_rect(180.0f, 340.0f, 60.0f, 80.0f), 212u);
+        mob_spawn_rect(w, r1, 40, region_rect(410.0f, 220.0f, 60.0f, 80.0f), 213u);
+        mob_spawn_rect(w, r2, 40, region_rect(450.0f, 390.0f, 60.0f, 80.0f), 214u);
+        mob_set_faction(w, b1, 1); mob_set_unit_type(w, b1, UNIT_INFANTRY);
+        mob_set_faction(w, b2, 1); mob_set_unit_type(w, b2, UNIT_INFANTRY);
+        mob_set_faction(w, r1, 2); mob_set_unit_type(w, r1, UNIT_INFANTRY);
+        mob_set_faction(w, r2, 2); mob_set_unit_type(w, r2, UNIT_INFANTRY);
+        mob_deploy_formation(w, b1, vec2(210.0f, 200.0f), 0.0f, FORM_LINE, 10.0f, 4, 0.80f);
+        mob_deploy_formation(w, b2, vec2(210.0f, 310.0f), 0.0f, FORM_LINE, 10.0f, 4, 0.80f);
+        mob_deploy_formation(w, r1, vec2(440.0f, 250.0f), 3.14159265f, FORM_LINE, 10.0f, 4, 0.80f);
+        mob_deploy_formation(w, r2, vec2(475.0f, 410.0f), 3.14159265f, FORM_LINE, 10.0f, 4, 0.80f);
+        GeneralGenome g = ai_general_preset(GEN_AGGRESSIVE);
+        g.split_flank_thresh = 0.0f;
+        world_wego_set_phase(w, WEGO_PLAN_BLUE, 1, 0);
+        world_wego_ai_plan_genome(w, 1, &g, 0.0f);
+        int p1 = 0, p2 = 0, t1 = -1, t2 = -1;
+        MobId tgt1 = MOB_NONE, tgt2 = MOB_NONE;
+        mob_get_ai_last_plan(w, b1, &p1, &tgt1, &t1);
+        mob_get_ai_last_plan(w, b2, &p2, &tgt2, &t2);
+        assert(p1 != 0 && p2 != 0 && t1 == 1 && t2 == 1);
+        assert(tgt1 != MOB_NONE && tgt2 != MOB_NONE && tgt1 != tgt2);
+        world_destroy(w);
+    }
+
+    /* 3. Turn-to-turn hysteresis: commitment bonus preserves previous turn's play/target across a small score flip */
+    {
+        World *w = world_create(160, 16);
+        assert(w != NULL);
+        world_seed(w, 221u);
+        world_enable_combat(w, 1);
+        world_set_evac_physics(w, 1, 2, 18.0f);
+        MobId b = mob_create(w, test_infantry());
+        MobId r = mob_create(w, test_infantry());
+        mob_spawn_rect(w, b, 45, region_rect(220.0f, 240.0f, 60.0f, 120.0f), 221u);
+        mob_spawn_rect(w, r, 45, region_rect(430.0f, 240.0f, 60.0f, 120.0f), 222u);
+        mob_set_faction(w, b, 1); mob_set_unit_type(w, b, UNIT_INFANTRY);
+        mob_set_faction(w, r, 2); mob_set_unit_type(w, r, UNIT_INFANTRY);
+
+        GeneralGenome g1 = ai_general_preset(GEN_TACTICIAN);
+        g1.w_agg = 1.25f; g1.w_def = 1.00f; g1.inf_wedge_bias = 0.0f; g1.split_flank_thresh = 0.0f;
+        world_wego_set_phase(w, WEGO_PLAN_BLUE, 1, 0);
+        world_wego_ai_plan_genome(w, 1, &g1, 0.0f);
+        WegoOrder o1;
+        assert(world_wego_order_count(w) == 1 && world_wego_order_info(w, 0, &o1));
+        assert(o1.doctrine == DRILL_PUSH);
+        int lp1 = 0, lt1 = -1;
+        MobId ltgt1 = MOB_NONE;
+        mob_get_ai_last_plan(w, b, &lp1, &ltgt1, &lt1);
+        assert(lp1 != 0 && ltgt1 == r && lt1 == 1);
+
+        /* Turn 2: nudge w_def slightly above w_agg (within +14% hysteresis band) -> stays committed to PUSH */
+        GeneralGenome g2 = g1;
+        g2.w_agg = 1.08f; g2.w_def = 1.12f;
+        world_wego_clear_orders(w, 0);
+        world_wego_set_phase(w, WEGO_PLAN_BLUE, 2, 0);
+        world_wego_ai_plan_genome(w, 1, &g2, 0.0f);
+        WegoOrder o2;
+        assert(world_wego_order_count(w) == 1 && world_wego_order_info(w, 0, &o2));
+        assert(o2.doctrine == DRILL_PUSH);
+        world_destroy(w);
+    }
+
+    /* 4. Wall/choke-aware waypointing: when a stone wall blocks direct LOS to an enemy, anchor routes toward clear pass */
+    {
+        World *w = world_create(160, 32);
+        assert(w != NULL);
+        world_seed(w, 231u);
+        world_enable_combat(w, 1);
+        world_set_evac_physics(w, 1, 2, 11.0f);
+        /* Gorge wall blocking y=360..580, open central pass y=230..360 */
+        world_add_wall(w, 372.0f, 360.0f, 428.0f, 360.0f);
+        world_add_wall(w, 428.0f, 360.0f, 428.0f, 580.0f);
+        world_add_wall(w, 428.0f, 580.0f, 372.0f, 580.0f);
+        world_add_wall(w, 372.0f, 580.0f, 372.0f, 360.0f);
+
+        MobId b = mob_create(w, test_infantry());
+        MobId r = mob_create(w, test_infantry());
+        mob_spawn_rect(w, b, 40, region_rect(290.0f, 430.0f, 50.0f, 70.0f), 231u);
+        mob_spawn_rect(w, r, 40, region_rect(460.0f, 430.0f, 50.0f, 70.0f), 232u);
+        mob_set_faction(w, b, 1); mob_set_unit_type(w, b, UNIT_INFANTRY);
+        mob_set_faction(w, r, 2); mob_set_unit_type(w, r, UNIT_INFANTRY);
+        mob_deploy_formation(w, b, vec2(320.0f, 465.0f), 0.0f, FORM_LINE, 10.0f, 4, 0.80f);
+        mob_deploy_formation(w, r, vec2(485.0f, 465.0f), 3.14159265f, FORM_LINE, 10.0f, 4, 0.80f);
+
+        GeneralGenome g = ai_general_preset(GEN_AGGRESSIVE);
+        g.split_flank_thresh = 0.0f;
+        world_wego_set_phase(w, WEGO_PLAN_BLUE, 1, 0);
+        world_wego_ai_plan_genome(w, 1, &g, 0.0f);
+        WegoOrder o;
+        assert(world_wego_order_count(w) == 1 && world_wego_order_info(w, 0, &o));
+        /* Anchor must steer North toward the open pass (y < 440) with clear wall LOS from mob */
+        assert(o.anchor.y < 440.0f);
+        assert(walls_los_clear(world_walls(w), 320.0f, 465.0f, o.anchor.x, o.anchor.y));
+        world_destroy(w);
+    }
+
+    printf("  OK Phase 2 AI Coordination: edge-aware perception, target saturation, hysteresis & choke waypointing verified\n");
+}
+
 int main(void) {
     const int ns[] = {1, 7, 15, 50, 137, 250};
     const int shapes[] = {FORM_LINE, FORM_WEDGE, FORM_RING, FORM_SQUARE, FORM_SKIRMISH};
@@ -1257,6 +1396,8 @@ int main(void) {
     check_phase3a_deploy_and_timeout();
     printf("=== Phase 3B Dynamic Split/Merge, Cooldown & Sync Tests ===\n");
     check_phase3b_split_merge();
+    printf("=== Phase 2 AI General Coordination, Geometry, Memory & Waypointing Tests ===\n");
+    check_phase2_ai_improvements();
     printf("ALL FORMATION, DOCTRINE, HIERARCHY, WEGO & AI TESTS PASSED\n");
     return 0;
 }

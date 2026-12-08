@@ -26,7 +26,9 @@
 
 #define PI_F 3.14159265f
 #define WEGO_TURN_STEPS 400 /* 4.0s @ 100 Hz */
-#define HOF_MAX 4
+#define BASELINE_OPPS 3
+#define HOF_MAX 16
+#define MAX_OPPS (BASELINE_OPPS + HOF_MAX)
 #define MAX_POP 128
 
 /* ============================================================================
@@ -50,10 +52,38 @@ static float rng_gauss(uint64_t *s) {
     return sqrtf(-2.0f * logf(u1)) * cosf(2.0f * PI_F * u2);
 }
 
-static uint32_t mix_seed32(uint32_t a, uint32_t b, uint32_t c) {
-    uint64_t s = ((uint64_t)a * 0x9E3779B1ull) ^ ((uint64_t)b * 0x85EBCA77ull) ^ ((uint64_t)c * 0xC2B2AE3Dull);
-    uint32_t out = (uint32_t)(sm64_next(&s) ^ (sm64_next(&s) >> 32));
+/* Common Random Numbers (CRN) seed fixed strictly per (tag, gen, sc_id, side, opp_uid, sd). */
+static uint32_t crn_seed(uint32_t master_seed, uint32_t tag, uint32_t gen,
+                         uint32_t sc_id, uint32_t side, uint32_t opp_uid, uint32_t sd) {
+    uint64_t s = ((uint64_t)master_seed + 1ull) * 0x9E3779B97F4A7C15ull;
+    s ^= ((uint64_t)tag + 1ull) * 0xBF58476D1CE4E5B9ull;
+    s = sm64_next(&s) ^ ((uint64_t)(gen + 1u) * 0x94D049BB133111EBull);
+    s = sm64_next(&s) ^ ((uint64_t)sc_id * 0x9E3779B1ull) ^
+        ((uint64_t)side * 0x85EBCA77ull) ^ ((uint64_t)opp_uid * 0xC2B2AE3Dull);
+    s = sm64_next(&s) ^ ((uint64_t)(sd + 1u) * 0x27D4EB2F165667C5ull);
+    uint32_t out = (uint32_t)(s ^ (s >> 32));
     return out ? out : 1u;
+}
+
+/* Wilson score 95% confidence interval for binomial win rates. */
+static void wilson_ci95(int wins, int n, float *lo_pct, float *hi_pct) {
+    if (n <= 0) {
+        *lo_pct = 0.0f;
+        *hi_pct = 0.0f;
+        return;
+    }
+    const float z = 1.959964f;
+    const float z2 = z * z;
+    float p = (float)wins / (float)n;
+    float denom = 1.0f + z2 / (float)n;
+    float center = (p + z2 / (2.0f * (float)n)) / denom;
+    float rad = (z / denom) * sqrtf((p * (1.0f - p) + z2 / (4.0f * (float)n)) / (float)n);
+    float lo = center - rad;
+    float hi = center + rad;
+    if (lo < 0.0f) lo = 0.0f;
+    if (hi > 1.0f) hi = 1.0f;
+    *lo_pct = lo * 100.0f;
+    *hi_pct = hi * 100.0f;
 }
 
 static double wall_seconds(void) {
@@ -654,7 +684,7 @@ static float compute_fitness_for_side(const RolloutOutcome *r, uint8_t my_fac,
 }
 
 /* ============================================================================
- * 5. GA Population, Battle-Level OpenMP Evaluation & Evolution
+ * 5. GA Population, Hall-of-Fame, Battle-Level OpenMP Evaluation & Evolution
  * ============================================================================ */
 typedef struct {
     GeneralGenome genome;
@@ -663,6 +693,22 @@ typedef struct {
     float kcap_rate;
     float avg_surv;
 } Individual;
+
+typedef struct {
+    GeneralGenome genome;
+    int born_gen;
+    uint32_t uid;
+    float birth_fit;
+} HofEntry;
+
+typedef struct {
+    GeneralGenome genome;
+    char label[32];
+    float fitness;
+    float win_rate;
+    float kcap_rate;
+    float avg_surv;
+} Finalist;
 
 typedef struct {
     int indiv_idx;
@@ -679,12 +725,160 @@ typedef struct {
     float surv;
 } EvalResult;
 
+static const char *BASELINE_NAMES[BASELINE_OPPS] = {
+    "Tactician",
+    "Aggressive",
+    "Defensive"
+};
+
 static int cmp_indiv_desc(const void *a, const void *b) {
     const Individual *ia = (const Individual *)a;
     const Individual *ib = (const Individual *)b;
     if (ib->fitness > ia->fitness) return 1;
     if (ib->fitness < ia->fitness) return -1;
     return 0;
+}
+
+static int cmp_finalist_desc(const void *a, const void *b) {
+    const Finalist *fa = (const Finalist *)a;
+    const Finalist *fb = (const Finalist *)b;
+    if (fb->fitness > fa->fitness) return 1;
+    if (fb->fitness < fa->fitness) return -1;
+    if (fb->win_rate > fa->win_rate) return 1;
+    if (fb->win_rate < fa->win_rate) return -1;
+    return 0;
+}
+
+static float genome_norm_dist(const GeneralGenome *a, const GeneralGenome *b) {
+    float sum_sq = 0.0f;
+    for (int i = 0; i < NUM_GENES; ++i) {
+        float span = GENES[i].hi - GENES[i].lo;
+        if (span < 1e-6f) continue;
+        float d = (gene_get(a, i) - gene_get(b, i)) / span;
+        sum_sq += d * d;
+    }
+    return sqrtf(sum_sq / (float)NUM_GENES);
+}
+
+/* Insert generation champion into 16-slot Hall of Fame with duplicate refresh
+   and age/diversity pruning instead of a small FIFO ring buffer. */
+static void hof_insert(HofEntry *hof, int *hof_count, uint32_t *next_uid,
+                       const GeneralGenome *cand, int gen, float fit,
+                       const GeneralGenome baselines[BASELINE_OPPS]) {
+    const float dup_thresh = 0.03f;
+    int n = *hof_count;
+
+    /* Refresh near-duplicate slot instead of bloating HoF with clones */
+    for (int i = 0; i < n; ++i) {
+        if (genome_norm_dist(cand, &hof[i].genome) < dup_thresh) {
+            hof[i].born_gen = gen;
+            if (fit >= hof[i].birth_fit) {
+                hof[i].genome = *cand;
+                hof[i].birth_fit = fit;
+            }
+            return;
+        }
+    }
+
+    if (n < HOF_MAX) {
+        hof[n].genome = *cand;
+        hof[n].born_gen = gen;
+        hof[n].uid = (*next_uid)++;
+        hof[n].birth_fit = fit;
+        *hof_count = n + 1;
+        return;
+    }
+
+    /* Full HoF: prune the entry with lowest combined diversity + recency score */
+    int evict_idx = 0;
+    float worst_keep = 1e9f;
+    float gen_denom = (float)(gen > 0 ? gen : 1);
+    for (int i = 0; i < HOF_MAX; ++i) {
+        /* Protect the immediately previous generation's entry from instant eviction */
+        if (hof[i].born_gen >= gen - 1) continue;
+        float nn = 1e9f;
+        for (int j = 0; j < HOF_MAX; ++j) {
+            if (j == i) continue;
+            float d = genome_norm_dist(&hof[i].genome, &hof[j].genome);
+            if (d < nn) nn = d;
+        }
+        for (int b = 0; b < BASELINE_OPPS; ++b) {
+            float d = genome_norm_dist(&hof[i].genome, &baselines[b]);
+            if (d < nn) nn = d;
+        }
+        float age_frac = (float)(gen - hof[i].born_gen) / gen_denom;
+        if (age_frac < 0.0f) age_frac = 0.0f;
+        if (age_frac > 1.0f) age_frac = 1.0f;
+        float keep_score = nn + 0.15f * (1.0f - age_frac);
+        if (keep_score < worst_keep) {
+            worst_keep = keep_score;
+            evict_idx = i;
+        }
+    }
+
+    hof[evict_idx].genome = *cand;
+    hof[evict_idx].born_gen = gen;
+    hof[evict_idx].uid = (*next_uid)++;
+    hof[evict_idx].birth_fit = fit;
+}
+
+/* Build active opponent list for generation `gen`:
+   All 3 fixed baselines + up to `hof_opps_per_gen` (0 = all) diverse HoF entries. */
+static int build_active_opponents(const GeneralGenome baselines[BASELINE_OPPS],
+                                  const HofEntry *hof, int hof_count,
+                                  int hof_opps_per_gen, uint32_t master_seed, int gen,
+                                  GeneralGenome out_opps[MAX_OPPS],
+                                  uint32_t out_uids[MAX_OPPS]) {
+    int n = 0;
+    for (int b = 0; b < BASELINE_OPPS; ++b) {
+        out_opps[n] = baselines[b];
+        out_uids[n] = (uint32_t)b;
+        n++;
+    }
+    if (hof_count <= 0) return n;
+
+    int want_hof = (hof_opps_per_gen <= 0 || hof_count <= hof_opps_per_gen)
+                   ? hof_count : hof_opps_per_gen;
+    if (want_hof == hof_count) {
+        for (int i = 0; i < hof_count; ++i) {
+            out_opps[n] = hof[i].genome;
+            out_uids[n] = (uint32_t)BASELINE_OPPS + hof[i].uid;
+            n++;
+        }
+        return n;
+    }
+
+    /* Always include the newest HoF champion, then deterministically sample remaining slots */
+    int newest = 0;
+    for (int i = 1; i < hof_count; ++i) {
+        if (hof[i].born_gen > hof[newest].born_gen ||
+            (hof[i].born_gen == hof[newest].born_gen && hof[i].uid > hof[newest].uid)) {
+            newest = i;
+        }
+    }
+    out_opps[n] = hof[newest].genome;
+    out_uids[n] = (uint32_t)BASELINE_OPPS + hof[newest].uid;
+    n++;
+
+    int rem_idx[HOF_MAX];
+    int rem_n = 0;
+    for (int i = 0; i < hof_count; ++i) {
+        if (i != newest) rem_idx[rem_n++] = i;
+    }
+    uint64_t srng = ((uint64_t)master_seed << 32) ^ ((uint64_t)(gen + 1) * 0x9E3779B97F4A7C15ull);
+    for (int i = rem_n - 1; i > 0; --i) {
+        int j = (int)(sm64_next(&srng) % (uint64_t)(i + 1));
+        int tmp = rem_idx[i];
+        rem_idx[i] = rem_idx[j];
+        rem_idx[j] = tmp;
+    }
+    for (int k = 0; k < want_hof - 1 && k < rem_n; ++k) {
+        int idx = rem_idx[k];
+        out_opps[n] = hof[idx].genome;
+        out_uids[n] = (uint32_t)BASELINE_OPPS + hof[idx].uid;
+        n++;
+    }
+    return n;
 }
 
 static int tournament_select(const Individual *pop, int pop_n, int k, uint64_t *rng) {
@@ -696,20 +890,131 @@ static int tournament_select(const Individual *pop, int pop_n, int k, uint64_t *
     return best;
 }
 
+static void run_stage2_validation(const GeneralGenome *champ,
+                                  const GeneralGenome baselines[BASELINE_OPPS],
+                                  uint32_t master_seed, int val_seeds, int validate_steps) {
+    double t_val = wall_seconds();
+    int per_sc = 2 * BASELINE_OPPS * val_seeds;
+    int per_opp = GA_SC_COUNT * 2 * val_seeds;
+    int val_jobs = GA_SC_COUNT * per_sc;
+
+    printf("\n================================================================================\n");
+    printf("STAGE 2: PRODUCTION-FIDELITY VALIDATION (Full 2000-Agent Scenarios, Full Substeps)\n");
+    printf("Champion vs Tactician / Aggressive / Defensive (Blue & Red, %d seeds, %d battles, %d steps)\n",
+           val_seeds, val_jobs, validate_steps);
+    printf("================================================================================\n");
+
+    EvalJob *vjobs = (EvalJob *)malloc(sizeof(EvalJob) * (size_t)val_jobs);
+    EvalResult *vres = (EvalResult *)malloc(sizeof(EvalResult) * (size_t)val_jobs);
+    if (!vjobs || !vres) {
+        fprintf(stderr, "Out of memory allocating Stage 2 validation buffers\n");
+        free(vjobs);
+        free(vres);
+        return;
+    }
+
+    int k = 0;
+    for (int sc_id = 0; sc_id < GA_SC_COUNT; ++sc_id) {
+        for (int side = 0; side < 2; ++side) {
+            for (int op = 0; op < BASELINE_OPPS; ++op) {
+                for (int sd = 0; sd < val_seeds; ++sd) {
+                    vjobs[k].indiv_idx = 0;
+                    vjobs[k].sc_id = sc_id;
+                    vjobs[k].cand_fac = (side == 0) ? 1 : 2;
+                    vjobs[k].opp_idx = op;
+                    vjobs[k].seed = crn_seed(master_seed, 3u, 0u, (uint32_t)sc_id,
+                                             (uint32_t)side, (uint32_t)op, (uint32_t)sd);
+                    k++;
+                }
+            }
+        }
+    }
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic)
+#endif
+    for (int j = 0; j < val_jobs; ++j) {
+        const EvalJob *jb = &vjobs[j];
+        const GeneralGenome *gb = (jb->cand_fac == 1) ? champ : &baselines[jb->opp_idx];
+        const GeneralGenome *gr = (jb->cand_fac == 1) ? &baselines[jb->opp_idx] : champ;
+        /* screen_substeps = 0, use_skip_metrics = 0: full 100% production fidelity */
+        RolloutOutcome r = run_battle_rollout(1, jb->sc_id, jb->seed, gb, gr, validate_steps, 0, 0);
+        EvalResult er;
+        er.fit = compute_fitness_for_side(&r, jb->cand_fac, &er.win, &er.kcap, &er.surv);
+        vres[j] = er;
+    }
+
+    int tot_w = 0, tot_k = 0;
+    float tot_f = 0.0f, tot_s = 0.0f;
+    int opp_w[BASELINE_OPPS] = {0}, opp_k[BASELINE_OPPS] = {0};
+    float opp_f[BASELINE_OPPS] = {0.0f}, opp_s[BASELINE_OPPS] = {0.0f};
+
+    for (int sc_id = 0; sc_id < GA_SC_COUNT; ++sc_id) {
+        int sw = 0, sk = 0;
+        float sf = 0.0f, ss = 0.0f;
+        for (int m = 0; m < per_sc; ++m) {
+            int idx = sc_id * per_sc + m;
+            int op = vjobs[idx].opp_idx;
+            sw += vres[idx].win;
+            sk += vres[idx].kcap;
+            sf += vres[idx].fit;
+            ss += vres[idx].surv;
+            opp_w[op] += vres[idx].win;
+            opp_k[op] += vres[idx].kcap;
+            opp_f[op] += vres[idx].fit;
+            opp_s[op] += vres[idx].surv;
+        }
+        tot_w += sw; tot_k += sk; tot_f += sf; tot_s += ss;
+        float lo_ci = 0.0f, hi_ci = 0.0f;
+        wilson_ci95(sw, per_sc, &lo_ci, &hi_ci);
+        printf("  %-18s | Wins: %3d/%-3d (%5.1f%% [%4.1f..%5.1f%%]) | KCap: %3d/%-3d | Fit: %+6.3f | Surv: %5.1f%%\n",
+               REAL_SCENARIO_NAMES[sc_id], sw, per_sc, 100.0f * (float)sw / (float)per_sc,
+               lo_ci, hi_ci, sk, per_sc, sf / (float)per_sc, 100.0f * ss / (float)per_sc);
+    }
+
+    printf("  ----------------------------------------------------------------------------------------------\n");
+    for (int op = 0; op < BASELINE_OPPS; ++op) {
+        float lo_ci = 0.0f, hi_ci = 0.0f;
+        wilson_ci95(opp_w[op], per_opp, &lo_ci, &hi_ci);
+        char lbl[32];
+        snprintf(lbl, sizeof(lbl), "vs %s", BASELINE_NAMES[op]);
+        printf("  %-18s | Wins: %3d/%-3d (%5.1f%% [%4.1f..%5.1f%%]) | KCap: %3d/%-3d | Fit: %+6.3f | Surv: %5.1f%%\n",
+               lbl, opp_w[op], per_opp, 100.0f * (float)opp_w[op] / (float)per_opp,
+               lo_ci, hi_ci, opp_k[op], per_opp, opp_f[op] / (float)per_opp,
+               100.0f * opp_s[op] / (float)per_opp);
+    }
+
+    float o_lo = 0.0f, o_hi = 0.0f;
+    wilson_ci95(tot_w, val_jobs, &o_lo, &o_hi);
+    printf("  ----------------------------------------------------------------------------------------------\n");
+    printf("  %-18s | Wins: %3d/%-3d (%5.1f%% [%4.1f..%5.1f%%]) | KCap: %3d/%-3d | Fit: %+6.3f | Surv: %5.1f%% (%.1fs)\n",
+           "OVERALL", tot_w, val_jobs, 100.0f * (float)tot_w / (float)val_jobs,
+           o_lo, o_hi, tot_k, val_jobs, tot_f / (float)val_jobs,
+           100.0f * tot_s / (float)val_jobs, wall_seconds() - t_val);
+
+    free(vjobs);
+    free(vres);
+}
+
 static void print_usage(const char *prog) {
     fprintf(stderr,
             "Usage: %s [options]\n"
             "  --pop <N>              Population size (default 24, max %d)\n"
             "  --gens <G>             Number of generations (default 12)\n"
             "  --elite <E>            Elites preserved unchanged each gen (default 3)\n"
-            "  --seeds <S>            Seeds per scenario/side pair (default 1)\n"
+            "  --seeds <S>            Seeds per (scenario, side, opponent) during training (default 1)\n"
+            "  --hof-opps <K>         HoF opponents sampled per gen alongside all 3 baselines (default 3, 0=all)\n"
+            "  --finalists <K>        Top-K final-gen candidates merged with HoF for champion selection (default 4)\n"
+            "  --champ-seeds <S>      Seeds per (scenario, side, baseline) in champion selection (default 3)\n"
             "  --max-time <sec>       Max battle time per rollout in seconds (default 96)\n"
             "  --suite compact|full   compact (~280-agent archetypes) or full (2000-agent maps) [default compact]\n"
             "  --substeps <K>         Physics substeps during screening (default 2 compact, 2 full)\n"
             "  --seed <U>             Master GA RNG seed (default 42)\n"
             "  --csv <path>           Write per-generation metrics CSV\n"
             "  --out <path>           Write best evolved GeneralGenome C initializer to file\n"
+            "  --validate-seeds <S>   Seeds per (scenario, side, baseline) in Stage 2 validation (default 5)\n"
             "  --validate-steps <N>   Steps per battle for production-fidelity validation (default 2400)\n"
+            "  --validate-only <arg>  Skip training; run Stage 2 on preset name (champion/tactician/...) or genome file\n"
             "  --no-validate          Skip post-training full-scale validation\n",
             prog, MAX_POP);
 }
@@ -719,6 +1024,9 @@ int main(int argc, char **argv) {
     int gens = 12;
     int elite_n = 3;
     int seeds_per_sc = 1;
+    int hof_opps_per_gen = 3;
+    int finalists_k = 4;
+    int champ_seeds = 3;
     float max_time_s = 96.0f;
     int use_full = 0;
     int screen_substeps = 2;
@@ -726,7 +1034,9 @@ int main(int argc, char **argv) {
     const char *csv_path = NULL;
     const char *out_path = NULL;
     int do_validate = 1;
+    int val_seeds = 5;
     int validate_steps = 2400;
+    const char *validate_only = NULL;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--pop") == 0 && i + 1 < argc) {
@@ -737,6 +1047,12 @@ int main(int argc, char **argv) {
             elite_n = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--seeds") == 0 && i + 1 < argc) {
             seeds_per_sc = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--hof-opps") == 0 && i + 1 < argc) {
+            hof_opps_per_gen = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--finalists") == 0 && i + 1 < argc) {
+            finalists_k = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--champ-seeds") == 0 && i + 1 < argc) {
+            champ_seeds = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--max-time") == 0 && i + 1 < argc) {
             max_time_s = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--suite") == 0 && i + 1 < argc) {
@@ -752,8 +1068,12 @@ int main(int argc, char **argv) {
             csv_path = argv[++i];
         } else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
             out_path = argv[++i];
+        } else if (strcmp(argv[i], "--validate-seeds") == 0 && i + 1 < argc) {
+            val_seeds = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--validate-steps") == 0 && i + 1 < argc) {
             validate_steps = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--validate-only") == 0 && i + 1 < argc) {
+            validate_only = argv[++i];
         } else if (strcmp(argv[i], "--no-validate") == 0) {
             do_validate = 0;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
@@ -772,6 +1092,12 @@ int main(int argc, char **argv) {
     if (elite_n < 1) elite_n = 1;
     if (elite_n >= pop_n) elite_n = pop_n - 1;
     if (seeds_per_sc < 1) seeds_per_sc = 1;
+    if (hof_opps_per_gen < 0) hof_opps_per_gen = 0;
+    if (hof_opps_per_gen > HOF_MAX) hof_opps_per_gen = HOF_MAX;
+    if (finalists_k < 1) finalists_k = 1;
+    if (finalists_k > pop_n) finalists_k = pop_n;
+    if (champ_seeds < 1) champ_seeds = 1;
+    if (val_seeds < 1) val_seeds = 1;
     if (max_time_s < 16.0f) max_time_s = 16.0f;
     int max_steps = (int)(max_time_s / PHYSICS_DT);
 
@@ -782,6 +1108,31 @@ int main(int argc, char **argv) {
 #else
     int n_threads = 1;
 #endif
+
+    /* Fixed baseline opponent pool (3 hand-tuned presets) */
+    GeneralGenome baselines[BASELINE_OPPS];
+    baselines[0] = ai_general_preset(GEN_TACTICIAN);
+    baselines[1] = ai_general_preset(GEN_AGGRESSIVE);
+    baselines[2] = ai_general_preset(GEN_DEFENSIVE);
+
+    if (validate_only) {
+        GeneralGenome eval_g;
+        GeneralStyle st = GEN_CHAMPION;
+        if (ai_general_parse_style(validate_only, &st)) {
+            eval_g = ai_general_preset(st);
+            printf("Running standalone Stage 2 validation for preset '%s' (Threads: %d)\n",
+                   ai_general_style_name(st), n_threads);
+        } else if (ai_general_load_genome(validate_only, &eval_g)) {
+            printf("Running standalone Stage 2 validation for genome file '%s' (Threads: %d)\n",
+                   validate_only, n_threads);
+        } else {
+            fprintf(stderr, "Failed to parse preset or load genome file: %s\n", validate_only);
+            return 1;
+        }
+        run_stage2_validation(&eval_g, baselines, master_seed, val_seeds, validate_steps);
+        (void)COMPACT_SCENARIO_NAMES;
+        return 0;
+    }
 
     FILE *csv_fp = NULL;
     if (csv_path) {
@@ -794,32 +1145,32 @@ int main(int argc, char **argv) {
     }
 
     printf("================================================================================\n");
-    printf("SWARM CROWD SIM — EVOLUTIONARY GENERAL GA TRAINER (Phase 4)\n");
-    printf("Suite: %s | Pop: %d | Gens: %d | Elite: %d | Seeds: %d | MaxTime: %.0fs | Substeps: %d | Threads: %d\n",
+    printf("SWARM CROWD SIM — EVOLUTIONARY GENERAL GA TRAINER (Phase 1 Upgraded)\n");
+    printf("Suite: %s | Pop: %d | Gens: %d | Elite: %d | Seeds: %d | HoF: max %d (sample %s) | Threads: %d\n",
            use_full ? "FULL (2000-agent)" : "COMPACT (~280-agent)",
-           pop_n, gens, elite_n, seeds_per_sc, max_time_s, screen_substeps, n_threads);
-    printf("Genes: %d bounded GeneralGenome knobs | Scenarios: 4 (Sym, Ridge, Choke, Hammer)\n", NUM_GENES);
+           pop_n, gens, elite_n, seeds_per_sc, HOF_MAX,
+           hof_opps_per_gen == 0 ? "all" : "stratified", n_threads);
+    printf("Genes: %d bounded GeneralGenome knobs | Eval: Stratified Round-Robin + CRN | MaxTime: %.0fs | Substeps: %d\n",
+           NUM_GENES, max_time_s, screen_substeps);
     printf("================================================================================\n\n");
 
     uint64_t ga_rng = ((uint64_t)master_seed << 32) ^ 0xA5A5F00D12345678ull;
 
-    /* Fixed baseline opponent pool (3 hand-tuned presets) + dynamic Hall-of-Fame slots */
-    GeneralGenome opps[3 + HOF_MAX];
-    opps[0] = ai_general_preset(GEN_TACTICIAN);
-    opps[1] = ai_general_preset(GEN_AGGRESSIVE);
-    opps[2] = ai_general_preset(GEN_DEFENSIVE);
+    HofEntry hof[HOF_MAX];
+    memset(hof, 0, sizeof(hof));
     int hof_count = 0;
+    uint32_t hof_next_uid = 1u;
 
     /* Initialize population: 3 exact presets + perturbed variants + uniform exploration */
     Individual pop[MAX_POP];
     Individual next_pop[MAX_POP];
     memset(pop, 0, sizeof(pop));
-    pop[0].genome = opps[0];
-    pop[1].genome = opps[1];
-    pop[2].genome = opps[2];
+    pop[0].genome = baselines[0];
+    pop[1].genome = baselines[1];
+    pop[2].genome = baselines[2];
     for (int i = 3; i < pop_n; ++i) {
         if (i < (pop_n * 3) / 4) {
-            pop[i].genome = opps[i % 3];
+            pop[i].genome = baselines[i % BASELINE_OPPS];
             genome_mutate(&pop[i].genome, &ga_rng, 0.45f, 1.0f);
         } else {
             pop[i].genome = genome_random(&ga_rng);
@@ -827,13 +1178,10 @@ int main(int argc, char **argv) {
     }
 
     double t_start_all = wall_seconds();
-    GeneralGenome overall_best = pop[0].genome;
-    float overall_best_fit = -1e9f;
 
-    /* Matchup budget per individual per generation:
-       All 4 scenarios x 2 sides (Blue/Red) x seeds_per_sc, rotating opponents across baselines + HoF */
-    int matches_per_indiv = GA_SC_COUNT * 2 * seeds_per_sc;
-    int max_jobs = pop_n * matches_per_indiv;
+    int max_active_opps = BASELINE_OPPS + ((hof_opps_per_gen == 0) ? HOF_MAX : hof_opps_per_gen);
+    int max_matches_per_indiv = GA_SC_COUNT * 2 * max_active_opps * seeds_per_sc;
+    int max_jobs = pop_n * max_matches_per_indiv;
     EvalJob *jobs = (EvalJob *)malloc(sizeof(EvalJob) * (size_t)max_jobs);
     EvalResult *results = (EvalResult *)malloc(sizeof(EvalResult) * (size_t)max_jobs);
     if (!jobs || !results) {
@@ -846,28 +1194,33 @@ int main(int argc, char **argv) {
 
     for (int gen = 0; gen < gens; ++gen) {
         double t_gen = wall_seconds();
-        int opp_total = 3 + hof_count;
 
-        /* Build flat deterministic job list across all (individual x scenario x side x seed) */
+        GeneralGenome active_opps[MAX_OPPS];
+        uint32_t active_uids[MAX_OPPS];
+        int active_n = build_active_opponents(baselines, hof, hof_count, hof_opps_per_gen,
+                                              master_seed, gen, active_opps, active_uids);
+        int matches_per_indiv = GA_SC_COUNT * 2 * active_n * seeds_per_sc;
+
+        /* Stratified round-robin with Common Random Numbers: every candidate faces
+           the exact same (scenario, side, active_opponent, seed) battle matrix. */
         int n_jobs = 0;
         for (int p = 0; p < pop_n; ++p) {
-            int m_idx = 0;
             for (int sc_id = 0; sc_id < GA_SC_COUNT; ++sc_id) {
                 for (int side = 0; side < 2; ++side) {
-                    for (int sd = 0; sd < seeds_per_sc; ++sd) {
-                        EvalJob *jb = &jobs[n_jobs++];
-                        jb->indiv_idx = p;
-                        jb->sc_id = sc_id;
-                        jb->cand_fac = (side == 0) ? 1 : 2;
-                        /* Every individual in generation `gen` faces the exact same opponent/seed schedule */
-                        jb->opp_idx = (gen * 3 + sc_id + side * 2 + sd) % opp_total;
-                        jb->seed = mix_seed32(master_seed, (uint32_t)(gen * 131 + sc_id * 17 + side * 7),
-                                              (uint32_t)(sd + 1));
-                        m_idx++;
+                    for (int oi = 0; oi < active_n; ++oi) {
+                        for (int sd = 0; sd < seeds_per_sc; ++sd) {
+                            EvalJob *jb = &jobs[n_jobs++];
+                            jb->indiv_idx = p;
+                            jb->sc_id = sc_id;
+                            jb->cand_fac = (side == 0) ? 1 : 2;
+                            jb->opp_idx = oi;
+                            jb->seed = crn_seed(master_seed, 1u, (uint32_t)gen,
+                                                (uint32_t)sc_id, (uint32_t)side,
+                                                active_uids[oi], (uint32_t)sd);
+                        }
                     }
                 }
             }
-            (void)m_idx;
         }
 
         /* Parallelize across independent battles for near-linear core scaling & bit-exact determinism */
@@ -877,7 +1230,7 @@ int main(int argc, char **argv) {
         for (int j = 0; j < n_jobs; ++j) {
             const EvalJob *jb = &jobs[j];
             const GeneralGenome *cg = &pop[jb->indiv_idx].genome;
-            const GeneralGenome *og = &opps[jb->opp_idx];
+            const GeneralGenome *og = &active_opps[jb->opp_idx];
             const GeneralGenome *gb = (jb->cand_fac == 1) ? cg : og;
             const GeneralGenome *gr = (jb->cand_fac == 1) ? og : cg;
             RolloutOutcome r = run_battle_rollout(use_full, jb->sc_id, jb->seed,
@@ -913,25 +1266,14 @@ int main(int argc, char **argv) {
         for (int p = 0; p < pop_n; ++p) mean_f += pop[p].fitness;
         mean_f /= (float)pop_n;
 
-        if (pop[0].fitness > overall_best_fit || gen == gens - 1) {
-            if (pop[0].fitness > overall_best_fit) {
-                overall_best_fit = pop[0].fitness;
-                overall_best = pop[0].genome;
-            }
-        }
-
-        /* Add generation champion to Hall-of-Fame ring buffer to prevent strategy cycling */
-        if (hof_count < HOF_MAX) {
-            opps[3 + hof_count++] = pop[0].genome;
-        } else {
-            opps[3 + (gen % HOF_MAX)] = pop[0].genome;
-        }
+        /* Update age/diversity-pruned Hall of Fame */
+        hof_insert(hof, &hof_count, &hof_next_uid, &pop[0].genome, gen, pop[0].fitness, baselines);
 
         double gen_s = wall_seconds() - t_gen;
-        printf("Gen %2d/%2d | Fit min=%+6.3f mean=%+6.3f max=%+6.3f | Best W=%5.1f%% KCap=%4.1f%% Surv=%4.1f%% | HoF=%d | %.2fs\n",
-               gen + 1, gens, min_f, mean_f, max_f,
+        printf("Gen %2d/%2d | Opps=%2d (%2d/cand) | Fit min=%+6.3f mean=%+6.3f max=%+6.3f | Best W=%5.1f%% KCap=%4.1f%% Surv=%4.1f%% | HoF=%2d/%d | %.2fs\n",
+               gen + 1, gens, active_n, matches_per_indiv, min_f, mean_f, max_f,
                pop[0].win_rate, pop[0].kcap_rate, pop[0].avg_surv,
-               hof_count, gen_s);
+               hof_count, HOF_MAX, gen_s);
         fflush(stdout);
 
         if (csv_fp) {
@@ -962,13 +1304,112 @@ int main(int argc, char **argv) {
         memcpy(pop, next_pop, sizeof(Individual) * (size_t)pop_n);
     }
 
-    /* Use final generation champion (evaluated against fullest Hall-of-Fame) as champion */
-    const GeneralGenome *champ = &pop[0].genome;
+    /* Dedicated multi-seed Champion Selection Benchmark across top-K final-gen + HoF */
+    Finalist finalists[MAX_POP + HOF_MAX];
+    int n_finalists = 0;
+    for (int i = 0; i < finalists_k && i < pop_n; ++i) {
+        int dup = 0;
+        for (int f = 0; f < n_finalists; ++f) {
+            if (genome_norm_dist(&pop[i].genome, &finalists[f].genome) < 0.02f) { dup = 1; break; }
+        }
+        if (dup) continue;
+        memset(&finalists[n_finalists], 0, sizeof(Finalist));
+        finalists[n_finalists].genome = pop[i].genome;
+        snprintf(finalists[n_finalists].label, sizeof(finalists[n_finalists].label), "FinalGen#%d", i + 1);
+        n_finalists++;
+    }
+    for (int i = 0; i < hof_count; ++i) {
+        int dup = 0;
+        for (int f = 0; f < n_finalists; ++f) {
+            if (genome_norm_dist(&hof[i].genome, &finalists[f].genome) < 0.02f) { dup = 1; break; }
+        }
+        if (dup) continue;
+        memset(&finalists[n_finalists], 0, sizeof(Finalist));
+        finalists[n_finalists].genome = hof[i].genome;
+        snprintf(finalists[n_finalists].label, sizeof(finalists[n_finalists].label), "HoF(g%d)", hof[i].born_gen + 1);
+        n_finalists++;
+    }
+
+    double t_sel = wall_seconds();
+    int sel_matches_per_cand = GA_SC_COUNT * 2 * BASELINE_OPPS * champ_seeds;
+    int sel_jobs_n = n_finalists * sel_matches_per_cand;
+    EvalJob *sel_jobs = (EvalJob *)malloc(sizeof(EvalJob) * (size_t)sel_jobs_n);
+    EvalResult *sel_res = (EvalResult *)malloc(sizeof(EvalResult) * (size_t)sel_jobs_n);
+
+    if (sel_jobs && sel_res && n_finalists > 0) {
+        int sj = 0;
+        for (int f = 0; f < n_finalists; ++f) {
+            for (int sc_id = 0; sc_id < GA_SC_COUNT; ++sc_id) {
+                for (int side = 0; side < 2; ++side) {
+                    for (int op = 0; op < BASELINE_OPPS; ++op) {
+                        for (int sd = 0; sd < champ_seeds; ++sd) {
+                            EvalJob *jb = &sel_jobs[sj++];
+                            jb->indiv_idx = f;
+                            jb->sc_id = sc_id;
+                            jb->cand_fac = (side == 0) ? 1 : 2;
+                            jb->opp_idx = op;
+                            jb->seed = crn_seed(master_seed, 2u, 0u, (uint32_t)sc_id,
+                                                (uint32_t)side, (uint32_t)op, (uint32_t)sd);
+                        }
+                    }
+                }
+            }
+        }
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(dynamic)
+#endif
+        for (int j = 0; j < sel_jobs_n; ++j) {
+            const EvalJob *jb = &sel_jobs[j];
+            const GeneralGenome *cg = &finalists[jb->indiv_idx].genome;
+            const GeneralGenome *og = &baselines[jb->opp_idx];
+            const GeneralGenome *gb = (jb->cand_fac == 1) ? cg : og;
+            const GeneralGenome *gr = (jb->cand_fac == 1) ? og : cg;
+            RolloutOutcome r = run_battle_rollout(use_full, jb->sc_id, jb->seed,
+                                                  gb, gr, max_steps, screen_substeps, 1);
+            EvalResult er;
+            er.fit = compute_fitness_for_side(&r, jb->cand_fac, &er.win, &er.kcap, &er.surv);
+            sel_res[j] = er;
+        }
+
+        for (int f = 0; f < n_finalists; ++f) {
+            float sum_f = 0.0f, sum_s = 0.0f;
+            int sum_w = 0, sum_k = 0;
+            int base = f * sel_matches_per_cand;
+            for (int m = 0; m < sel_matches_per_cand; ++m) {
+                sum_f += sel_res[base + m].fit;
+                sum_w += sel_res[base + m].win;
+                sum_k += sel_res[base + m].kcap;
+                sum_s += sel_res[base + m].surv;
+            }
+            float inv = 1.0f / (float)sel_matches_per_cand;
+            finalists[f].fitness   = sum_f * inv;
+            finalists[f].win_rate  = 100.0f * (float)sum_w * inv;
+            finalists[f].kcap_rate = 100.0f * (float)sum_k * inv;
+            finalists[f].avg_surv  = 100.0f * sum_s * inv;
+        }
+        qsort(finalists, (size_t)n_finalists, sizeof(Finalist), cmp_finalist_desc);
+
+        printf("\n--- CHAMPION SELECTION BENCHMARK (%d finalists x %d battles, %.2fs) ---\n",
+               n_finalists, sel_matches_per_cand, wall_seconds() - t_sel);
+        int show_n = n_finalists < 8 ? n_finalists : 8;
+        for (int f = 0; f < show_n; ++f) {
+            printf("  #%d %-12s | Fit=%+6.3f | Win=%5.1f%% | KCap=%4.1f%% | Surv=%4.1f%%\n",
+                   f + 1, finalists[f].label, finalists[f].fitness,
+                   finalists[f].win_rate, finalists[f].kcap_rate, finalists[f].avg_surv);
+        }
+    }
+    free(sel_jobs);
+    free(sel_res);
+
+    const GeneralGenome *champ = (n_finalists > 0) ? &finalists[0].genome : &pop[0].genome;
     double total_train_s = wall_seconds() - t_start_all;
 
     printf("\n--- TRAINING COMPLETE (%.2fs wall time) ---\n", total_train_s);
-    printf("Champion Final Gen: Fit=%+.3f | Win=%.1f%% | KCap=%.1f%% | Surv=%.1f%%\n\n",
-           pop[0].fitness, pop[0].win_rate, pop[0].kcap_rate, pop[0].avg_surv);
+    if (n_finalists > 0) {
+        printf("Selected Champion [%s]: Fit=%+.3f | Win=%.1f%% | KCap=%.1f%% | Surv=%.1f%%\n\n",
+               finalists[0].label, finalists[0].fitness, finalists[0].win_rate,
+               finalists[0].kcap_rate, finalists[0].avg_surv);
+    }
 
     printf("/* Evolved Champion GeneralGenome (copy-pasteable C initializer) */\n");
     genome_print_c_initializer(stdout, "GEN_EVOLVED_CHAMPION", champ);
@@ -988,73 +1429,10 @@ int main(int argc, char **argv) {
 
     /* Stage 2: Production-Fidelity Re-Validation on real 2000-agent scenarios (full substeps, 100 Hz) */
     if (do_validate) {
-        double t_val = wall_seconds();
-        printf("\n================================================================================\n");
-        printf("STAGE 2: PRODUCTION-FIDELITY VALIDATION (Full 2000-Agent Scenarios, Full Substeps)\n");
-        printf("Champion vs Tactician / Aggressive / Defensive (Blue & Red, %d steps/battle)\n", validate_steps);
-        printf("================================================================================\n");
-
-        int val_jobs = GA_SC_COUNT * 2 * 3; /* 4 real scenarios x 2 sides x 3 baselines = 24 battles */
-        EvalJob *vjobs = (EvalJob *)malloc(sizeof(EvalJob) * (size_t)val_jobs);
-        EvalResult *vres = (EvalResult *)malloc(sizeof(EvalResult) * (size_t)val_jobs);
-        if (vjobs && vres) {
-            int k = 0;
-            for (int sc_id = 0; sc_id < GA_SC_COUNT; ++sc_id) {
-                for (int side = 0; side < 2; ++side) {
-                    for (int op = 0; op < 3; ++op) {
-                        vjobs[k].indiv_idx = 0;
-                        vjobs[k].sc_id = sc_id;
-                        vjobs[k].cand_fac = (side == 0) ? 1 : 2;
-                        vjobs[k].opp_idx = op;
-                        vjobs[k].seed = mix_seed32(master_seed ^ 0x51A7u, (uint32_t)(sc_id * 31 + side * 7),
-                                                   (uint32_t)(op + 1));
-                        k++;
-                    }
-                }
-            }
-#ifdef _OPENMP
-            #pragma omp parallel for schedule(dynamic)
-#endif
-            for (int j = 0; j < val_jobs; ++j) {
-                const EvalJob *jb = &vjobs[j];
-                const GeneralGenome *gb = (jb->cand_fac == 1) ? champ : &opps[jb->opp_idx];
-                const GeneralGenome *gr = (jb->cand_fac == 1) ? &opps[jb->opp_idx] : champ;
-                /* screen_substeps = 0, use_skip_metrics = 0: full 100% production fidelity */
-                RolloutOutcome r = run_battle_rollout(1, jb->sc_id, jb->seed, gb, gr, validate_steps, 0, 0);
-                EvalResult er;
-                er.fit = compute_fitness_for_side(&r, jb->cand_fac, &er.win, &er.kcap, &er.surv);
-                vres[j] = er;
-            }
-
-            int tot_w = 0, tot_k = 0;
-            float tot_f = 0.0f, tot_s = 0.0f;
-            for (int sc_id = 0; sc_id < GA_SC_COUNT; ++sc_id) {
-                int sw = 0, sk = 0;
-                float sf = 0.0f, ss = 0.0f;
-                for (int m = 0; m < 6; ++m) {
-                    int idx = sc_id * 6 + m;
-                    sw += vres[idx].win;
-                    sk += vres[idx].kcap;
-                    sf += vres[idx].fit;
-                    ss += vres[idx].surv;
-                }
-                tot_w += sw; tot_k += sk; tot_f += sf; tot_s += ss;
-                printf("  %-18s | Wins: %d/6 (%5.1f%%) | KCap: %d/6 | AvgFit: %+6.3f | AvgSurv: %5.1f%%\n",
-                       REAL_SCENARIO_NAMES[sc_id], sw, 100.0f * (float)sw / 6.0f, sk, sf / 6.0f,
-                       100.0f * ss / 6.0f);
-            }
-            printf("  ----------------------------------------------------------------------------\n");
-            printf("  %-18s | Wins: %d/%d (%5.1f%%) | KCap: %d/%d | AvgFit: %+6.3f | AvgSurv: %5.1f%% (%.1fs)\n",
-                   "OVERALL", tot_w, val_jobs, 100.0f * (float)tot_w / (float)val_jobs,
-                   tot_k, val_jobs, tot_f / (float)val_jobs, 100.0f * tot_s / (float)val_jobs,
-                   wall_seconds() - t_val);
-        }
-        free(vjobs);
-        free(vres);
+        run_stage2_validation(champ, baselines, master_seed, val_seeds, validate_steps);
     }
 
     (void)COMPACT_SCENARIO_NAMES;
-    (void)overall_best;
     free(jobs);
     free(results);
     if (csv_fp) fclose(csv_fp);
