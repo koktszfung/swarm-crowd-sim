@@ -11,13 +11,16 @@ typedef enum {
     GEN_STYLE_COUNT = 4
 } GeneralStyle;
 
-/* Flat, bounded parametric personality for rule-based and GA-evolved AI generals. */
+/* Flat, bounded parametric personality for rule-based and Sep-CMA-ES-evolved AI generals.
+   Tactical genes (27) govern deployment, geometry, drills, tempo, and coordination.
+   Style/difficulty settings (`randomness`, `cmd_hop_delay_s`) are kept fixed during
+   optimization so the trainer cannot trivialize handicaps to zero. */
 typedef struct {
-    /* 1. Personality & Stochasticity */
+    /* 1. Personality & Style/Difficulty Stochasticity */
     float w_agg;                 /* [0.40, 2.00] aggressive play multiplier */
     float w_def;                 /* [0.40, 2.00] defensive play multiplier */
     float w_tac;                 /* [0.40, 2.00] tactical/flank play multiplier */
-    float randomness;            /* [0.00, 0.60] score noise & anchor jitter */
+    float randomness;            /* [0.00, 0.60] STYLE/DIFFICULTY (fixed in training): score noise & anchor jitter */
 
     /* 2. Pre-Battle Deployment & Wing Posture */
     float wing_asymmetry;        /* [-1.00, +1.00] negative=North overload, positive=South overload */
@@ -32,8 +35,8 @@ typedef struct {
     float rotate_stamina_thresh; /* [0.50, 0.95] stamina threshold for DRILL_ROTATE_RANKS */
 
     /* 4. Tempo, Risk & King Posture */
-    float cav_delay_prob;        /* [0.00, 1.00] chance to stagger cavalry wing strike */
-    float cav_delay_s;           /* [0.0, 3.0] delay (s) for staggered cavalry wing strike */
+    float cav_delay_prob;        /* [0.00, 1.00] chance to stagger cavalry Hammer & Anvil timing on unpinned infantry */
+    float cav_delay_s;           /* [0.0, 3.0] Hammer & Anvil stagger delay (s) waiting for friendly infantry pin */
     float cleanup_broken_frac;   /* [0.10, 0.50] enemy active fraction triggering King convergence */
     float king_guard_radius_m;   /* [4.0, 12.0] Royal Guard keep radius & rescue sensitivity */
     float retreat_panic_thresh;  /* [0.25, 0.85] mean panic threshold to pull a battered mob back */
@@ -47,7 +50,7 @@ typedef struct {
     /* 6. Command Hierarchy Organization */
     int   cmd_squad_size;        /* [5, 25] micro-squad size (Swarm.group_id) */
     int   cmd_group_by;          /* [1, 6] companies per regiment (1 = flat 2-tier) */
-    float cmd_hop_delay_s;       /* [0.20, 1.20] per-hop order relay latency (s) */
+    float cmd_hop_delay_s;       /* [0.20, 1.20] STYLE/DIFFICULTY (fixed in training): per-hop relay latency (s) */
 
     /* 7. Role Adaptation, Breakthrough, Focus-Fire & Echelon Timing */
     float defender_posture_shift;/* [-0.50, +0.80] extra def/agg shift on asymmetric Defender/Attacker maps */
@@ -61,6 +64,8 @@ const char   *ai_general_style_name(GeneralStyle style);
 int           ai_general_parse_style(const char *name, GeneralStyle *out);
 GeneralGenome ai_general_preset(GeneralStyle style);
 void          ai_general_clamp_genome(GeneralGenome *genome);
+/* Apply difficulty/style settings (randomness, cmd_hop_delay_s) without altering tactical genes. */
+void          ai_general_apply_difficulty(GeneralGenome *genome, float randomness, float cmd_hop_delay_s);
 /* Load a GeneralGenome from a C initializer file emitted by train_general --out (or key=value text). */
 int           ai_general_load_genome(const char *path, GeneralGenome *out);
 

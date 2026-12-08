@@ -84,6 +84,12 @@ static int clampi_val(int v, int lo, int hi) {
     return v;
 }
 
+/* Smoothly map value `v` in [lo, hi] onto normalized [0, 1]. */
+static float norm01(float v, float lo, float hi) {
+    if (hi <= lo) return (v >= hi) ? 1.0f : 0.0f;
+    return clampf_val((v - lo) / (hi - lo), 0.0f, 1.0f);
+}
+
 static Vec2 clamp_map(float x, float y) {
     float mx = fminf(48.0f, 0.12f * (float)WIN_WIDTH);
     float my = fminf(48.0f, 0.12f * (float)WIN_HEIGHT);
@@ -350,6 +356,12 @@ void ai_general_clamp_genome(GeneralGenome *g) {
     g->focus_fire_bias       = clampf_val(g->focus_fire_bias, 0.00f, 1.00f);
     g->split_echelon_bias    = clampf_val(g->split_echelon_bias, 0.00f, 1.00f);
     g->order_delay_s         = clampf_val(g->order_delay_s, 0.00f, 2.00f);
+}
+
+void ai_general_apply_difficulty(GeneralGenome *g, float randomness, float cmd_hop_delay_s) {
+    if (!g) return;
+    if (randomness >= 0.0f)      g->randomness      = clampf_val(randomness, 0.00f, 0.60f);
+    if (cmd_hop_delay_s >= 0.0f) g->cmd_hop_delay_s = clampf_val(cmd_hop_delay_s, 0.20f, 1.20f);
 }
 
 GeneralGenome ai_general_preset(GeneralStyle style) {
@@ -1623,11 +1635,11 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
         int room_to_retreat = (faction == 1) ? (me->cx > retreat_edge_x)
                                              : (me->cx < (float)WIN_WIDTH - retreat_edge_x);
 
-        /* Soft saturation penalty if targeting an already-saturated enemy while unsaturated threats exist */
-        float sat_pen = 0.0f;
+        /* Normalized [0, 1] saturation penalty when targeting a saturated enemy while unsaturated threats exist */
+        float sat_pen_norm = 0.0f;
         if (active_enemy_mobs > 1 && has_unsaturated_enemy && d_primary >= 3.0f &&
             assigned_melee[e_primary] >= en_melee_cap[e_primary]) {
-            sat_pen = 16.0f * (float)(assigned_melee[e_primary] - en_melee_cap[e_primary] + 1);
+            sat_pen_norm = norm01((float)(assigned_melee[e_primary] - en_melee_cap[e_primary] + 1), 0.0f, 2.0f);
         }
 
         AiPlay plays[12];
@@ -1640,8 +1652,9 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
             /* Play 0 (opportunistic): Spotted Enemy King Capture Assault */
             if (en_king_spotted) {
                 float kface = atan2f(en_ky - me->cy, en_kx - me->cx);
+                float u = clampf_val(0.86f + 0.14f * norm01(16.0f - d_en_king, 0.0f, 16.0f), 0.05f, 1.00f);
                 king_cap_play = np;
-                plays[np].score = (90.0f + (16.0f - d_en_king) * 2.5f) * w_agg;
+                plays[np].score = u * w_agg;
                 plays[np].flex_m = 0.0f;
                 plays[np].play_type = AI_PLAY_KING_CAP;
                 plays[np].target_mob = MOB_NONE;
@@ -1661,8 +1674,10 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                 int kshape = (kt->unit_type == UNIT_CAVALRY && mob_edge_dist_m(me, kt, S) < 10.5f)
                              ? FORM_SQUARE : FORM_LINE;
                 int kdrill = (kshape == FORM_SQUARE) ? DRILL_BRACE : DRILL_PUSH;
+                float u = clampf_val(0.90f + 0.10f * norm01(king_rescue_r - d_king_threat, 0.0f, king_rescue_r),
+                                     0.05f, 1.00f);
                 king_rescue_play = np;
-                plays[np].score = (98.0f + (king_rescue_r - d_king_threat) * 3.0f) * w_def;
+                plays[np].score = u * w_def;
                 plays[np].flex_m = 0.0f;
                 plays[np].play_type = AI_PLAY_KING_RESCUE;
                 plays[np].target_mob = kt->id;
@@ -1673,10 +1688,13 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
             }
 
             /* Play 2: Anti-Cavalry Hollow Square (edge-to-edge cav distance) */
-            float sq_score = 10.0f;
+            float sq_score = 0.08f;
             if (e_cav >= 0 && d_cav < 10.5f) {
-                sq_score = (72.0f + (10.5f - d_cav) * 4.8f + (cav_closing > 1.0f ? 26.0f : 0.0f)) * w_def;
-                if (e_arch >= 0 && d_arch < 24.0f && d_cav > 7.5f) sq_score -= 24.0f;
+                float f_prox = norm01(10.5f - d_cav, 0.0f, 10.5f);
+                float f_close = norm01(cav_closing, 0.5f, 3.0f);
+                float f_arch_risk = (e_arch >= 0 && d_arch < 24.0f && d_cav > 7.5f) ? 0.22f : 0.0f;
+                float u = clampf_val(0.68f + 0.24f * f_prox + 0.20f * f_close - f_arch_risk, 0.05f, 1.00f);
+                sq_score = u * w_def;
             }
             plays[np].score = sq_score;
             plays[np].flex_m = 0.0f;
@@ -1722,8 +1740,11 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                 int fl_ranks = clampi_val(g.inf_ranks - 1, 2, 5);
                 float fl_delay = (me->ai_mode == AI_RESERVE && g.order_delay_s >= 0.15f && best_fd > 9.0f)
                                  ? g.order_delay_s : 0.0f;
-                float fl_sat_pen = (assigned_flank[flank_tgt] > 0) ? (18.0f * (float)assigned_flank[flank_tgt]) : 0.0f;
-                plays[np].score = (74.0f + (best_fd < 20.0f ? 14.0f : 0.0f) - fl_sat_pen) * w_tac;
+                float f_prox = norm01(36.0f - best_fd, 0.0f, 26.0f);
+                float f_fl_sat = (assigned_flank[flank_tgt] > 0)
+                                 ? clampf_val(0.22f * (float)assigned_flank[flank_tgt], 0.0f, 0.45f) : 0.0f;
+                float u = clampf_val(0.68f + 0.20f * f_prox - f_fl_sat, 0.05f, 1.00f);
+                plays[np].score = u * w_tac;
                 plays[np].flex_m = 0.0f;
                 plays[np].play_type = AI_PLAY_INF_FLANK;
                 plays[np].target_mob = ft->id;
@@ -1749,11 +1770,15 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                                  (g.rotate_stamina_thresh >= 0.93f && force_ratio >= 0.75f);
                 def_drill = use_rotate ? DRILL_ROTATE_RANKS : DRILL_ELASTIC_HOLD;
             }
-            float yield_score = (58.0f + (force_ratio < 0.98f ? 18.0f : 4.0f) +
-                                 (enemy_pushing ? 8.0f : 0.0f) +
-                                 (take_crest ? 12.0f * g.crest_affinity : 0.0f) +
-                                 (me->avg_stamina < 0.72f ? 14.0f : 0.0f) - sat_pen * 0.5f) * w_def;
-            plays[np].score = yield_score;
+            {
+                float f_outnum  = 0.18f * norm01(1.15f - force_ratio, 0.0f, 0.55f);
+                float f_push    = enemy_pushing ? 0.10f : 0.0f;
+                float f_crest   = take_crest ? (0.14f * clampf_val(g.crest_affinity * 0.50f, 0.0f, 1.0f)) : 0.0f;
+                float f_fatigue = 0.14f * norm01(0.80f - me->avg_stamina, 0.0f, 0.45f);
+                float u = clampf_val(0.52f + f_outnum + f_push + f_crest + f_fatigue - 0.12f * sat_pen_norm,
+                                     0.05f, 1.00f);
+                plays[np].score = u * w_def;
+            }
             plays[np].flex_m = (def_drill == DRILL_ELASTIC_HOLD) ? g.elastic_flex_m : 0.0f;
             plays[np].play_type = AI_PLAY_INF_COUNTER;
             plays[np].target_mob = target->id;
@@ -1765,9 +1790,12 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
             /* Play 5: Aggressive Shock Push (breakthrough when outnumbering or Aggressive general) */
             float push_m = fminf(8.5f, fmaxf(1.5f, d_primary + 0.8f));
             Vec2 push_pt = vec2(me->cx + ux * push_m * S, me->cy + uy * push_m * S);
-            float push_score = (56.0f + (force_ratio > 1.05f ? 22.0f : -4.0f) +
-                                (me->avg_stamina > 0.60f ? 10.0f : -12.0f) - sat_pen) * w_agg;
-            plays[np].score = push_score;
+            {
+                float f_adv  = 0.24f * norm01(force_ratio, 0.85f, 1.45f);
+                float f_stam = 0.14f * norm01(me->avg_stamina, 0.35f, 0.90f);
+                float u = clampf_val(0.48f + f_adv + f_stam - 0.20f * sat_pen_norm, 0.05f, 1.00f);
+                plays[np].score = u * w_agg;
+            }
             plays[np].flex_m = 0.0f;
             plays[np].play_type = AI_PLAY_INF_PUSH;
             plays[np].target_mob = target->id;
@@ -1778,9 +1806,12 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
             np++;
 
             /* Play 6: Testudo Shield Circle Last-Stand (only when actively surrounded at close range) */
-            float ring_score = 10.0f;
+            float ring_score = 0.08f;
             if (nearby_enemies >= 2 && d_any < 4.5f && force_ratio < 0.70f) {
-                ring_score = (66.0f + (nearby_enemies >= 3 ? 14.0f : 0.0f)) * w_def;
+                float f_surr = 0.14f * norm01((float)nearby_enemies, 2.0f, 4.0f);
+                float f_out  = 0.12f * norm01(0.70f - force_ratio, 0.0f, 0.40f);
+                float u = clampf_val(0.66f + f_surr + f_out, 0.05f, 1.00f);
+                ring_score = u * w_def;
             }
             plays[np].score = ring_score;
             plays[np].flex_m = 0.0f;
@@ -1800,7 +1831,9 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                 float rux = (rd > 1e-3f) ? (rx / rd) : (-fwd);
                 float ruy = (rd > 1e-3f) ? (ry / rd) : 0.0f;
                 Vec2 ret_pt = vec2(me->cx + rux * 8.0f * S, me->cy + ruy * 8.0f * S);
-                plays[np].score = (72.0f + (me->mean_panic - g.retreat_panic_thresh) * 90.0f) * w_def;
+                float u = clampf_val(0.70f + 0.30f * norm01(me->mean_panic, g.retreat_panic_thresh, 1.0f),
+                                     0.05f, 1.00f);
+                plays[np].score = u * w_def;
                 plays[np].flex_m = g.elastic_flex_m;
                 plays[np].play_type = AI_PLAY_INF_RETREAT;
                 plays[np].target_mob = MOB_NONE;
@@ -1813,7 +1846,8 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
             /* Play 8 (conditional): Reserve Hold behind vanguard before main engagement */
             if (me->ai_mode == AI_RESERVE && g.reserve_frac >= 0.12f && !my_engaged && d_any > 14.0f && my_line_n > 0) {
                 Vec2 rpt = vec2(my_line_cx - fwd * 8.5f * S, my_line_cy);
-                plays[np].score = (64.0f + g.reserve_frac * 55.0f) * (0.5f * w_def + 0.5f * w_tac);
+                float u = clampf_val(0.62f + 0.28f * norm01(g.reserve_frac, 0.12f, 0.45f), 0.05f, 1.00f);
+                plays[np].score = u * (0.5f * w_def + 0.5f * w_tac);
                 plays[np].flex_m = g.elastic_flex_m;
                 plays[np].play_type = AI_PLAY_INF_RESERVE;
                 plays[np].target_mob = MOB_NONE;
@@ -1831,10 +1865,11 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                 float w_adv = fminf(9.0f, fmaxf(2.0f, d_primary + 1.0f));
                 Vec2 w_pt = vec2(me->cx + ux * w_adv * S, me->cy + uy * w_adv * S);
                 float w_delay = (me->ai_mode == AI_RESERVE && g.order_delay_s >= 0.15f) ? g.order_delay_s : 0.0f;
-                float wedge_sc = (50.0f + g.inf_wedge_bias * 44.0f +
-                                  (force_ratio > 1.15f ? 14.0f : -4.0f) +
-                                  (target->unit_type == UNIT_ARCHER ? 16.0f : 0.0f) - sat_pen) * w_agg;
-                plays[np].score = wedge_sc;
+                float f_bias = 0.36f * g.inf_wedge_bias;
+                float f_adv  = 0.16f * norm01(force_ratio, 0.90f, 1.50f);
+                float f_soft = (target->unit_type == UNIT_ARCHER) ? 0.16f : 0.0f;
+                float u = clampf_val(0.42f + f_bias + f_adv + f_soft - 0.20f * sat_pen_norm, 0.05f, 1.00f);
+                plays[np].score = u * w_agg;
                 plays[np].flex_m = 0.0f;
                 plays[np].play_type = AI_PLAY_INF_WEDGE;
                 plays[np].target_mob = target->id;
@@ -1847,8 +1882,9 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
             /* Play 0 (opportunistic): Spotted Enemy King Capture Charge */
             if (en_king_spotted) {
                 float kface = atan2f(en_ky - me->cy, en_kx - me->cx);
+                float u = clampf_val(0.90f + 0.10f * norm01(16.0f - d_en_king, 0.0f, 16.0f), 0.05f, 1.00f);
                 king_cap_play = np;
-                plays[np].score = (94.0f + (16.0f - d_en_king) * 2.5f) * w_agg;
+                plays[np].score = u * w_agg;
                 plays[np].flex_m = 0.0f;
                 plays[np].play_type = AI_PLAY_KING_CAP;
                 plays[np].target_mob = MOB_NONE;
@@ -1862,8 +1898,10 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
             if (king_threat >= 0 && d_king_threat < (king_rescue_r - 2.0f) && !king_rescuer_assigned) {
                 const MobIntel *kt = &info[king_threat];
                 float kface = atan2f(kt->cy - me->cy, kt->cx - me->cx);
+                float u = clampf_val(0.90f + 0.10f * norm01((king_rescue_r - 2.0f) - d_king_threat,
+                                                            0.0f, king_rescue_r), 0.05f, 1.00f);
                 king_rescue_play = np;
-                plays[np].score = (96.0f + ((king_rescue_r - 2.0f) - d_king_threat) * 3.0f) * w_def;
+                plays[np].score = u * w_def;
                 plays[np].flex_m = 0.0f;
                 plays[np].play_type = AI_PLAY_KING_RESCUE;
                 plays[np].target_mob = kt->id;
@@ -1876,7 +1914,8 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
             /* Play 2: Cycle-Charge Disengage if stalled in static frontal melee against infantry */
             if (e_inf >= 0 && d_inf < 2.8f && my_spd < 1.35f) {
                 Vec2 pull_pt = vec2(me->cx - nux * 12.0f * S, me->cy - nuy * 12.0f * S);
-                plays[np].score = (78.0f + (info[e_inf].shape == FORM_SQUARE ? 28.0f : 0.0f)) * w_tac;
+                float u = clampf_val(0.76f + (info[e_inf].shape == FORM_SQUARE ? 0.24f : 0.0f), 0.05f, 1.00f);
+                plays[np].score = u * w_tac;
                 plays[np].flex_m = 0.0f;
                 plays[np].play_type = AI_PLAY_CAV_DISENGAGE;
                 plays[np].target_mob = MOB_NONE;
@@ -1886,7 +1925,7 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                 np++;
             }
 
-            /* Play 3: Archer / Rear / Fleeing Hunter Wedge (saturation-aware, avoids Squares & Braced fronts) */
+            /* Play 3: Archer / Rear / Fleeing Hunter Wedge (normalized [0,1] target value, Hammer & Anvil delay) */
             int best_tgt = -1;
             int best_tgt_routing = 0;
             float best_val = -1e9f;
@@ -1899,20 +1938,20 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                 float dj = is_active_tgt ? mob_edge_dist_m(me, en, S)
                                          : mob_point_edge_dist_m(me, en->rcx, en->rcy, S);
                 if (is_routing_tgt && dj > 26.0f) continue;
-                float val = 50.0f - dj * 0.8f;
+                float val = 0.45f + 0.18f * norm01(30.0f - dj, 0.0f, 30.0f);
                 if (is_routing_tgt) {
-                    val += 18.0f * g.focus_fire_bias;
+                    val += 0.18f * g.focus_fire_bias;
                 } else {
-                    if (en->unit_type == UNIT_ARCHER) val += 34.0f;
-                    if (en->shape == FORM_SKIRMISH)   val += 22.0f;
-                    if (pinned_by[j] >= 0)            val += 24.0f; /* rear hammer strike! */
-                    if (en->shape == FORM_SQUARE)     val -= 75.0f; /* never charge a Square! */
-                    if (en->doctrine == DRILL_BRACE)  val -= 45.0f;
+                    if (en->unit_type == UNIT_ARCHER) val += 0.26f;
+                    if (en->shape == FORM_SKIRMISH)   val += 0.16f;
+                    if (pinned_by[j] >= 0)            val += 0.22f; /* rear hammer strike! */
+                    if (en->shape == FORM_SQUARE)     val -= 0.70f; /* never charge a Square! */
+                    if (en->doctrine == DRILL_BRACE)  val -= 0.42f;
                 }
                 /* Prevent multiple cavalry wings from dogpiling the same archer/flank target */
-                val -= 28.0f * (float)assigned_flank[j];
+                val -= 0.24f * (float)assigned_flank[j];
                 if (assigned_melee[j] >= en_melee_cap[j]) {
-                    val -= 16.0f * (float)(assigned_melee[j] - en_melee_cap[j] + 1);
+                    val -= 0.14f * (float)(assigned_melee[j] - en_melee_cap[j] + 1);
                 }
                 if (val > best_val) { best_val = val; best_tgt = j; best_tgt_routing = is_routing_tgt; }
             }
@@ -1926,9 +1965,26 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                 float fux = fd > 1e-3f ? fdx / fd : ux;
                 float fuy = fd > 1e-3f ? fdy / fd : uy;
                 float off = (!best_tgt_routing && bt->unit_type == UNIT_INFANTRY) ? (3.0f * S) : 0.0f;
-                float delay = (g.cav_delay_prob > 0.01f && g.cav_delay_s > 0.01f &&
+
+                /* Step 3.1: Tie cav_delay_s specifically to coordinated Hammer & Anvil timing
+                   (wait briefly ONLY when targeting unpinned enemy infantry while a friendly anvil is closing) */
+                int anvil_closing = 0;
+                if (!best_tgt_routing && bt->unit_type == UNIT_INFANTRY && pinned_by[best_tgt] < 0) {
+                    for (int k = 0; k < slots; ++k) {
+                        const MobIntel *al = &info[k];
+                        if (!al->alive || al->faction != faction || al->unit_type != UNIT_INFANTRY ||
+                            al->alive_n < 15) continue;
+                        if (mob_edge_dist_m(al, bt, S) <= 22.0f) {
+                            anvil_closing = 1;
+                            break;
+                        }
+                    }
+                }
+                float delay = (anvil_closing && g.cav_delay_prob > 0.01f && g.cav_delay_s > 0.01f &&
                                world_randf(w) < g.cav_delay_prob) ? g.cav_delay_s : 0.0f;
-                plays[np].score = (48.0f + fmaxf(-25.0f, best_val * 0.55f)) * w_tac;
+
+                float u = clampf_val(best_val, 0.05f, 0.98f);
+                plays[np].score = u * w_tac;
                 plays[np].flex_m = 0.0f;
                 plays[np].play_type = AI_PLAY_CAV_HUNTER;
                 plays[np].target_mob = bt->id;
@@ -1953,9 +2009,11 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
             if (has_en_king && mob_point_edge_dist_m(me, en_kx, en_ky, S) < 30.0f) {
                 swing_pt = vec2(en_kx, en_ky);
             }
-            float swing_score = (46.0f + (nearest->shape == FORM_SQUARE ? 40.0f : 0.0f) +
-                                 (nearest->doctrine == DRILL_BRACE ? 26.0f : 0.0f)) * w_tac;
-            plays[np].score = swing_score;
+            {
+                float u = clampf_val(0.46f + (nearest->shape == FORM_SQUARE ? 0.36f : 0.0f) +
+                                     (nearest->doctrine == DRILL_BRACE ? 0.24f : 0.0f), 0.05f, 0.96f);
+                plays[np].score = u * w_tac;
+            }
             plays[np].flex_m = 0.0f;
             plays[np].play_type = AI_PLAY_CAV_SWING;
             plays[np].target_mob = MOB_NONE;
@@ -1966,9 +2024,12 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
             np++;
 
             /* Play 5: Direct Heavy Wedge Charge (Aggressive style) */
-            float chg_pen = (target->shape == FORM_SQUARE) ? -70.0f :
-                            (target->doctrine == DRILL_BRACE ? -40.0f : 14.0f);
-            plays[np].score = (56.0f + chg_pen - sat_pen) * w_agg;
+            {
+                float chg_mod = (target->shape == FORM_SQUARE) ? -0.51f :
+                                (target->doctrine == DRILL_BRACE ? -0.34f : 0.14f);
+                float u = clampf_val(0.56f + chg_mod - 0.18f * sat_pen_norm, 0.05f, 0.92f);
+                plays[np].score = u * w_agg;
+            }
             plays[np].flex_m = 0.0f;
             plays[np].play_type = AI_PLAY_CAV_CHARGE;
             plays[np].target_mob = target->id;
@@ -1981,7 +2042,9 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
             if (me->mean_panic >= g.retreat_panic_thresh && d_any < 11.0f &&
                 friendly_combat_mobs >= 2 && room_to_retreat) {
                 Vec2 ret_pt = vec2(me->cx - nux * 11.0f * S, me->cy - nuy * 11.0f * S);
-                plays[np].score = (74.0f + (me->mean_panic - g.retreat_panic_thresh) * 85.0f) * w_def;
+                float u = clampf_val(0.72f + 0.28f * norm01(me->mean_panic, g.retreat_panic_thresh, 1.0f),
+                                     0.05f, 1.00f);
+                plays[np].score = u * w_def;
                 plays[np].flex_m = 0.0f;
                 plays[np].play_type = AI_PLAY_CAV_RETREAT;
                 plays[np].target_mob = MOB_NONE;
@@ -2011,7 +2074,7 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                 }
                 if (fn > 0 && !near_edge) {
                     Vec2 safe_pt = vec2(fx_sum / (float)fn - fwd * 9.0f * S, fy_sum / (float)fn);
-                    plays[np].score = 100.0f;
+                    plays[np].score = 1.00f;
                     plays[np].flex_m = 0.0f;
                     plays[np].play_type = AI_PLAY_ARCH_NOAMMO;
                     plays[np].target_mob = MOB_NONE;
@@ -2020,7 +2083,7 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                                                     FORM_SKIRMISH, 10.0f, 2, DRILL_SKIRMISH, 0.0f);
                     np++;
                 } else {
-                    plays[np].score = 100.0f;
+                    plays[np].score = 1.00f;
                     plays[np].flex_m = 0.0f;
                     plays[np].play_type = AI_PLAY_ARCH_NOAMMO;
                     plays[np].target_mob = target->id;
@@ -2032,7 +2095,12 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
             } else {
                 /* Play 1: Kite & Screen when enemy front closes within kite_dist_m (edge-to-edge) */
                 int urgent_kite = !near_edge && ((d_any < g.kite_dist_m) || (e_cav >= 0 && d_cav < g.kite_dist_m + 3.5f));
-                float kite_score = urgent_kite ? (92.0f + fmaxf(0.0f, (g.kite_dist_m + 1.5f) - d_any) * 4.0f) : 14.0f;
+                float kite_score = 0.12f;
+                if (urgent_kite) {
+                    float u = clampf_val(0.88f + 0.12f * norm01(g.kite_dist_m - d_any, 0.0f, g.kite_dist_m),
+                                         0.05f, 1.00f);
+                    kite_score = u * fmaxf(1.0f, w_def);
+                }
                 Vec2 back_pt = vec2(me->cx - nux * 7.5f * S, me->cy - nuy * 7.5f * S);
                 plays[np].score = kite_score;
                 plays[np].flex_m = 0.0f;
@@ -2057,13 +2125,13 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                                    : mob_point_edge_dist_m(me, en->rcx, en->rcy, S);
                     if (dj > 30.0f) continue;
                     if (rtg && dj > 21.5f) continue;
-                    float rv = 40.0f - dj * 0.7f - 14.0f * (float)assigned_ranged[j];
+                    float rv = 0.40f + 0.20f * norm01(30.0f - dj, 0.0f, 30.0f) - 0.16f * (float)assigned_ranged[j];
                     if (rtg) {
-                        rv += 26.0f * g.focus_fire_bias;
+                        rv += 0.26f * g.focus_fire_bias;
                     } else {
-                        if (en->unit_type == UNIT_ARCHER)  rv += 26.0f;
-                        if (en->unit_type == UNIT_CAVALRY) rv += 22.0f;
-                        if (en->shape == FORM_SQUARE)      rv += 20.0f;
+                        if (en->unit_type == UNIT_ARCHER)  rv += 0.26f;
+                        if (en->unit_type == UNIT_CAVALRY) rv += 0.22f;
+                        if (en->shape == FORM_SQUARE)      rv += 0.20f;
                     }
                     if (rv > best_r_val) {
                         best_r_val = rv;
@@ -2076,9 +2144,13 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                 float prio_d = prio_is_routing ? mob_point_edge_dist_m(me, ptx, pty, S)
                                                : mob_edge_dist_m(me, &info[prio_t], S);
                 float prio_face = atan2f(pty - crest_y, ptx - crest_x);
-                float hill_score = (60.0f + (crest_z > my_z + 0.20f ? 18.0f * g.crest_affinity : 0.0f) +
-                                    (e_arch >= 0 && d_arch < 28.0f ? 12.0f : 0.0f)) * w_def;
-                plays[np].score = hill_score;
+                {
+                    float f_crest = (crest_z > my_z + 0.20f)
+                                    ? (0.18f * clampf_val(g.crest_affinity * 0.50f, 0.0f, 1.0f)) : 0.0f;
+                    float f_duel  = (e_arch >= 0 && d_arch < 28.0f) ? 0.12f : 0.0f;
+                    float u = clampf_val(0.58f + f_crest + f_duel, 0.05f, 0.96f);
+                    plays[np].score = u * w_def;
+                }
                 plays[np].flex_m = 0.0f;
                 plays[np].play_type = AI_PLAY_ARCH_HOLD_CREST;
                 plays[np].target_mob = info[prio_t].id;
@@ -2093,8 +2165,11 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
 
                 /* Play 3: Advance into preferred volley standoff (archer_standoff_m, edge-to-edge) */
                 float move_m = (d_any > g.archer_standoff_m + 1.5f) ? fminf(7.5f, d_any - g.archer_standoff_m) : 0.0f;
-                float adv_score = (d_any > g.archer_standoff_m + 2.5f ? 82.0f : 28.0f) * w_agg;
-                plays[np].score = adv_score;
+                {
+                    float u = clampf_val(0.26f + 0.56f * norm01(d_any - g.archer_standoff_m, 0.5f, 4.5f),
+                                         0.05f, 0.90f);
+                    plays[np].score = u * w_agg;
+                }
                 plays[np].flex_m = 0.0f;
                 plays[np].play_type = AI_PLAY_ARCH_ADVANCE;
                 plays[np].target_mob = info[prio_t].id;
@@ -2117,19 +2192,19 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
         mob_get_ai_last_plan(w, me->id, &last_play, &last_target, &last_turn);
         int apply_hyst = (last_play != AI_PLAY_NONE && cur_turn > last_turn);
 
-        /* Add hysteresis + controlled seeded randomness and pick highest-scoring play */
+        /* Add hysteresis + normalized controlled randomness and pick highest-scoring play */
         int best_p = 0;
         float best_s = -1e9f;
         for (int p = 0; p < np; ++p) {
             float base_sc = plays[p].score;
-            if (apply_hyst && base_sc > 20.0f) {
+            if (apply_hyst && base_sc > 0.20f) {
                 int same_play = (plays[p].play_type == last_play);
                 int same_tgt  = (last_target != MOB_NONE && plays[p].target_mob == last_target);
                 if (same_play && same_tgt)      base_sc *= 1.14f;
                 else if (same_play)             base_sc *= 1.10f;
                 else if (same_tgt)              base_sc *= 1.05f;
             }
-            float noise = (world_randf(w) - 0.5f) * 2.0f * (rand_amt * 20.0f);
+            float noise = (world_randf(w) - 0.5f) * 2.0f * (rand_amt * 0.20f);
             float sc = base_sc + noise;
             if (sc > best_s) {
                 best_s = sc;

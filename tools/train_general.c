@@ -95,59 +95,73 @@ static double wall_seconds(void) {
 }
 
 /* ============================================================================
- * 2. GeneralGenome Gene Descriptor Table (All 29 Knobs)
+ * 2. GeneralGenome Gene Descriptor Table (27 Tactical Genes + 2 Fixed Settings)
  * ============================================================================ */
+#define MAX_GENES 32
+
 typedef struct {
     const char *name;
     size_t offset;
     int is_int;
+    int optimizable; /* 1 = tactical gene optimized by Sep-CMA-ES; 0 = fixed difficulty/style setting */
     float lo;
     float hi;
-    float sigma;
 } GeneSpec;
 
-#define GENE_F(field, lo, hi, sig) { #field, offsetof(GeneralGenome, field), 0, (lo), (hi), (sig) }
-#define GENE_I(field, lo, hi, sig) { #field, offsetof(GeneralGenome, field), 1, (lo), (hi), (sig) }
+#define GENE_F(field, lo, hi)       { #field, offsetof(GeneralGenome, field), 0, 1, (lo), (hi) }
+#define GENE_I(field, lo, hi)       { #field, offsetof(GeneralGenome, field), 1, 1, (lo), (hi) }
+#define GENE_FIXED_F(field, lo, hi) { #field, offsetof(GeneralGenome, field), 0, 0, (lo), (hi) }
 
 static const GeneSpec GENES[] = {
-    GENE_F(w_agg,                  0.40f,  2.00f, 0.22f),
-    GENE_F(w_def,                  0.40f,  2.00f, 0.22f),
-    GENE_F(w_tac,                  0.40f,  2.00f, 0.22f),
-    GENE_F(randomness,             0.00f,  0.60f, 0.08f),
+    GENE_F(w_agg,                  0.40f,  2.00f),
+    GENE_F(w_def,                  0.40f,  2.00f),
+    GENE_F(w_tac,                  0.40f,  2.00f),
+    GENE_FIXED_F(randomness,       0.00f,  0.60f),
 
-    GENE_F(wing_asymmetry,        -1.00f,  1.00f, 0.30f),
-    GENE_F(reserve_frac,           0.00f,  0.45f, 0.08f),
-    GENE_F(crest_affinity,         0.00f,  2.00f, 0.30f),
+    GENE_F(wing_asymmetry,        -1.00f,  1.00f),
+    GENE_F(reserve_frac,           0.00f,  0.45f),
+    GENE_F(crest_affinity,         0.00f,  2.00f),
 
-    GENE_F(inf_frontage_m,         7.00f, 18.00f, 1.60f),
-    GENE_I(inf_ranks,              2.00f,  6.00f, 1.00f),
-    GENE_F(elastic_flex_m,         0.00f,  8.00f, 1.20f),
-    GENE_F(brace_bias,             0.00f,  1.00f, 0.18f),
-    GENE_F(rotate_stamina_thresh,  0.50f,  0.95f, 0.08f),
+    GENE_F(inf_frontage_m,         7.00f, 18.00f),
+    GENE_I(inf_ranks,              2.00f,  6.00f),
+    GENE_F(elastic_flex_m,         0.00f,  8.00f),
+    GENE_F(brace_bias,             0.00f,  1.00f),
+    GENE_F(rotate_stamina_thresh,  0.50f,  0.95f),
 
-    GENE_F(cav_delay_prob,         0.00f,  1.00f, 0.20f),
-    GENE_F(cav_delay_s,            0.00f,  3.00f, 0.50f),
-    GENE_F(cleanup_broken_frac,    0.10f,  0.50f, 0.07f),
-    GENE_F(king_guard_radius_m,    4.00f, 12.00f, 1.20f),
-    GENE_F(retreat_panic_thresh,   0.25f,  0.85f, 0.10f),
+    GENE_F(cav_delay_prob,         0.00f,  1.00f),
+    GENE_F(cav_delay_s,            0.00f,  3.00f),
+    GENE_F(cleanup_broken_frac,    0.10f,  0.50f),
+    GENE_F(king_guard_radius_m,    4.00f, 12.00f),
+    GENE_F(retreat_panic_thresh,   0.25f,  0.85f),
 
-    GENE_F(archer_standoff_m,     14.00f, 24.00f, 1.60f),
-    GENE_F(kite_dist_m,            8.00f, 16.00f, 1.40f),
-    GENE_F(split_flank_thresh,     0.00f,  1.00f, 0.18f),
-    GENE_F(merge_depleted_frac,    0.00f,  0.50f, 0.09f),
+    GENE_F(archer_standoff_m,     14.00f, 24.00f),
+    GENE_F(kite_dist_m,            8.00f, 16.00f),
+    GENE_F(split_flank_thresh,     0.00f,  1.00f),
+    GENE_F(merge_depleted_frac,    0.00f,  0.50f),
 
-    GENE_I(cmd_squad_size,         5.00f, 25.00f, 3.50f),
-    GENE_I(cmd_group_by,           1.00f,  6.00f, 1.00f),
-    GENE_F(cmd_hop_delay_s,        0.20f,  1.20f, 0.16f),
+    GENE_I(cmd_squad_size,         5.00f, 25.00f),
+    GENE_I(cmd_group_by,           1.00f,  6.00f),
+    GENE_FIXED_F(cmd_hop_delay_s,  0.20f,  1.20f),
 
-    GENE_F(defender_posture_shift,-0.50f,  0.80f, 0.20f),
-    GENE_F(inf_wedge_bias,         0.00f,  1.00f, 0.18f),
-    GENE_F(focus_fire_bias,        0.00f,  1.00f, 0.18f),
-    GENE_F(split_echelon_bias,     0.00f,  1.00f, 0.18f),
-    GENE_F(order_delay_s,          0.00f,  2.00f, 0.35f)
+    GENE_F(defender_posture_shift,-0.50f,  0.80f),
+    GENE_F(inf_wedge_bias,         0.00f,  1.00f),
+    GENE_F(focus_fire_bias,        0.00f,  1.00f),
+    GENE_F(split_echelon_bias,     0.00f,  1.00f),
+    GENE_F(order_delay_s,          0.00f,  2.00f)
 };
 
 static const int NUM_GENES = (int)(sizeof(GENES) / sizeof(GENES[0]));
+static int OPT_GENE_IDX[MAX_GENES];
+static int NUM_OPT_GENES = 0;
+
+static void init_opt_gene_table(void) {
+    NUM_OPT_GENES = 0;
+    for (int i = 0; i < NUM_GENES && NUM_OPT_GENES < MAX_GENES; ++i) {
+        if (GENES[i].optimizable) {
+            OPT_GENE_IDX[NUM_OPT_GENES++] = i;
+        }
+    }
+}
 
 static float gene_get(const GeneralGenome *g, int idx) {
     const unsigned char *base = (const unsigned char *)g;
@@ -173,50 +187,37 @@ static void gene_set(GeneralGenome *g, int idx, float val) {
     }
 }
 
-static GeneralGenome genome_random(uint64_t *rng) {
-    GeneralGenome g;
-    memset(&g, 0, sizeof(g));
-    for (int i = 0; i < NUM_GENES; ++i) {
-        float v = GENES[i].lo + rng_f01(rng) * (GENES[i].hi - GENES[i].lo);
-        gene_set(&g, i, v);
+/* Smoothly reflect out-of-bounds continuous coordinates back into [0, 1]. */
+static double reflect01(double x) {
+    if (x >= 0.0 && x <= 1.0) return x;
+    double t = fmod(fabs(x), 2.0);
+    return (t <= 1.0) ? t : (2.0 - t);
+}
+
+static void genome_encode_u(const GeneralGenome *g, double u_out[MAX_GENES]) {
+    for (int d = 0; d < NUM_OPT_GENES; ++d) {
+        int gi = OPT_GENE_IDX[d];
+        double span = (double)(GENES[gi].hi - GENES[gi].lo);
+        double u = (span > 1e-9) ? (((double)gene_get(g, gi) - (double)GENES[gi].lo) / span) : 0.5;
+        if (u < 0.0) u = 0.0;
+        if (u > 1.0) u = 1.0;
+        u_out[d] = u;
     }
+}
+
+static GeneralGenome genome_decode_u(const double u[MAX_GENES], float fixed_rand, float fixed_hop_delay) {
+    GeneralGenome g = ai_general_preset(GEN_TACTICIAN);
+    for (int d = 0; d < NUM_OPT_GENES; ++d) {
+        int gi = OPT_GENE_IDX[d];
+        double c = u[d];
+        if (c < 0.0) c = 0.0;
+        if (c > 1.0) c = 1.0;
+        float val = GENES[gi].lo + (float)c * (GENES[gi].hi - GENES[gi].lo);
+        gene_set(&g, gi, val);
+    }
+    ai_general_apply_difficulty(&g, fixed_rand, fixed_hop_delay);
     ai_general_clamp_genome(&g);
     return g;
-}
-
-static void genome_mutate(GeneralGenome *g, uint64_t *rng, float mut_rate, float sigma_scale) {
-    for (int i = 0; i < NUM_GENES; ++i) {
-        if (rng_f01(rng) < mut_rate) {
-            float cur = gene_get(g, i);
-            float nv = cur + rng_gauss(rng) * GENES[i].sigma * sigma_scale;
-            gene_set(g, i, nv);
-        }
-    }
-    ai_general_clamp_genome(g);
-}
-
-static GeneralGenome genome_crossover(const GeneralGenome *a, const GeneralGenome *b, uint64_t *rng) {
-    GeneralGenome c;
-    memset(&c, 0, sizeof(c));
-    int blend = (rng_f01(rng) < 0.65f);
-    for (int i = 0; i < NUM_GENES; ++i) {
-        float va = gene_get(a, i);
-        float vb = gene_get(b, i);
-        float vc;
-        if (blend) {
-            /* BLX-alpha (alpha = 0.25) */
-            float lo = va < vb ? va : vb;
-            float hi = va > vb ? va : vb;
-            float span = hi - lo;
-            float alpha = 0.25f * span;
-            vc = (lo - alpha) + rng_f01(rng) * (span + 2.0f * alpha);
-        } else {
-            vc = (rng_f01(rng) < 0.5f) ? va : vb;
-        }
-        gene_set(&c, i, vc);
-    }
-    ai_general_clamp_genome(&c);
-    return c;
 }
 
 static void genome_print_c_initializer(FILE *fp, const char *var_name, const GeneralGenome *g) {
@@ -684,14 +685,26 @@ static float compute_fitness_for_side(const RolloutOutcome *r, uint8_t my_fac,
 }
 
 /* ============================================================================
- * 5. GA Population, Hall-of-Fame, Battle-Level OpenMP Evaluation & Evolution
+ * 5. Sep-CMA-ES, Multi-Fidelity Screening, Hall-of-Fame & Battle-Level OpenMP
  * ============================================================================ */
+enum {
+    SUITE_COMPACT       = 0,
+    SUITE_FULL          = 1,
+    SUITE_MULTIFIDELITY = 2
+};
+
 typedef struct {
     GeneralGenome genome;
-    float fitness;
+    double u[MAX_GENES]; /* normalized feasible coordinates in [0, 1]^D */
+    float fitness;       /* primary ranking fitness (compact or full) */
     float win_rate;
     float kcap_rate;
     float avg_surv;
+    int promoted;        /* 1 if promoted to full-scale 2000-agent rollout */
+    float full_fit;
+    float full_win_rate;
+    float full_kcap_rate;
+    float full_surv;
 } Individual;
 
 typedef struct {
@@ -725,6 +738,27 @@ typedef struct {
     float surv;
 } EvalResult;
 
+/* Separable CMA-ES (Ros & Hansen 2008) over continuous bounded [0, 1]^D space */
+typedef struct {
+    int dim;
+    int lambda;
+    int mu;
+    double weights[MAX_POP];
+    double mu_eff;
+    double c_sigma;
+    double d_sigma;
+    double chi_n;
+    double c_c;
+    double c_1;
+    double c_mu;
+    double mean[MAX_GENES];
+    double diag_d[MAX_GENES];
+    double p_sigma[MAX_GENES];
+    double p_c[MAX_GENES];
+    double sigma;
+    int gen_count;
+} SepCmaEs;
+
 static const char *BASELINE_NAMES[BASELINE_OPPS] = {
     "Tactician",
     "Aggressive",
@@ -736,7 +770,19 @@ static int cmp_indiv_desc(const void *a, const void *b) {
     const Individual *ib = (const Individual *)b;
     if (ib->fitness > ia->fitness) return 1;
     if (ib->fitness < ia->fitness) return -1;
+    if (ib->win_rate > ia->win_rate) return 1;
+    if (ib->win_rate < ia->win_rate) return -1;
     return 0;
+}
+
+static int cmp_indiv_full_desc(const void *a, const void *b) {
+    const Individual *ia = (const Individual *)a;
+    const Individual *ib = (const Individual *)b;
+    if (ib->full_fit > ia->full_fit) return 1;
+    if (ib->full_fit < ia->full_fit) return -1;
+    if (ib->full_win_rate > ia->full_win_rate) return 1;
+    if (ib->full_win_rate < ia->full_win_rate) return -1;
+    return cmp_indiv_desc(a, b);
 }
 
 static int cmp_finalist_desc(const void *a, const void *b) {
@@ -749,15 +795,173 @@ static int cmp_finalist_desc(const void *a, const void *b) {
     return 0;
 }
 
+/* Normalized RMS tactical-gene distance (excludes fixed style/difficulty knobs). */
 static float genome_norm_dist(const GeneralGenome *a, const GeneralGenome *b) {
     float sum_sq = 0.0f;
-    for (int i = 0; i < NUM_GENES; ++i) {
-        float span = GENES[i].hi - GENES[i].lo;
+    int cnt = 0;
+    for (int d = 0; d < NUM_OPT_GENES; ++d) {
+        int gi = OPT_GENE_IDX[d];
+        float span = GENES[gi].hi - GENES[gi].lo;
         if (span < 1e-6f) continue;
-        float d = (gene_get(a, i) - gene_get(b, i)) / span;
-        sum_sq += d * d;
+        float diff = (gene_get(a, gi) - gene_get(b, gi)) / span;
+        sum_sq += diff * diff;
+        cnt++;
     }
-    return sqrtf(sum_sq / (float)NUM_GENES);
+    return (cnt > 0) ? sqrtf(sum_sq / (float)cnt) : 0.0f;
+}
+
+static void cma_init(SepCmaEs *es, int dim, int lambda, const double init_mean[MAX_GENES], double init_sigma) {
+    memset(es, 0, sizeof(*es));
+    es->dim = dim;
+    es->lambda = lambda;
+    es->mu = lambda / 2;
+    if (es->mu < 2) es->mu = 2;
+    if (es->mu > lambda) es->mu = lambda;
+
+    double w_sum = 0.0;
+    for (int i = 0; i < es->mu; ++i) {
+        es->weights[i] = log((double)es->mu + 0.5) - log((double)(i + 1));
+        w_sum += es->weights[i];
+    }
+    double w_sq_sum = 0.0;
+    for (int i = 0; i < es->mu; ++i) {
+        es->weights[i] /= w_sum;
+        w_sq_sum += es->weights[i] * es->weights[i];
+    }
+    es->mu_eff = 1.0 / w_sq_sum;
+
+    double n = (double)dim;
+    es->c_sigma = (es->mu_eff + 2.0) / (n + es->mu_eff + 5.0);
+    double damp_term = sqrt((es->mu_eff - 1.0) / (n + 1.0)) - 1.0;
+    if (damp_term < 0.0) damp_term = 0.0;
+    es->d_sigma = 1.0 + 2.0 * damp_term + es->c_sigma;
+    es->chi_n = sqrt(n) * (1.0 - 1.0 / (4.0 * n) + 1.0 / (21.0 * n * n));
+
+    es->c_c = (4.0 + es->mu_eff / n) / (n + 4.0 + 2.0 * es->mu_eff / n);
+    double c1_full = 2.0 / ((n + 1.3) * (n + 1.3) + es->mu_eff);
+    double cmu_full = 2.0 * (es->mu_eff - 2.0 + 1.0 / es->mu_eff) / ((n + 2.0) * (n + 2.0) + es->mu_eff);
+    if (cmu_full > 1.0 - c1_full) cmu_full = 1.0 - c1_full;
+    if (cmu_full < 0.0) cmu_full = 0.0;
+
+    /* Ros & Hansen (2008) separable learning-rate boost: (N + 2) / 3 */
+    double sep_mult = (n + 2.0) / 3.0;
+    es->c_1 = c1_full * sep_mult;
+    if (es->c_1 > 0.50) es->c_1 = 0.50;
+    es->c_mu = cmu_full * sep_mult;
+    if (es->c_mu > 1.0 - es->c_1) es->c_mu = 1.0 - es->c_1;
+
+    es->sigma = init_sigma;
+    for (int d = 0; d < dim; ++d) {
+        es->mean[d] = init_mean[d];
+        es->diag_d[d] = 1.0;
+        es->p_sigma[d] = 0.0;
+        es->p_c[d] = 0.0;
+    }
+    es->gen_count = 0;
+}
+
+/* Sample lambda candidates using antithetic (mirrored) Gaussian sampling in [0, 1]^D. */
+static void cma_sample_pop(const SepCmaEs *es, Individual pop[MAX_POP], int gen,
+                           const GeneralGenome baselines[BASELINE_OPPS],
+                           float fixed_rand, float fixed_hop, uint64_t *rng) {
+    memset(pop, 0, sizeof(Individual) * (size_t)es->lambda);
+    int idx = 0;
+
+    if (gen == 0) {
+        /* Gen 0: anchor the 3 hand-tuned baselines (with fixed difficulty) + mirrored CMA samples */
+        for (int b = 0; b < BASELINE_OPPS && idx < es->lambda; ++b, ++idx) {
+            GeneralGenome g = baselines[b];
+            ai_general_apply_difficulty(&g, fixed_rand, fixed_hop);
+            ai_general_clamp_genome(&g);
+            genome_encode_u(&g, pop[idx].u);
+            pop[idx].genome = genome_decode_u(pop[idx].u, fixed_rand, fixed_hop);
+        }
+    } else if (idx < es->lambda) {
+        /* Gen > 0: directly evaluate current CMA distribution mean in slot 0 */
+        for (int d = 0; d < es->dim; ++d) {
+            pop[idx].u[d] = reflect01(es->mean[d]);
+        }
+        pop[idx].genome = genome_decode_u(pop[idx].u, fixed_rand, fixed_hop);
+        idx++;
+    }
+
+    while (idx < es->lambda) {
+        double z[MAX_GENES];
+        for (int d = 0; d < es->dim; ++d) {
+            z[d] = (double)rng_gauss(rng);
+            pop[idx].u[d] = reflect01(es->mean[d] + es->sigma * es->diag_d[d] * z[d]);
+        }
+        pop[idx].genome = genome_decode_u(pop[idx].u, fixed_rand, fixed_hop);
+        idx++;
+
+        /* Mirrored antithetic twin (-z) cuts gradient variance on stochastic rollouts */
+        if (idx < es->lambda) {
+            for (int d = 0; d < es->dim; ++d) {
+                pop[idx].u[d] = reflect01(es->mean[d] - es->sigma * es->diag_d[d] * z[d]);
+            }
+            pop[idx].genome = genome_decode_u(pop[idx].u, fixed_rand, fixed_hop);
+            idx++;
+        }
+    }
+}
+
+/* Update Sep-CMA-ES mean, global step size sigma, and diagonal std vector diag_d. */
+static void cma_update(SepCmaEs *es, const Individual ranked_pop[MAX_POP]) {
+    es->gen_count++;
+    double old_mean[MAX_GENES];
+    double y_w[MAX_GENES];
+    for (int d = 0; d < es->dim; ++d) {
+        old_mean[d] = es->mean[d];
+        double nm = 0.0;
+        for (int k = 0; k < es->mu; ++k) {
+            nm += es->weights[k] * ranked_pop[k].u[d];
+        }
+        if (nm < 0.0) nm = 0.0;
+        if (nm > 1.0) nm = 1.0;
+        es->mean[d] = nm;
+        y_w[d] = (nm - old_mean[d]) / es->sigma;
+    }
+
+    /* Update conjugate evolution path p_sigma */
+    double cs_coeff = sqrt(es->c_sigma * (2.0 - es->c_sigma) * es->mu_eff);
+    double ps_sq = 0.0;
+    for (int d = 0; d < es->dim; ++d) {
+        double inv_d = (es->diag_d[d] > 1e-6) ? (1.0 / es->diag_d[d]) : 1.0;
+        es->p_sigma[d] = (1.0 - es->c_sigma) * es->p_sigma[d] + cs_coeff * (y_w[d] * inv_d);
+        ps_sq += es->p_sigma[d] * es->p_sigma[d];
+    }
+    double norm_ps = sqrt(ps_sq);
+
+    double decay = 1.0 - pow(1.0 - es->c_sigma, 2.0 * (double)es->gen_count);
+    double h_thresh = (1.4 + 2.0 / ((double)es->dim + 1.0)) * es->chi_n;
+    double h_sigma = (decay > 1e-12 && (norm_ps / sqrt(decay)) < h_thresh) ? 1.0 : 0.0;
+
+    /* Update anisotropic evolution path p_c & diagonal covariance C_ii = diag_d[i]^2 */
+    double cc_coeff = sqrt(es->c_c * (2.0 - es->c_c) * es->mu_eff);
+    double d_h_sigma = (1.0 - h_sigma) * es->c_c * (2.0 - es->c_c);
+    for (int d = 0; d < es->dim; ++d) {
+        es->p_c[d] = (1.0 - es->c_c) * es->p_c[d] + h_sigma * cc_coeff * y_w[d];
+
+        double c_old = es->diag_d[d] * es->diag_d[d];
+        double rank1 = es->p_c[d] * es->p_c[d] + d_h_sigma * c_old;
+        double rank_mu = 0.0;
+        for (int k = 0; k < es->mu; ++k) {
+            double yk = (ranked_pop[k].u[d] - old_mean[d]) / es->sigma;
+            rank_mu += es->weights[k] * yk * yk;
+        }
+        double c_new = (1.0 - es->c_1 - es->c_mu) * c_old + es->c_1 * rank1 + es->c_mu * rank_mu;
+        if (c_new < 2.5e-3) c_new = 2.5e-3; /* diag_d >= 0.05 */
+        if (c_new > 16.0)   c_new = 16.0;   /* diag_d <= 4.00 */
+        es->diag_d[d] = sqrt(c_new);
+    }
+
+    /* Update global step size sigma */
+    double exp_arg = (es->c_sigma / es->d_sigma) * (norm_ps / es->chi_n - 1.0);
+    if (exp_arg > 1.0) exp_arg = 1.0;
+    if (exp_arg < -1.0) exp_arg = -1.0;
+    es->sigma *= exp(exp_arg);
+    if (es->sigma < 0.02) es->sigma = 0.02;
+    if (es->sigma > 0.65) es->sigma = 0.65;
 }
 
 /* Insert generation champion into 16-slot Hall of Fame with duplicate refresh
@@ -881,15 +1085,6 @@ static int build_active_opponents(const GeneralGenome baselines[BASELINE_OPPS],
     return n;
 }
 
-static int tournament_select(const Individual *pop, int pop_n, int k, uint64_t *rng) {
-    int best = (int)(sm64_next(rng) % (uint64_t)pop_n);
-    for (int t = 1; t < k; ++t) {
-        int cand = (int)(sm64_next(rng) % (uint64_t)pop_n);
-        if (pop[cand].fitness > pop[best].fitness) best = cand;
-    }
-    return best;
-}
-
 static void run_stage2_validation(const GeneralGenome *champ,
                                   const GeneralGenome baselines[BASELINE_OPPS],
                                   uint32_t master_seed, int val_seeds, int validate_steps) {
@@ -900,8 +1095,8 @@ static void run_stage2_validation(const GeneralGenome *champ,
 
     printf("\n================================================================================\n");
     printf("STAGE 2: PRODUCTION-FIDELITY VALIDATION (Full 2000-Agent Scenarios, Full Substeps)\n");
-    printf("Champion vs Tactician / Aggressive / Defensive (Blue & Red, %d seeds, %d battles, %d steps)\n",
-           val_seeds, val_jobs, validate_steps);
+    printf("Champion vs Tactician / Aggressive / Defensive (Blue & Red, %d seed%s, %d battles, %d steps)\n",
+           val_seeds, val_seeds == 1 ? "" : "s", val_jobs, validate_steps);
     printf("================================================================================\n");
 
     EvalJob *vjobs = (EvalJob *)malloc(sizeof(EvalJob) * (size_t)val_jobs);
@@ -999,17 +1194,22 @@ static void run_stage2_validation(const GeneralGenome *champ,
 static void print_usage(const char *prog) {
     fprintf(stderr,
             "Usage: %s [options]\n"
-            "  --pop <N>              Population size (default 24, max %d)\n"
+            "  --pop <N>              Sep-CMA-ES population size lambda (default 24, max %d)\n"
             "  --gens <G>             Number of generations (default 12)\n"
-            "  --elite <E>            Elites preserved unchanged each gen (default 3)\n"
-            "  --seeds <S>            Seeds per (scenario, side, opponent) during training (default 1)\n"
+            "  --sigma <F>            Initial Sep-CMA-ES step size in [0,1]^D (default 0.24)\n"
+            "  --seeds <S>            Seeds per (scenario, side, opponent) during screening (default 1)\n"
             "  --hof-opps <K>         HoF opponents sampled per gen alongside all 3 baselines (default 3, 0=all)\n"
-            "  --finalists <K>        Top-K final-gen candidates merged with HoF for champion selection (default 4)\n"
+            "  --finalists <K>        Top-K final-gen candidates merged with CMA-Mean & HoF for champion selection (default 4)\n"
             "  --champ-seeds <S>      Seeds per (scenario, side, baseline) in champion selection (default 3)\n"
-            "  --max-time <sec>       Max battle time per rollout in seconds (default 96)\n"
-            "  --suite compact|full   compact (~280-agent archetypes) or full (2000-agent maps) [default compact]\n"
-            "  --substeps <K>         Physics substeps during screening (default 2 compact, 2 full)\n"
-            "  --seed <U>             Master GA RNG seed (default 42)\n"
+            "  --max-time <sec>       Max battle time per compact/full rollout in seconds (default 96)\n"
+            "  --suite <mode>         multifidelity (compact->full top 25%%) | compact | full [default multifidelity]\n"
+            "  --promote-frac <F>     Fraction promoted to 2000-agent full rollouts in multifidelity (default 0.25)\n"
+            "  --promote-steps <N>    Steps per full-scale promoted battle (default 2400)\n"
+            "  --promote-seeds <S>    Seeds per (scenario, side, baseline) for promoted full battles (default 1)\n"
+            "  --fixed-rand <F>       Fixed style/difficulty randomness during optimization (default 0.12)\n"
+            "  --fixed-hop-delay <F>  Fixed style/difficulty cmd_hop_delay_s during optimization (default 0.45)\n"
+            "  --substeps <K>         Physics substeps during screening/promotion (default 2)\n"
+            "  --seed <U>             Master RNG seed (default 42)\n"
             "  --csv <path>           Write per-generation metrics CSV\n"
             "  --out <path>           Write best evolved GeneralGenome C initializer to file\n"
             "  --validate-seeds <S>   Seeds per (scenario, side, baseline) in Stage 2 validation (default 5)\n"
@@ -1020,15 +1220,22 @@ static void print_usage(const char *prog) {
 }
 
 int main(int argc, char **argv) {
+    init_opt_gene_table();
+
     int pop_n = 24;
     int gens = 12;
-    int elite_n = 3;
+    double init_sigma = 0.24;
     int seeds_per_sc = 1;
     int hof_opps_per_gen = 3;
     int finalists_k = 4;
     int champ_seeds = 3;
     float max_time_s = 96.0f;
-    int use_full = 0;
+    int suite_mode = SUITE_MULTIFIDELITY;
+    float promote_frac = 0.25f;
+    int promote_steps = 2400;
+    int promote_seeds = 1;
+    float fixed_rand = 0.12f;
+    float fixed_hop_delay = 0.45f;
     int screen_substeps = 2;
     uint32_t master_seed = 42u;
     const char *csv_path = NULL;
@@ -1044,7 +1251,9 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--gens") == 0 && i + 1 < argc) {
             gens = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--elite") == 0 && i + 1 < argc) {
-            elite_n = atoi(argv[++i]);
+            ++i; /* accepted for backward CLI compatibility; Sep-CMA-ES uses mu-weighted updates */
+        } else if (strcmp(argv[i], "--sigma") == 0 && i + 1 < argc) {
+            init_sigma = atof(argv[++i]);
         } else if (strcmp(argv[i], "--seeds") == 0 && i + 1 < argc) {
             seeds_per_sc = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--hof-opps") == 0 && i + 1 < argc) {
@@ -1057,9 +1266,20 @@ int main(int argc, char **argv) {
             max_time_s = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--suite") == 0 && i + 1 < argc) {
             const char *m = argv[++i];
-            if (strcmp(m, "full") == 0) use_full = 1;
-            else if (strcmp(m, "compact") == 0) use_full = 0;
+            if (strcmp(m, "multifidelity") == 0 || strcmp(m, "mf") == 0) suite_mode = SUITE_MULTIFIDELITY;
+            else if (strcmp(m, "full") == 0) suite_mode = SUITE_FULL;
+            else if (strcmp(m, "compact") == 0) suite_mode = SUITE_COMPACT;
             else { print_usage(argv[0]); return 1; }
+        } else if (strcmp(argv[i], "--promote-frac") == 0 && i + 1 < argc) {
+            promote_frac = (float)atof(argv[++i]);
+        } else if (strcmp(argv[i], "--promote-steps") == 0 && i + 1 < argc) {
+            promote_steps = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--promote-seeds") == 0 && i + 1 < argc) {
+            promote_seeds = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--fixed-rand") == 0 && i + 1 < argc) {
+            fixed_rand = (float)atof(argv[++i]);
+        } else if (strcmp(argv[i], "--fixed-hop-delay") == 0 && i + 1 < argc) {
+            fixed_hop_delay = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--substeps") == 0 && i + 1 < argc) {
             screen_substeps = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
@@ -1089,14 +1309,22 @@ int main(int argc, char **argv) {
     if (pop_n < 6) pop_n = 6;
     if (pop_n > MAX_POP) pop_n = MAX_POP;
     if (gens < 1) gens = 1;
-    if (elite_n < 1) elite_n = 1;
-    if (elite_n >= pop_n) elite_n = pop_n - 1;
+    if (init_sigma < 0.05) init_sigma = 0.05;
+    if (init_sigma > 0.60) init_sigma = 0.60;
     if (seeds_per_sc < 1) seeds_per_sc = 1;
     if (hof_opps_per_gen < 0) hof_opps_per_gen = 0;
     if (hof_opps_per_gen > HOF_MAX) hof_opps_per_gen = HOF_MAX;
     if (finalists_k < 1) finalists_k = 1;
     if (finalists_k > pop_n) finalists_k = pop_n;
     if (champ_seeds < 1) champ_seeds = 1;
+    if (promote_frac < 0.10f) promote_frac = 0.10f;
+    if (promote_frac > 1.00f) promote_frac = 1.00f;
+    if (promote_steps < 200) promote_steps = 200;
+    if (promote_seeds < 1) promote_seeds = 1;
+    if (fixed_rand < 0.0f) fixed_rand = 0.0f;
+    if (fixed_rand > 0.60f) fixed_rand = 0.60f;
+    if (fixed_hop_delay < 0.20f) fixed_hop_delay = 0.20f;
+    if (fixed_hop_delay > 1.20f) fixed_hop_delay = 1.20f;
     if (val_seeds < 1) val_seeds = 1;
     if (max_time_s < 16.0f) max_time_s = 16.0f;
     int max_steps = (int)(max_time_s / PHYSICS_DT);
@@ -1134,6 +1362,12 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    int n_promote = (suite_mode == SUITE_MULTIFIDELITY) ? (int)ceilf((float)pop_n * promote_frac) : 0;
+    if (suite_mode == SUITE_MULTIFIDELITY) {
+        if (n_promote < 2) n_promote = 2;
+        if (n_promote > pop_n) n_promote = pop_n;
+    }
+
     FILE *csv_fp = NULL;
     if (csv_path) {
         csv_fp = fopen(csv_path, "w");
@@ -1141,47 +1375,58 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Failed to open CSV file: %s\n", csv_path);
             return 1;
         }
-        fprintf(csv_fp, "gen,min_fit,mean_fit,max_fit,best_win_pct,best_kcap_pct,best_surv_pct,wall_s\n");
+        fprintf(csv_fp, "gen,min_fit,mean_fit,max_fit,full_max_fit,best_win_pct,best_kcap_pct,best_surv_pct,sigma,promoted_n,wall_s\n");
     }
 
+    const char *suite_label = (suite_mode == SUITE_MULTIFIDELITY) ? "MULTI-FIDELITY (Compact -> Top Full 2000)"
+                            : (suite_mode == SUITE_FULL ? "FULL (2000-agent)" : "COMPACT (~280-agent)");
     printf("================================================================================\n");
-    printf("SWARM CROWD SIM — EVOLUTIONARY GENERAL GA TRAINER (Phase 1 Upgraded)\n");
-    printf("Suite: %s | Pop: %d | Gens: %d | Elite: %d | Seeds: %d | HoF: max %d (sample %s) | Threads: %d\n",
-           use_full ? "FULL (2000-agent)" : "COMPACT (~280-agent)",
-           pop_n, gens, elite_n, seeds_per_sc, HOF_MAX,
-           hof_opps_per_gen == 0 ? "all" : "stratified", n_threads);
-    printf("Genes: %d bounded GeneralGenome knobs | Eval: Stratified Round-Robin + CRN | MaxTime: %.0fs | Substeps: %d\n",
-           NUM_GENES, max_time_s, screen_substeps);
+    printf("SWARM CROWD SIM — SEP-CMA-ES MULTI-FIDELITY GENERAL TRAINER (Phase 3)\n");
+    printf("Suite: %s | Lambda: %d | Gens: %d | Seeds: %d | Threads: %d\n",
+           suite_label, pop_n, gens, seeds_per_sc, n_threads);
+    printf("Tactical Genes: %d/%d optimized (Fixed difficulty: rand=%.2f, hop_delay=%.2fs) | Sigma0=%.2f\n",
+           NUM_OPT_GENES, NUM_GENES, fixed_rand, fixed_hop_delay, init_sigma);
+    if (suite_mode == SUITE_MULTIFIDELITY) {
+        printf("Multi-Fidelity: promote top %d/%d (%.0f%%) to full 2000-agent (%d steps, %d seed%s) | HoF: max %d\n",
+               n_promote, pop_n, 100.0f * (float)n_promote / (float)pop_n,
+               promote_steps, promote_seeds, promote_seeds == 1 ? "" : "s", HOF_MAX);
+    } else {
+        printf("Eval: Stratified Round-Robin + CRN | MaxTime: %.0fs | Substeps: %d | HoF: max %d\n",
+               max_time_s, screen_substeps, HOF_MAX);
+    }
     printf("================================================================================\n\n");
 
     uint64_t ga_rng = ((uint64_t)master_seed << 32) ^ 0xA5A5F00D12345678ull;
+
+    /* Initialize Sep-CMA-ES mean at centroid of the 3 baseline presets in normalized [0, 1]^D space */
+    double init_mean[MAX_GENES];
+    memset(init_mean, 0, sizeof(init_mean));
+    for (int b = 0; b < BASELINE_OPPS; ++b) {
+        double ub[MAX_GENES];
+        genome_encode_u(&baselines[b], ub);
+        for (int d = 0; d < NUM_OPT_GENES; ++d) init_mean[d] += ub[d];
+    }
+    for (int d = 0; d < NUM_OPT_GENES; ++d) init_mean[d] /= (double)BASELINE_OPPS;
+
+    SepCmaEs cma;
+    cma_init(&cma, NUM_OPT_GENES, pop_n, init_mean, init_sigma);
 
     HofEntry hof[HOF_MAX];
     memset(hof, 0, sizeof(hof));
     int hof_count = 0;
     uint32_t hof_next_uid = 1u;
 
-    /* Initialize population: 3 exact presets + perturbed variants + uniform exploration */
     Individual pop[MAX_POP];
-    Individual next_pop[MAX_POP];
     memset(pop, 0, sizeof(pop));
-    pop[0].genome = baselines[0];
-    pop[1].genome = baselines[1];
-    pop[2].genome = baselines[2];
-    for (int i = 3; i < pop_n; ++i) {
-        if (i < (pop_n * 3) / 4) {
-            pop[i].genome = baselines[i % BASELINE_OPPS];
-            genome_mutate(&pop[i].genome, &ga_rng, 0.45f, 1.0f);
-        } else {
-            pop[i].genome = genome_random(&ga_rng);
-        }
-    }
 
     double t_start_all = wall_seconds();
 
     int max_active_opps = BASELINE_OPPS + ((hof_opps_per_gen == 0) ? HOF_MAX : hof_opps_per_gen);
     int max_matches_per_indiv = GA_SC_COUNT * 2 * max_active_opps * seeds_per_sc;
     int max_jobs = pop_n * max_matches_per_indiv;
+    int max_prom_jobs = (n_promote > 0) ? (n_promote * GA_SC_COUNT * 2 * BASELINE_OPPS * promote_seeds) : 1;
+    if (max_prom_jobs > max_jobs) max_jobs = max_prom_jobs;
+
     EvalJob *jobs = (EvalJob *)malloc(sizeof(EvalJob) * (size_t)max_jobs);
     EvalResult *results = (EvalResult *)malloc(sizeof(EvalResult) * (size_t)max_jobs);
     if (!jobs || !results) {
@@ -1192,17 +1437,21 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    int screen_use_full = (suite_mode == SUITE_FULL) ? 1 : 0;
+
     for (int gen = 0; gen < gens; ++gen) {
         double t_gen = wall_seconds();
 
+        /* 1. Sample generation from Sep-CMA-ES distribution (mirrored sampling) */
+        cma_sample_pop(&cma, pop, gen, baselines, fixed_rand, fixed_hop_delay, &ga_rng);
+
+        /* 2. Stage A: Stratified round-robin screening with Common Random Numbers */
         GeneralGenome active_opps[MAX_OPPS];
         uint32_t active_uids[MAX_OPPS];
         int active_n = build_active_opponents(baselines, hof, hof_count, hof_opps_per_gen,
                                               master_seed, gen, active_opps, active_uids);
         int matches_per_indiv = GA_SC_COUNT * 2 * active_n * seeds_per_sc;
 
-        /* Stratified round-robin with Common Random Numbers: every candidate faces
-           the exact same (scenario, side, active_opponent, seed) battle matrix. */
         int n_jobs = 0;
         for (int p = 0; p < pop_n; ++p) {
             for (int sc_id = 0; sc_id < GA_SC_COUNT; ++sc_id) {
@@ -1223,7 +1472,6 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* Parallelize across independent battles for near-linear core scaling & bit-exact determinism */
 #ifdef _OPENMP
         #pragma omp parallel for schedule(dynamic)
 #endif
@@ -1233,14 +1481,13 @@ int main(int argc, char **argv) {
             const GeneralGenome *og = &active_opps[jb->opp_idx];
             const GeneralGenome *gb = (jb->cand_fac == 1) ? cg : og;
             const GeneralGenome *gr = (jb->cand_fac == 1) ? og : cg;
-            RolloutOutcome r = run_battle_rollout(use_full, jb->sc_id, jb->seed,
+            RolloutOutcome r = run_battle_rollout(screen_use_full, jb->sc_id, jb->seed,
                                                   gb, gr, max_steps, screen_substeps, 1);
             EvalResult er;
             er.fit = compute_fitness_for_side(&r, jb->cand_fac, &er.win, &er.kcap, &er.surv);
             results[j] = er;
         }
 
-        /* Aggregate fitness per individual in deterministic order */
         for (int p = 0; p < pop_n; ++p) {
             float sum_f = 0.0f, sum_s = 0.0f;
             int sum_w = 0, sum_k = 0;
@@ -1256,6 +1503,11 @@ int main(int argc, char **argv) {
             pop[p].win_rate  = 100.0f * (float)sum_w * inv;
             pop[p].kcap_rate = 100.0f * (float)sum_k * inv;
             pop[p].avg_surv  = 100.0f * sum_s * inv;
+            pop[p].promoted  = 0;
+            pop[p].full_fit  = pop[p].fitness;
+            pop[p].full_win_rate  = pop[p].win_rate;
+            pop[p].full_kcap_rate = pop[p].kcap_rate;
+            pop[p].full_surv      = pop[p].avg_surv;
         }
 
         qsort(pop, (size_t)pop_n, sizeof(Individual), cmp_indiv_desc);
@@ -1266,47 +1518,113 @@ int main(int argc, char **argv) {
         for (int p = 0; p < pop_n; ++p) mean_f += pop[p].fitness;
         mean_f /= (float)pop_n;
 
-        /* Update age/diversity-pruned Hall of Fame */
-        hof_insert(hof, &hof_count, &hof_next_uid, &pop[0].genome, gen, pop[0].fitness, baselines);
+        /* 3. Stage B (Multi-Fidelity): promote top 20-25% to full 2000-agent rollouts before updating HoF & CMA-ES */
+        if (suite_mode == SUITE_MULTIFIDELITY && n_promote > 0) {
+            int prom_per_cand = GA_SC_COUNT * 2 * BASELINE_OPPS * promote_seeds;
+            int p_jobs = 0;
+            for (int p = 0; p < n_promote; ++p) {
+                for (int sc_id = 0; sc_id < GA_SC_COUNT; ++sc_id) {
+                    for (int side = 0; side < 2; ++side) {
+                        for (int op = 0; op < BASELINE_OPPS; ++op) {
+                            for (int sd = 0; sd < promote_seeds; ++sd) {
+                                EvalJob *jb = &jobs[p_jobs++];
+                                jb->indiv_idx = p;
+                                jb->sc_id = sc_id;
+                                jb->cand_fac = (side == 0) ? 1 : 2;
+                                jb->opp_idx = op;
+                                jb->seed = crn_seed(master_seed, 4u, (uint32_t)gen,
+                                                    (uint32_t)sc_id, (uint32_t)side,
+                                                    (uint32_t)op, (uint32_t)sd);
+                            }
+                        }
+                    }
+                }
+            }
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(dynamic)
+#endif
+            for (int j = 0; j < p_jobs; ++j) {
+                const EvalJob *jb = &jobs[j];
+                const GeneralGenome *cg = &pop[jb->indiv_idx].genome;
+                const GeneralGenome *og = &baselines[jb->opp_idx];
+                const GeneralGenome *gb = (jb->cand_fac == 1) ? cg : og;
+                const GeneralGenome *gr = (jb->cand_fac == 1) ? og : cg;
+                RolloutOutcome r = run_battle_rollout(1, jb->sc_id, jb->seed,
+                                                      gb, gr, promote_steps, screen_substeps, 1);
+                EvalResult er;
+                er.fit = compute_fitness_for_side(&r, jb->cand_fac, &er.win, &er.kcap, &er.surv);
+                results[j] = er;
+            }
+
+            for (int p = 0; p < n_promote; ++p) {
+                float sum_f = 0.0f, sum_s = 0.0f;
+                int sum_w = 0, sum_k = 0;
+                int base = p * prom_per_cand;
+                for (int m = 0; m < prom_per_cand; ++m) {
+                    sum_f += results[base + m].fit;
+                    sum_w += results[base + m].win;
+                    sum_k += results[base + m].kcap;
+                    sum_s += results[base + m].surv;
+                }
+                float inv = 1.0f / (float)prom_per_cand;
+                pop[p].promoted       = 1;
+                pop[p].full_fit       = sum_f * inv;
+                pop[p].full_win_rate  = 100.0f * (float)sum_w * inv;
+                pop[p].full_kcap_rate = 100.0f * (float)sum_k * inv;
+                pop[p].full_surv      = 100.0f * sum_s * inv;
+            }
+            /* Re-rank promoted top candidates strictly by full-scale 2000-agent fitness */
+            qsort(pop, (size_t)n_promote, sizeof(Individual), cmp_indiv_full_desc);
+        }
+
+        /* 4. Update Hall of Fame with generation's true best (full-scale winner in multi-fidelity) */
+        float champ_fit = pop[0].promoted ? pop[0].full_fit : pop[0].fitness;
+        float champ_win = pop[0].promoted ? pop[0].full_win_rate : pop[0].win_rate;
+        float champ_kcap = pop[0].promoted ? pop[0].full_kcap_rate : pop[0].kcap_rate;
+        float champ_surv = pop[0].promoted ? pop[0].full_surv : pop[0].avg_surv;
+        hof_insert(hof, &hof_count, &hof_next_uid, &pop[0].genome, gen, champ_fit, baselines);
+
+        /* 5. Update Sep-CMA-ES distribution (mean, global sigma, diagonal variances) */
+        cma_update(&cma, pop);
+
+        double d_min = cma.diag_d[0], d_max = cma.diag_d[0];
+        for (int d = 1; d < cma.dim; ++d) {
+            if (cma.diag_d[d] < d_min) d_min = cma.diag_d[d];
+            if (cma.diag_d[d] > d_max) d_max = cma.diag_d[d];
+        }
 
         double gen_s = wall_seconds() - t_gen;
-        printf("Gen %2d/%2d | Opps=%2d (%2d/cand) | Fit min=%+6.3f mean=%+6.3f max=%+6.3f | Best W=%5.1f%% KCap=%4.1f%% Surv=%4.1f%% | HoF=%2d/%d | %.2fs\n",
-               gen + 1, gens, active_n, matches_per_indiv, min_f, mean_f, max_f,
-               pop[0].win_rate, pop[0].kcap_rate, pop[0].avg_surv,
-               hof_count, HOF_MAX, gen_s);
+        if (suite_mode == SUITE_MULTIFIDELITY) {
+            printf("Gen %2d/%2d | Cmp min=%+5.2f mean=%+5.2f max=%+5.2f | Full(%d) max=%+6.3f W=%5.1f%% KCap=%4.1f%% | sig=%.3f D=[%.2f..%.2f] | HoF=%2d | %.1fs\n",
+                   gen + 1, gens, min_f, mean_f, max_f, n_promote,
+                   champ_fit, champ_win, champ_kcap, cma.sigma, d_min, d_max, hof_count, gen_s);
+        } else {
+            printf("Gen %2d/%2d | Opps=%2d (%2d/cand) | Fit min=%+6.3f mean=%+6.3f max=%+6.3f | Best W=%5.1f%% KCap=%4.1f%% | sig=%.3f D=[%.2f..%.2f] | HoF=%2d | %.1fs\n",
+                   gen + 1, gens, active_n, matches_per_indiv, min_f, mean_f, max_f,
+                   champ_win, champ_kcap, cma.sigma, d_min, d_max, hof_count, gen_s);
+        }
         fflush(stdout);
 
         if (csv_fp) {
-            fprintf(csv_fp, "%d,%.4f,%.4f,%.4f,%.2f,%.2f,%.2f,%.3f\n",
-                    gen + 1, min_f, mean_f, max_f,
-                    pop[0].win_rate, pop[0].kcap_rate, pop[0].avg_surv, gen_s);
+            fprintf(csv_fp, "%d,%.4f,%.4f,%.4f,%.4f,%.2f,%.2f,%.2f,%.4f,%d,%.3f\n",
+                    gen + 1, min_f, mean_f, max_f, champ_fit,
+                    champ_win, champ_kcap, champ_surv, cma.sigma, n_promote, gen_s);
             fflush(csv_fp);
         }
-
-        if (gen + 1 == gens) break;
-
-        /* Breed next generation: Elitism + Tournament Selection + Crossover + Decaying Gaussian Mutation */
-        float prog = (gens > 1) ? ((float)gen / (float)(gens - 1)) : 1.0f;
-        float sigma_scale = 1.0f - 0.70f * prog; /* 1.0 -> 0.30 */
-        float mut_rate = 0.28f - 0.10f * prog;   /* 0.28 -> 0.18 */
-
-        for (int e = 0; e < elite_n; ++e) {
-            next_pop[e] = pop[e];
-        }
-        for (int p = elite_n; p < pop_n; ++p) {
-            int pa = tournament_select(pop, pop_n, 3, &ga_rng);
-            int pb = tournament_select(pop, pop_n, 3, &ga_rng);
-            GeneralGenome child = genome_crossover(&pop[pa].genome, &pop[pb].genome, &ga_rng);
-            genome_mutate(&child, &ga_rng, mut_rate, sigma_scale);
-            memset(&next_pop[p], 0, sizeof(Individual));
-            next_pop[p].genome = child;
-        }
-        memcpy(pop, next_pop, sizeof(Individual) * (size_t)pop_n);
     }
 
-    /* Dedicated multi-seed Champion Selection Benchmark across top-K final-gen + HoF */
-    Finalist finalists[MAX_POP + HOF_MAX];
+    /* Dedicated multi-seed Champion Selection Benchmark across CMA-Mean + top-K final-gen + HoF */
+    Finalist finalists[MAX_POP + HOF_MAX + 1];
     int n_finalists = 0;
+
+    /* Include final Sep-CMA-ES distribution mean */
+    {
+        GeneralGenome mean_g = genome_decode_u(cma.mean, fixed_rand, fixed_hop_delay);
+        memset(&finalists[n_finalists], 0, sizeof(Finalist));
+        finalists[n_finalists].genome = mean_g;
+        snprintf(finalists[n_finalists].label, sizeof(finalists[n_finalists].label), "CMA-Mean");
+        n_finalists++;
+    }
     for (int i = 0; i < finalists_k && i < pop_n; ++i) {
         int dup = 0;
         for (int f = 0; f < n_finalists; ++f) {
@@ -1331,6 +1649,8 @@ int main(int argc, char **argv) {
     }
 
     double t_sel = wall_seconds();
+    int sel_use_full = (suite_mode != SUITE_COMPACT) ? 1 : 0;
+    int sel_steps = sel_use_full ? promote_steps : max_steps;
     int sel_matches_per_cand = GA_SC_COUNT * 2 * BASELINE_OPPS * champ_seeds;
     int sel_jobs_n = n_finalists * sel_matches_per_cand;
     EvalJob *sel_jobs = (EvalJob *)malloc(sizeof(EvalJob) * (size_t)sel_jobs_n);
@@ -1364,8 +1684,8 @@ int main(int argc, char **argv) {
             const GeneralGenome *og = &baselines[jb->opp_idx];
             const GeneralGenome *gb = (jb->cand_fac == 1) ? cg : og;
             const GeneralGenome *gr = (jb->cand_fac == 1) ? og : cg;
-            RolloutOutcome r = run_battle_rollout(use_full, jb->sc_id, jb->seed,
-                                                  gb, gr, max_steps, screen_substeps, 1);
+            RolloutOutcome r = run_battle_rollout(sel_use_full, jb->sc_id, jb->seed,
+                                                  gb, gr, sel_steps, screen_substeps, 1);
             EvalResult er;
             er.fit = compute_fitness_for_side(&r, jb->cand_fac, &er.win, &er.kcap, &er.surv);
             sel_res[j] = er;
@@ -1389,7 +1709,8 @@ int main(int argc, char **argv) {
         }
         qsort(finalists, (size_t)n_finalists, sizeof(Finalist), cmp_finalist_desc);
 
-        printf("\n--- CHAMPION SELECTION BENCHMARK (%d finalists x %d battles, %.2fs) ---\n",
+        printf("\n--- CHAMPION SELECTION BENCHMARK (%s, %d finalists x %d battles, %.2fs) ---\n",
+               sel_use_full ? "FULL 2000-agent" : "COMPACT",
                n_finalists, sel_matches_per_cand, wall_seconds() - t_sel);
         int show_n = n_finalists < 8 ? n_finalists : 8;
         for (int f = 0; f < show_n; ++f) {
@@ -1417,8 +1738,10 @@ int main(int argc, char **argv) {
     if (out_path) {
         FILE *ofp = fopen(out_path, "w");
         if (ofp) {
-            fprintf(ofp, "/* Generated by tools/train_general (seed=%u, pop=%d, gens=%d, suite=%s) */\n",
-                    master_seed, pop_n, gens, use_full ? "full" : "compact");
+            fprintf(ofp, "/* Generated by tools/train_general Sep-CMA-ES (seed=%u, pop=%d, gens=%d, suite=%s) */\n",
+                    master_seed, pop_n, gens,
+                    suite_mode == SUITE_MULTIFIDELITY ? "multifidelity" :
+                    (suite_mode == SUITE_FULL ? "full" : "compact"));
             genome_print_c_initializer(ofp, "GEN_EVOLVED_CHAMPION", champ);
             fclose(ofp);
             printf("\nSaved champion initializer to %s\n", out_path);

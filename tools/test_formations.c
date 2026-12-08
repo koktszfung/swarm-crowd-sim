@@ -1363,6 +1363,100 @@ static void check_phase2_ai_improvements(void) {
     printf("  OK Phase 2 AI Coordination: edge-aware perception, target saturation, hysteresis & choke waypointing verified\n");
 }
 
+static void check_phase3_genome_and_scoring(void) {
+    /* 1. ai_general_apply_difficulty updates only handicap/style settings and clamps cleanly */
+    {
+        GeneralGenome g = ai_general_preset(GEN_TACTICIAN);
+        float orig_agg = g.w_agg;
+        int orig_ranks = g.inf_ranks;
+        ai_general_apply_difficulty(&g, 0.12f, 0.45f);
+        assert(fabsf(g.randomness - 0.12f) < 1e-5f);
+        assert(fabsf(g.cmd_hop_delay_s - 0.45f) < 1e-5f);
+        assert(fabsf(g.w_agg - orig_agg) < 1e-5f && g.inf_ranks == orig_ranks);
+        ai_general_apply_difficulty(&g, 9.0f, 0.01f);
+        assert(fabsf(g.randomness - 0.60f) < 1e-5f);
+        assert(fabsf(g.cmd_hop_delay_s - 0.20f) < 1e-5f);
+    }
+
+    /* 2. cav_delay_s tied strictly to Hammer & Anvil timing (delay only on unpinned infantry with closing anvil) */
+    {
+        GeneralGenome g = ai_general_preset(GEN_TACTICIAN);
+        g.w_tac = 1.80f; g.w_agg = 0.60f; g.w_def = 0.80f;
+        g.cav_delay_prob = 1.0f;
+        g.cav_delay_s = 2.0f;
+        g.split_flank_thresh = 0.0f;
+
+        /* Case A: Cavalry hunting enemy archers -> immediate strike (no artificial stagger delay) */
+        World *wa = world_create(160, 16);
+        assert(wa != NULL);
+        world_seed(wa, 241u);
+        world_enable_combat(wa, 1);
+        world_set_evac_physics(wa, 1, 2, 12.0f);
+        MobId bc = mob_create(wa, test_infantry());
+        MobId ra = mob_create(wa, test_infantry());
+        mob_spawn_rect(wa, bc, 25, region_rect(200.0f, 250.0f, 60.0f, 80.0f), 241u);
+        mob_spawn_rect(wa, ra, 25, region_rect(420.0f, 250.0f, 60.0f, 80.0f), 242u);
+        mob_set_faction(wa, bc, 1); mob_set_unit_type(wa, bc, UNIT_CAVALRY);
+        mob_set_faction(wa, ra, 2); mob_set_unit_type(wa, ra, UNIT_ARCHER);
+        world_wego_set_phase(wa, WEGO_PLAN_BLUE, 1, 0);
+        world_wego_ai_plan_genome(wa, 1, &g, 0.0f);
+        WegoOrder oa;
+        assert(world_wego_order_count(wa) == 1 && world_wego_order_info(wa, 0, &oa));
+        assert(oa.delay_s < 0.05f);
+        world_destroy(wa);
+
+        /* Case B: Cavalry hunting large unpinned enemy infantry while friendly infantry anvil is ~12m away -> staggered! */
+        World *wb = world_create(240, 16);
+        assert(wb != NULL);
+        world_seed(wb, 245u);
+        world_enable_combat(wb, 1);
+        world_set_evac_physics(wb, 1, 2, 12.0f);
+        MobId bi = mob_create(wb, test_infantry());
+        MobId bc2 = mob_create(wb, test_infantry());
+        MobId ri = mob_create(wb, test_infantry());
+        mob_spawn_rect(wb, bi, 40, region_rect(250.0f, 260.0f, 60.0f, 80.0f), 245u);
+        mob_spawn_rect(wb, bc2, 25, region_rect(310.0f, 385.0f, 60.0f, 60.0f), 246u);
+        mob_spawn_rect(wb, ri, 80, region_rect(440.0f, 230.0f, 70.0f, 140.0f), 247u);
+        mob_set_faction(wb, bi, 1); mob_set_unit_type(wb, bi, UNIT_INFANTRY);
+        mob_set_faction(wb, bc2, 1); mob_set_unit_type(wb, bc2, UNIT_CAVALRY);
+        mob_set_faction(wb, ri, 2); mob_set_unit_type(wb, ri, UNIT_INFANTRY);
+        mob_deploy_formation(wb, bi, vec2(280.0f, 300.0f), 0.0f, FORM_LINE, 10.0f, 4, 0.80f);
+        mob_deploy_formation(wb, bc2, vec2(345.0f, 415.0f), 0.0f, FORM_WEDGE, 0.0f, 0, 1.05f);
+        mob_deploy_formation(wb, ri, vec2(450.0f, 300.0f), 3.14159265f, FORM_LINE, 12.0f, 4, 0.80f);
+        world_wego_set_phase(wb, WEGO_PLAN_BLUE, 1, 0);
+        world_wego_ai_plan_genome(wb, 1, &g, 0.0f);
+        int found_cav = 0;
+        for (int k = 0; k < world_wego_order_count(wb); ++k) {
+            WegoOrder ob;
+            assert(world_wego_order_info(wb, k, &ob));
+            if (ob.mob_id == bc2) {
+                found_cav = 1;
+                assert(ob.delay_s >= 1.95f); /* synchronized Hammer & Anvil delay */
+            }
+        }
+        assert(found_cav == 1);
+
+        /* Case C: Once friendly infantry pins enemy infantry (<7m), cavalry strikes immediately (delay_s == 0) */
+        mob_deploy_formation(wb, bi, vec2(420.0f, 300.0f), 0.0f, FORM_LINE, 10.0f, 4, 0.80f);
+        world_wego_clear_orders(wb, 0);
+        world_wego_set_phase(wb, WEGO_PLAN_BLUE, 2, 0);
+        world_wego_ai_plan_genome(wb, 1, &g, 0.0f);
+        found_cav = 0;
+        for (int k = 0; k < world_wego_order_count(wb); ++k) {
+            WegoOrder oc;
+            assert(world_wego_order_info(wb, k, &oc));
+            if (oc.mob_id == bc2) {
+                found_cav = 1;
+                assert(oc.delay_s < 0.05f); /* enemy already pinned -> immediate hammer strike */
+            }
+        }
+        assert(found_cav == 1);
+        world_destroy(wb);
+    }
+
+    printf("  OK Phase 3 Genome Cleanup & Normalized Scoring: difficulty separation & Hammer-Anvil cav timing verified\n");
+}
+
 int main(void) {
     const int ns[] = {1, 7, 15, 50, 137, 250};
     const int shapes[] = {FORM_LINE, FORM_WEDGE, FORM_RING, FORM_SQUARE, FORM_SKIRMISH};
@@ -1398,6 +1492,8 @@ int main(void) {
     check_phase3b_split_merge();
     printf("=== Phase 2 AI General Coordination, Geometry, Memory & Waypointing Tests ===\n");
     check_phase2_ai_improvements();
+    printf("=== Phase 3 Genome Cleanup & Normalized Scoring Tests ===\n");
+    check_phase3_genome_and_scoring();
     printf("ALL FORMATION, DOCTRINE, HIERARCHY, WEGO & AI TESTS PASSED\n");
     return 0;
 }
