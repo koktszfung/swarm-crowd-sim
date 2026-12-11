@@ -12,8 +12,8 @@
 
 #define PHYSICS_DT       0.01f
 #define PHYSICS_SPEEDUP  2.0f
-#define WIN_WIDTH          800
-#define WIN_HEIGHT         600
+#define WIN_WIDTH          1600
+#define WIN_HEIGHT         1000
 #define WORLD_WIDTH        WIN_WIDTH
 #define WORLD_HEIGHT       WIN_HEIGHT
 #define DEFAULT_WIN_WIDTH  1280

@@ -208,6 +208,78 @@ int      world_terrain_los_clear(const World *world, float x0, float y0, float e
                                  float x1, float y1, float eye1_m);
 uint32_t world_cliff_falls(const World *world);
 
+/* Grand Landscape Features: lakes (deep/shallow water), trees, bushes, roads & castles */
+#define TERRAIN_OPEN          0
+#define TERRAIN_WATER_SHALLOW 1
+#define TERRAIN_WATER_DEEP    2
+#define TERRAIN_BUSH          3
+#define TERRAIN_FOREST        4
+#define TERRAIN_ROAD          5
+#define TERRAIN_CASTLE_FLOOR  6
+
+#define WORLD_MAX_TREES         512
+#define WORLD_MAX_BUSHES        384
+#define WORLD_MAX_CASTLE_WALLS  64
+#define WORLD_MAX_CASTLE_TOWERS 32
+
+typedef struct {
+    float x, y;
+    float trunk_r;   /* solid physical trunk radius (px) */
+    float canopy_r;  /* foliage canopy radius (px) */
+    uint8_t kind;    /* 0 = oak, 1 = pine, 2 = autumn beech */
+    uint8_t shade;
+} WorldTree;
+
+typedef struct {
+    float x, y;
+    float radius;    /* brush entanglement & concealment radius (px) */
+    float density;   /* [0.5 .. 1.0] */
+    uint8_t shade;
+} WorldBush;
+
+typedef struct {
+    float x0, y0, x1, y1; /* axis-aligned stone curtain wall box */
+    uint8_t is_keep;      /* 1 = elevated inner keep masonry, 0 = outer curtain wall */
+} WorldCastleWall;
+
+typedef struct {
+    float x, y;
+    float radius;    /* solid stone tower radius (px) */
+    float height_m;  /* visual/parapet elevation (m) */
+    uint8_t shape;   /* 0 = round tower, 1 = square keep tower */
+    uint8_t faction; /* 0 = neutral, 1 = Blue, 2 = Red banner tint */
+} WorldCastleTower;
+
+void     world_set_terrain_type(World *world, int cx, int cy, uint8_t ttype);
+uint8_t  world_terrain_type_cell(const World *world, int cx, int cy);
+uint8_t  world_terrain_type_at(const World *world, float x, float y);
+void     world_set_water_depth(World *world, int cx, int cy, float depth_m);
+float    world_water_depth_cell(const World *world, int cx, int cy);
+float    world_water_depth_at(const World *world, float x, float y);
+void     world_rebuild_landscape(World *world);
+int      world_has_landscape_features(const World *world);
+uint64_t world_landscape_epoch(const World *world);
+
+int      world_add_tree(World *world, float x, float y, float trunk_r, float canopy_r, uint8_t kind, uint8_t shade);
+int      world_tree_count(const World *world);
+int      world_tree_info(const World *world, int idx, WorldTree *out);
+
+int      world_add_bush(World *world, float x, float y, float radius, float density, uint8_t shade);
+int      world_bush_count(const World *world);
+int      world_bush_info(const World *world, int idx, WorldBush *out);
+
+int      world_add_castle_wall(World *world, float x0, float y0, float x1, float y1, uint8_t is_keep);
+int      world_castle_wall_count(const World *world);
+int      world_castle_wall_info(const World *world, int idx, WorldCastleWall *out);
+
+int      world_add_castle_tower(World *world, float x, float y, float radius, float height_m,
+                                uint8_t shape, uint8_t faction);
+int      world_castle_tower_count(const World *world);
+int      world_castle_tower_info(const World *world, int idx, WorldCastleTower *out);
+
+int      world_point_impassable(const World *world, float x, float y, float clearance_px);
+int      world_is_connected(World *world, float x0, float y0, float x1, float y1);
+
 /* War-sim prototype: factions, formations, leaders, king capture, melee & routs */
 #define FORM_LINE     0
 #define FORM_WEDGE    1

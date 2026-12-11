@@ -11,14 +11,18 @@
 
 #define MOB_MAX 64
 #define FLOW_CELL 8.0f
-#define FLOW_W 100
-#define FLOW_H 75
+#define FLOW_W (WIN_WIDTH / 8)
+#define FLOW_H (WIN_HEIGHT / 8)
 #define FLOW_N (FLOW_W * FLOW_H)
 #define FLOW_CACHE 128
 #define HEAP_MAX (FLOW_N * 8)
-#define CSR_MAX_W 80
-#define CSR_MAX_H 60
+#define CSR_MAX_W 160
+#define CSR_MAX_H 100
 #define CSR_MAX_N (CSR_MAX_W * CSR_MAX_H)
+#define WATER_DEEP_M 0.85f
+#define TREE_GRID_W 40
+#define TREE_GRID_H 25
+#define TREE_GRID_N (TREE_GRID_W * TREE_GRID_H)
 
 #define MODE_NONE 0
 #define MODE_GOAL 1
@@ -311,6 +315,21 @@ struct World {
     Region deploy_zone[3];
     int faction_role[3];
     int timeout_winner;
+    /* Grand Landscape Features: lakes, forests, bushes, roads & castles */
+    uint8_t *terrain_type;
+    float *water_depth;
+    int has_water;
+    WorldTree trees[WORLD_MAX_TREES];
+    int tree_count;
+    int tree_grid_head[TREE_GRID_N];
+    int tree_grid_next[WORLD_MAX_TREES];
+    WorldBush bushes[WORLD_MAX_BUSHES];
+    int bush_count;
+    WorldCastleWall castle_walls[WORLD_MAX_CASTLE_WALLS];
+    int castle_wall_count;
+    WorldCastleTower castle_towers[WORLD_MAX_CASTLE_TOWERS];
+    int castle_tower_count;
+    uint64_t landscape_epoch;
 #ifdef _OPENMP
     omp_lock_t flow_lock;
 #endif
@@ -450,9 +469,14 @@ static int alloc_flow(World *w) {
     w->smoke_tmp = calloc(FLOW_N, sizeof(float));
     w->height = calloc(FLOW_N, sizeof(float));
     w->corpse_density = calloc(FLOW_N, sizeof(float));
+    w->terrain_type = calloc(FLOW_N, 1);
+    w->water_depth = calloc(FLOW_N, sizeof(float));
     if (!w->blocked || !w->blocked_tmp || !w->heap || !w->ground ||
-        !w->smoke || !w->smoke_tmp || !w->height || !w->corpse_density) return 0;
+        !w->smoke || !w->smoke_tmp || !w->height || !w->corpse_density ||
+        !w->terrain_type || !w->water_depth) return 0;
     for (int i = 0; i < FLOW_N; ++i) w->ground[i] = 1.0f;
+    for (int i = 0; i < TREE_GRID_N; ++i) w->tree_grid_head[i] = -1;
+    w->landscape_epoch = 1;
     for (int i = 0; i < FLOW_CACHE; ++i) {
         w->flow[i].dist = NULL;
         w->flow[i].dx = NULL;
@@ -529,6 +553,8 @@ void world_destroy(World *world) {
     free(world->smoke_tmp);
     free(world->height);
     free(world->corpse_density);
+    free(world->terrain_type);
+    free(world->water_depth);
     free(world->agent_mob);
     free(world->desx);
     free(world->desy);
@@ -1686,8 +1712,42 @@ static void rebuild_blocked(World *w) {
             w->blocked[(size_t)cy * FLOW_W + (size_t)cx] = 1;
         }
     }
-    /* No extra dilation: a door of about one body width must stay open in the flow field. */
-    (void)0;
+    /* Deep lake water cells are strictly impassable for routing */
+    if (w->has_water && w->water_depth) {
+        for (int i = 0; i < FLOW_N; ++i) {
+            if (w->water_depth[i] >= WATER_DEEP_M) w->blocked[i] = 1;
+        }
+    }
+    /* Solid castle towers block Dijkstra flow cells inside their masonry footprint */
+    for (int ti = 0; ti < w->castle_tower_count; ++ti) {
+        const WorldCastleTower *tw = &w->castle_towers[ti];
+        int cx0 = (int)floorf((tw->x - tw->radius) / FLOW_CELL);
+        int cx1 = (int)ceilf((tw->x + tw->radius) / FLOW_CELL);
+        int cy0 = (int)floorf((tw->y - tw->radius) / FLOW_CELL);
+        int cy1 = (int)ceilf((tw->y + tw->radius) / FLOW_CELL);
+        if (cx0 < 0) cx0 = 0;
+        if (cy0 < 0) cy0 = 0;
+        if (cx1 >= FLOW_W) cx1 = FLOW_W - 1;
+        if (cy1 >= FLOW_H) cy1 = FLOW_H - 1;
+        for (int cy = cy0; cy <= cy1; ++cy) {
+            float py = ((float)cy + 0.5f) * FLOW_CELL;
+            for (int cx = cx0; cx <= cx1; ++cx) {
+                float px = ((float)cx + 0.5f) * FLOW_CELL;
+                float dx = px - tw->x;
+                float dy = py - tw->y;
+                if (tw->shape == 1) {
+                    if (fabsf(dx) <= tw->radius && fabsf(dy) <= tw->radius) {
+                        w->blocked[(size_t)cy * FLOW_W + (size_t)cx] = 1;
+                    }
+                } else {
+                    if (dx * dx + dy * dy <= tw->radius * tw->radius) {
+                        w->blocked[(size_t)cy * FLOW_W + (size_t)cx] = 1;
+                    }
+                }
+            }
+        }
+    }
+    /* No extra dilation: a door or narrow gate must stay open in the flow field. */
     w->blocked_epoch = w->wall_epoch;
     for (int i = 0; i < FLOW_CACHE; ++i) w->flow[i].valid = 0;
 }
@@ -2552,6 +2612,7 @@ void world_set_height(World *w, int cx, int cy, float z_meters) {
     if (!w || !w->height || cx < 0 || cy < 0 || cx >= FLOW_W || cy >= FLOW_H) return;
     w->height[(size_t)cy * FLOW_W + (size_t)cx] = z_meters;
     w->cost_epoch++;
+    w->landscape_epoch++;
 }
 
 void world_sample_terrain(const World *w, float x, float y, float *z_m, float *gx, float *gy) {
@@ -2622,6 +2683,364 @@ uint32_t world_cliff_falls(const World *w) {
     return w ? w->cliff_falls : 0;
 }
 
+/* ==================== Grand Landscape Features (Lakes, Trees, Bushes, Castles) ==================== */
+
+void world_set_terrain_type(World *w, int cx, int cy, uint8_t ttype) {
+    if (!w || !w->terrain_type || cx < 0 || cy < 0 || cx >= FLOW_W || cy >= FLOW_H) return;
+    w->terrain_type[(size_t)cy * FLOW_W + (size_t)cx] = ttype;
+    w->cost_epoch++;
+    w->landscape_epoch++;
+}
+
+uint8_t world_terrain_type_cell(const World *w, int cx, int cy) {
+    if (!w || !w->terrain_type || cx < 0 || cy < 0 || cx >= FLOW_W || cy >= FLOW_H) return TERRAIN_OPEN;
+    return w->terrain_type[(size_t)cy * FLOW_W + (size_t)cx];
+}
+
+uint8_t world_terrain_type_at(const World *w, float x, float y) {
+    if (!w || !w->terrain_type) return TERRAIN_OPEN;
+    int cx = (int)floorf(x / FLOW_CELL);
+    int cy = (int)floorf(y / FLOW_CELL);
+    if (cx < 0) cx = 0; else if (cx >= FLOW_W) cx = FLOW_W - 1;
+    if (cy < 0) cy = 0; else if (cy >= FLOW_H) cy = FLOW_H - 1;
+    return w->terrain_type[(size_t)cy * FLOW_W + (size_t)cx];
+}
+
+void world_set_water_depth(World *w, int cx, int cy, float depth_m) {
+    if (!w || !w->water_depth || cx < 0 || cy < 0 || cx >= FLOW_W || cy >= FLOW_H) return;
+    if (depth_m < 0.0f) depth_m = 0.0f;
+    size_t idx = (size_t)cy * FLOW_W + (size_t)cx;
+    w->water_depth[idx] = depth_m;
+    if (depth_m > 0.04f) {
+        w->has_water = 1;
+        if (w->terrain_type) {
+            w->terrain_type[idx] = (depth_m >= WATER_DEEP_M) ? TERRAIN_WATER_DEEP : TERRAIN_WATER_SHALLOW;
+        }
+    } else if (w->terrain_type &&
+               (w->terrain_type[idx] == TERRAIN_WATER_DEEP || w->terrain_type[idx] == TERRAIN_WATER_SHALLOW)) {
+        w->terrain_type[idx] = TERRAIN_OPEN;
+    }
+    w->wall_epoch++;
+    w->cost_epoch++;
+    w->landscape_epoch++;
+}
+
+float world_water_depth_cell(const World *w, int cx, int cy) {
+    if (!w || !w->water_depth || cx < 0 || cy < 0 || cx >= FLOW_W || cy >= FLOW_H) return 0.0f;
+    return w->water_depth[(size_t)cy * FLOW_W + (size_t)cx];
+}
+
+static void sample_water_grad(const World *w, float x, float y, float *out_depth, float *out_gx, float *out_gy) {
+    if (!w || !w->has_water || !w->water_depth) {
+        if (out_depth) *out_depth = 0.0f;
+        if (out_gx) *out_gx = 0.0f;
+        if (out_gy) *out_gy = 0.0f;
+        return;
+    }
+    float fx = x / FLOW_CELL - 0.5f;
+    float fy = y / FLOW_CELL - 0.5f;
+    int x0 = (int)floorf(fx);
+    int y0 = (int)floorf(fy);
+    float tx = fx - (float)x0;
+    float ty = fy - (float)y0;
+    if (x0 < 0) { x0 = 0; tx = 0.0f; }
+    if (y0 < 0) { y0 = 0; ty = 0.0f; }
+    int x1 = x0 + 1 < FLOW_W ? x0 + 1 : FLOW_W - 1;
+    int y1 = y0 + 1 < FLOW_H ? y0 + 1 : FLOW_H - 1;
+    if (x0 >= FLOW_W) { x0 = x1 = FLOW_W - 1; tx = 0.0f; }
+    if (y0 >= FLOW_H) { y0 = y1 = FLOW_H - 1; ty = 0.0f; }
+    float d00 = w->water_depth[(size_t)y0 * FLOW_W + (size_t)x0];
+    float d10 = w->water_depth[(size_t)y0 * FLOW_W + (size_t)x1];
+    float d01 = w->water_depth[(size_t)y1 * FLOW_W + (size_t)x0];
+    float d11 = w->water_depth[(size_t)y1 * FLOW_W + (size_t)x1];
+    if (out_depth) {
+        *out_depth = (d00 * (1.0f - tx) + d10 * tx) * (1.0f - ty) +
+                     (d01 * (1.0f - tx) + d11 * tx) * ty;
+    }
+    if (out_gx || out_gy) {
+        float inv_c = 1.0f / FLOW_CELL;
+        if (out_gx) *out_gx = ((d10 - d00) * (1.0f - ty) + (d11 - d01) * ty) * inv_c;
+        if (out_gy) *out_gy = ((d01 - d00) * (1.0f - tx) + (d11 - d10) * tx) * inv_c;
+    }
+}
+
+float world_water_depth_at(const World *w, float x, float y) {
+    float d = 0.0f;
+    sample_water_grad(w, x, y, &d, NULL, NULL);
+    return d;
+}
+
+static void rebuild_tree_grid(World *w) {
+    for (int i = 0; i < TREE_GRID_N; ++i) w->tree_grid_head[i] = -1;
+    float cw = (float)WIN_WIDTH  / (float)TREE_GRID_W;
+    float ch = (float)WIN_HEIGHT / (float)TREE_GRID_H;
+    for (int i = 0; i < w->tree_count; ++i) {
+        int gx = (int)floorf(w->trees[i].x / cw);
+        int gy = (int)floorf(w->trees[i].y / ch);
+        if (gx < 0) gx = 0; else if (gx >= TREE_GRID_W) gx = TREE_GRID_W - 1;
+        if (gy < 0) gy = 0; else if (gy >= TREE_GRID_H) gy = TREE_GRID_H - 1;
+        int cell = gy * TREE_GRID_W + gx;
+        w->tree_grid_next[i] = w->tree_grid_head[cell];
+        w->tree_grid_head[cell] = i;
+    }
+}
+
+void world_rebuild_landscape(World *w) {
+    if (!w || !w->ground || !w->terrain_type) return;
+    int any_water = 0;
+    for (int i = 0; i < FLOW_N; ++i) {
+        float wd = w->water_depth ? w->water_depth[i] : 0.0f;
+        if (wd > 0.04f) {
+            any_water = 1;
+            w->terrain_type[i] = (wd >= WATER_DEEP_M) ? TERRAIN_WATER_DEEP : TERRAIN_WATER_SHALLOW;
+        }
+        uint8_t tt = w->terrain_type[i];
+        float c = 1.0f;
+        if (tt == TERRAIN_ROAD || tt == TERRAIN_CASTLE_FLOOR) {
+            c = 0.85f;
+        } else if (tt == TERRAIN_BUSH) {
+            c = 1.65f;
+        } else if (tt == TERRAIN_FOREST) {
+            c = 2.05f;
+        } else if (tt == TERRAIN_WATER_SHALLOW) {
+            float wf = fminf(1.0f, wd / WATER_DEEP_M);
+            c = 2.25f + 2.85f * wf;
+        } else if (tt == TERRAIN_WATER_DEEP) {
+            c = 50.0f;
+        }
+        w->ground[i] = c;
+    }
+    w->has_water = any_water;
+    rebuild_tree_grid(w);
+    w->wall_epoch++;
+    w->cost_epoch++;
+    w->landscape_epoch++;
+}
+
+int world_has_landscape_features(const World *w) {
+    if (!w) return 0;
+    return w->has_water || w->tree_count > 0 || w->bush_count > 0 ||
+           w->castle_wall_count > 0 || w->castle_tower_count > 0;
+}
+
+uint64_t world_landscape_epoch(const World *w) {
+    return w ? w->landscape_epoch : 0;
+}
+
+int world_add_tree(World *w, float x, float y, float trunk_r, float canopy_r, uint8_t kind, uint8_t shade) {
+    if (!w || w->tree_count >= WORLD_MAX_TREES) return -1;
+    if (trunk_r < 2.2f) trunk_r = 2.2f;
+    if (canopy_r < trunk_r * 2.4f) canopy_r = trunk_r * 2.4f;
+    int idx = w->tree_count++;
+    w->trees[idx] = (WorldTree){ x, y, trunk_r, canopy_r, kind, shade };
+    /* Paint TERRAIN_FOREST canopy cells (never overwriting water or roads/castle floor) */
+    if (w->terrain_type) {
+        float cr = canopy_r * 0.92f;
+        int cx0 = (int)floorf((x - cr) / FLOW_CELL);
+        int cx1 = (int)ceilf((x + cr) / FLOW_CELL);
+        int cy0 = (int)floorf((y - cr) / FLOW_CELL);
+        int cy1 = (int)ceilf((y + cr) / FLOW_CELL);
+        if (cx0 < 0) cx0 = 0;
+        if (cy0 < 0) cy0 = 0;
+        if (cx1 >= FLOW_W) cx1 = FLOW_W - 1;
+        if (cy1 >= FLOW_H) cy1 = FLOW_H - 1;
+        for (int cy = cy0; cy <= cy1; ++cy) {
+            float py = ((float)cy + 0.5f) * FLOW_CELL;
+            for (int cx = cx0; cx <= cx1; ++cx) {
+                float px = ((float)cx + 0.5f) * FLOW_CELL;
+                float dx = px - x, dy = py - y;
+                if (dx * dx + dy * dy <= cr * cr) {
+                    size_t ci = (size_t)cy * FLOW_W + (size_t)cx;
+                    if (w->terrain_type[ci] == TERRAIN_OPEN || w->terrain_type[ci] == TERRAIN_BUSH) {
+                        w->terrain_type[ci] = TERRAIN_FOREST;
+                    }
+                }
+            }
+        }
+    }
+    /* Insert into coarse tree grid immediately */
+    float cw = (float)WIN_WIDTH  / (float)TREE_GRID_W;
+    float ch = (float)WIN_HEIGHT / (float)TREE_GRID_H;
+    int gx = (int)floorf(x / cw);
+    int gy = (int)floorf(y / ch);
+    if (gx < 0) gx = 0; else if (gx >= TREE_GRID_W) gx = TREE_GRID_W - 1;
+    if (gy < 0) gy = 0; else if (gy >= TREE_GRID_H) gy = TREE_GRID_H - 1;
+    int cell = gy * TREE_GRID_W + gx;
+    w->tree_grid_next[idx] = w->tree_grid_head[cell];
+    w->tree_grid_head[cell] = idx;
+    w->landscape_epoch++;
+    return idx;
+}
+
+int world_tree_count(const World *w) { return w ? w->tree_count : 0; }
+int world_tree_info(const World *w, int idx, WorldTree *out) {
+    if (!w || !out || idx < 0 || idx >= w->tree_count) return 0;
+    *out = w->trees[idx];
+    return 1;
+}
+
+int world_add_bush(World *w, float x, float y, float radius, float density, uint8_t shade) {
+    if (!w || w->bush_count >= WORLD_MAX_BUSHES) return -1;
+    if (radius < 4.5f) radius = 4.5f;
+    if (density < 0.4f) density = 0.4f;
+    if (density > 1.0f) density = 1.0f;
+    int idx = w->bush_count++;
+    w->bushes[idx] = (WorldBush){ x, y, radius, density, shade };
+    if (w->terrain_type) {
+        int cx0 = (int)floorf((x - radius) / FLOW_CELL);
+        int cx1 = (int)ceilf((x + radius) / FLOW_CELL);
+        int cy0 = (int)floorf((y - radius) / FLOW_CELL);
+        int cy1 = (int)ceilf((y + radius) / FLOW_CELL);
+        if (cx0 < 0) cx0 = 0;
+        if (cy0 < 0) cy0 = 0;
+        if (cx1 >= FLOW_W) cx1 = FLOW_W - 1;
+        if (cy1 >= FLOW_H) cy1 = FLOW_H - 1;
+        for (int cy = cy0; cy <= cy1; ++cy) {
+            float py = ((float)cy + 0.5f) * FLOW_CELL;
+            for (int cx = cx0; cx <= cx1; ++cx) {
+                float px = ((float)cx + 0.5f) * FLOW_CELL;
+                float dx = px - x, dy = py - y;
+                if (dx * dx + dy * dy <= radius * radius) {
+                    size_t ci = (size_t)cy * FLOW_W + (size_t)cx;
+                    if (w->terrain_type[ci] == TERRAIN_OPEN) {
+                        w->terrain_type[ci] = TERRAIN_BUSH;
+                    }
+                }
+            }
+        }
+    }
+    w->landscape_epoch++;
+    return idx;
+}
+
+int world_bush_count(const World *w) { return w ? w->bush_count : 0; }
+int world_bush_info(const World *w, int idx, WorldBush *out) {
+    if (!w || !out || idx < 0 || idx >= w->bush_count) return 0;
+    *out = w->bushes[idx];
+    return 1;
+}
+
+int world_add_castle_wall(World *w, float x0, float y0, float x1, float y1, uint8_t is_keep) {
+    if (!w || w->castle_wall_count >= WORLD_MAX_CASTLE_WALLS) return -1;
+    if (x0 > x1) { float t = x0; x0 = x1; x1 = t; }
+    if (y0 > y1) { float t = y0; y0 = y1; y1 = t; }
+    world_add_wall(w, x0, y0, x1, y0);
+    world_add_wall(w, x1, y0, x1, y1);
+    world_add_wall(w, x1, y1, x0, y1);
+    world_add_wall(w, x0, y1, x0, y0);
+    int idx = w->castle_wall_count++;
+    w->castle_walls[idx] = (WorldCastleWall){ x0, y0, x1, y1, is_keep };
+    w->landscape_epoch++;
+    return idx;
+}
+
+int world_castle_wall_count(const World *w) { return w ? w->castle_wall_count : 0; }
+int world_castle_wall_info(const World *w, int idx, WorldCastleWall *out) {
+    if (!w || !out || idx < 0 || idx >= w->castle_wall_count) return 0;
+    *out = w->castle_walls[idx];
+    return 1;
+}
+
+int world_add_castle_tower(World *w, float x, float y, float radius, float height_m,
+                           uint8_t shape, uint8_t faction) {
+    if (!w || w->castle_tower_count >= WORLD_MAX_CASTLE_TOWERS) return -1;
+    if (radius < 10.0f) radius = 10.0f;
+    int idx = w->castle_tower_count++;
+    w->castle_towers[idx] = (WorldCastleTower){ x, y, radius, height_m, shape, faction };
+    w->wall_epoch++;
+    w->landscape_epoch++;
+    return idx;
+}
+
+int world_castle_tower_count(const World *w) { return w ? w->castle_tower_count : 0; }
+int world_castle_tower_info(const World *w, int idx, WorldCastleTower *out) {
+    if (!w || !out || idx < 0 || idx >= w->castle_tower_count) return 0;
+    *out = w->castle_towers[idx];
+    return 1;
+}
+
+static int point_in_castle_tower(const World *w, float x, float y, float pad_px) {
+    if (!w || w->castle_tower_count <= 0) return 0;
+    for (int i = 0; i < w->castle_tower_count; ++i) {
+        const WorldCastleTower *tw = &w->castle_towers[i];
+        float dx = x - tw->x;
+        float dy = y - tw->y;
+        float r = tw->radius + pad_px;
+        if (tw->shape == 1) {
+            if (fabsf(dx) <= r && fabsf(dy) <= r) return 1;
+        } else {
+            if (dx * dx + dy * dy <= r * r) return 1;
+        }
+    }
+    return 0;
+}
+
+static int castle_towers_los_clear(const World *w, float x0, float y0, float x1, float y1) {
+    if (!w || w->castle_tower_count <= 0) return 1;
+    float vx = x1 - x0;
+    float vy = y1 - y0;
+    float l2 = vx * vx + vy * vy;
+    if (l2 < 1e-4f) return 1;
+    for (int i = 0; i < w->castle_tower_count; ++i) {
+        const WorldCastleTower *tw = &w->castle_towers[i];
+        float t = ((tw->x - x0) * vx + (tw->y - y0) * vy) / l2;
+        if (t < 0.0f) t = 0.0f; else if (t > 1.0f) t = 1.0f;
+        float px = x0 + t * vx - tw->x;
+        float py = y0 + t * vy - tw->y;
+        float r = tw->radius * 0.92f;
+        if (px * px + py * py < r * r) return 0;
+    }
+    return 1;
+}
+
+static int count_forest_cells_on_ray(const World *w, float x0, float y0, float x1, float y1) {
+    if (!w || !w->terrain_type || w->tree_count <= 0) return 0;
+    float dx = x1 - x0;
+    float dy = y1 - y0;
+    float dist = sqrtf(dx * dx + dy * dy);
+    if (dist < FLOW_CELL * 2.0f) return 0;
+    int steps = (int)(dist / FLOW_CELL);
+    if (steps > 80) steps = 80;
+    int fcells = 0;
+    /* Skip first ~1.5 cells near archer so archers standing on forest edge can shoot out cleanly */
+    for (int i = 2; i < steps; ++i) {
+        float t = (float)i / (float)steps;
+        int cx = (int)floorf((x0 + dx * t) / FLOW_CELL);
+        int cy = (int)floorf((y0 + dy * t) / FLOW_CELL);
+        if (cx < 0 || cy < 0 || cx >= FLOW_W || cy >= FLOW_H) continue;
+        if (w->terrain_type[(size_t)cy * FLOW_W + (size_t)cx] == TERRAIN_FOREST) fcells++;
+    }
+    return fcells;
+}
+
+int world_point_impassable(const World *w, float x, float y, float clearance_px) {
+    if (!w) return 0;
+    if (world_point_near_wall(w, x, y, clearance_px)) return 1;
+    if (point_in_castle_tower(w, x, y, clearance_px)) return 1;
+    if (w->has_water) {
+        if (world_water_depth_at(w, x, y) >= WATER_DEEP_M * 0.88f) return 1;
+        if (clearance_px > 4.0f) {
+            static const float ox[4] = {1.0f, -1.0f, 0.0f, 0.0f};
+            static const float oy[4] = {0.0f, 0.0f, 1.0f, -1.0f};
+            for (int k = 0; k < 4; ++k) {
+                if (world_water_depth_at(w, x + ox[k] * clearance_px, y + oy[k] * clearance_px) >= WATER_DEEP_M * 0.92f) {
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+int world_is_connected(World *w, float x0, float y0, float x1, float y1) {
+    if (!w) return 0;
+    FlowField *f = flow_for_goal(w, x1, y1);
+    if (!f || !f->dist) return 0;
+    float dx = 0.0f, dy = 0.0f, dist = 1.0e30f;
+    flow_sample(w, f, x0, y0, &dx, &dy, &dist);
+    return dist < 1.0e18f ? 1 : 0;
+}
+
 static void integrate_agent_evac(World *w, size_t a, float dt) {
     Swarm *s = w->swarm;
     float x0 = s->x[a];
@@ -2652,6 +3071,74 @@ static void integrate_agent_evac(World *w, size_t a, float dt) {
     s->x[a] += s->vx[a] * dt;
     s->y[a] += s->vy[a] * dt;
     wall_block_tunnel(s, a, w->walls, x0, y0);
+
+    /* Deep lake shoreline hard stop: prevent agents from ever stepping or being knocked into deep water */
+    if (w->has_water && w->water_depth) {
+        float d1 = 0.0f, wgx = 0.0f, wgy = 0.0f;
+        sample_water_grad(w, s->x[a], s->y[a], &d1, &wgx, &wgy);
+        if (d1 >= WATER_DEEP_M) {
+            float d0 = world_water_depth_at(w, x0, y0);
+            float gmag = sqrtf(wgx * wgx + wgy * wgy);
+            if (d0 < WATER_DEEP_M) {
+                s->x[a] = x0;
+                s->y[a] = y0;
+            } else if (gmag > 1e-4f) {
+                /* Gently push back toward shallower shore if spawned near edge */
+                s->x[a] -= (wgx / gmag) * 1.5f;
+                s->y[a] -= (wgy / gmag) * 1.5f;
+            }
+            if (gmag > 1e-4f) {
+                float nx = wgx / gmag;
+                float ny = wgy / gmag;
+                float vn = s->vx[a] * nx + s->vy[a] * ny;
+                if (vn > 0.0f) {
+                    s->vx[a] -= vn * nx;
+                    s->vy[a] -= vn * ny;
+                }
+            }
+        }
+    }
+
+    /* Solid castle tower exterior pushout (prevents tunneling into circular/square keeps) */
+    if (w->castle_tower_count > 0) {
+        float ar = s->r[a];
+        for (int ti = 0; ti < w->castle_tower_count; ++ti) {
+            const WorldCastleTower *tw = &w->castle_towers[ti];
+            float dx = s->x[a] - tw->x;
+            float dy = s->y[a] - tw->y;
+            if (tw->shape == 1) {
+                float hr = tw->radius + ar;
+                if (fabsf(dx) < hr && fabsf(dy) < hr) {
+                    float px = hr - fabsf(dx);
+                    float py = hr - fabsf(dy);
+                    if (px < py) {
+                        float sg = dx >= 0.0f ? 1.0f : -1.0f;
+                        s->x[a] = tw->x + sg * hr;
+                        if (s->vx[a] * sg < 0.0f) s->vx[a] = 0.0f;
+                    } else {
+                        float sg = dy >= 0.0f ? 1.0f : -1.0f;
+                        s->y[a] = tw->y + sg * hr;
+                        if (s->vy[a] * sg < 0.0f) s->vy[a] = 0.0f;
+                    }
+                }
+            } else {
+                float min_d = tw->radius + ar;
+                float d2 = dx * dx + dy * dy;
+                if (d2 < min_d * min_d) {
+                    float d = sqrtf(d2);
+                    float nx = (d > 1e-4f) ? (dx / d) : 1.0f;
+                    float ny = (d > 1e-4f) ? (dy / d) : 0.0f;
+                    s->x[a] = tw->x + nx * min_d;
+                    s->y[a] = tw->y + ny * min_d;
+                    float vn = s->vx[a] * nx + s->vy[a] * ny;
+                    if (vn < 0.0f) {
+                        s->vx[a] -= vn * nx;
+                        s->vy[a] -= vn * ny;
+                    }
+                }
+            }
+        }
+    }
 
     /* 2.5D terrain: asymmetric cliff edges + ballistic falling */
     if (w->terrain_enabled && w->height) {
@@ -2731,7 +3218,7 @@ static void integrate_agent_evac(World *w, size_t a, float dt) {
             float hx = w->desx[a];
             float hy = w->desy[a];
             if (hx * hx + hy * hy < 1e-4f && m && m->has_retreat) {
-                hx = (m->retreat_x < 400.0f) ? -1.0f : 1.0f;
+                hx = (m->retreat_x < 0.5f * (float)WIN_WIDTH) ? -1.0f : 1.0f;
                 hy = 0.0f;
             }
             if (hx * hx + hy * hy > 1e-4f) {
@@ -3477,6 +3964,120 @@ static void step_evac_physics(World *w) {
                 float fn_w = repel_walls_helbing(s, a, w->walls, w->contact_k, w->contact_c,
                                                  w->contact_mu, kappa_px, wall_A_px, wall_B_px, dt_sub);
                 if (fn_w > 0.0f) fn_sum += fn_w;
+            }
+            /* Solid tree trunk, castle tower & lake shoreline physical barriers (gather-only, OpenMP-safe) */
+            if (w->tree_count > 0 || w->castle_tower_count > 0 || (w->has_water && w->water_depth)) {
+                float axp = s->x[a], ayp = s->y[a];
+                float avx = s->vx[a], avy = s->vy[a];
+                float ar = s->r[a];
+                float am1 = s->mass[a] > 1.0f ? s->mass[a] : 80.0f;
+                /* Solid tree trunk physical repulsion (O(1) via 40x25 coarse grid, gather-only) */
+                if (w->tree_count > 0) {
+                float tcw = (float)WIN_WIDTH  / (float)TREE_GRID_W;
+                float tch = (float)WIN_HEIGHT / (float)TREE_GRID_H;
+                int tgx = (int)floorf(axp / tcw);
+                int tgy = (int)floorf(ayp / tch);
+                if (tgx < 0) tgx = 0; else if (tgx >= TREE_GRID_W) tgx = TREE_GRID_W - 1;
+                if (tgy < 0) tgy = 0; else if (tgy >= TREE_GRID_H) tgy = TREE_GRID_H - 1;
+                int tx0 = tgx > 0 ? tgx - 1 : 0;
+                int tx1 = tgx + 1 < TREE_GRID_W ? tgx + 1 : TREE_GRID_W - 1;
+                int ty0 = tgy > 0 ? tgy - 1 : 0;
+                int ty1 = tgy + 1 < TREE_GRID_H ? tgy + 1 : TREE_GRID_H - 1;
+                float inv_m = (am1 > 1.0f) ? (1.0f / am1) : (1.0f / 80.0f);
+                for (int gy = ty0; gy <= ty1; ++gy) {
+                    int row = gy * TREE_GRID_W;
+                    for (int gx = tx0; gx <= tx1; ++gx) {
+                        for (int ti = w->tree_grid_head[row + gx]; ti >= 0; ti = w->tree_grid_next[ti]) {
+                            const WorldTree *tr = &w->trees[ti];
+                            float dx = axp - tr->x;
+                            float dy = ayp - tr->y;
+                            float rsum = ar + tr->trunk_r;
+                            float rsoft = rsum + 0.35f * S;
+                            float d2 = dx * dx + dy * dy;
+                            if (d2 >= rsoft * rsoft) continue;
+                            float d = sqrtf(d2);
+                            float nx = (d > 1e-4f) ? (dx / d) : 1.0f;
+                            float ny = (d > 1e-4f) ? (dy / d) : 0.0f;
+                            /* Soft avoidance buffer + stiff elastic trunk contact */
+                            float f_soc = 220.0f * S * expf((rsum - d) / fmaxf(0.5f, 0.14f * S));
+                            float fn_t = f_soc;
+                            if (d < rsum) {
+                                float pen = rsum - d;
+                                float vn = avx * nx + avy * ny;
+                                float f_el = w->contact_k * pen - w->contact_c * vn;
+                                if (f_el > 0.0f) fn_t += f_el;
+                                /* Tangential sliding deflection so cavalry/infantry flow around trunks */
+                                float tx_v = -ny, ty_v = nx;
+                                float vt = avx * tx_v + avy * ty_v;
+                                float ft = -fminf(fabsf(vt) * 240.0f, w->contact_mu * 0.65f * fmaxf(0.0f, f_el)) *
+                                           (vt >= 0.0f ? 1.0f : -1.0f);
+                                s->ax[a] += tx_v * ft * inv_m;
+                                s->ay[a] += ty_v * ft * inv_m;
+                            }
+                            s->ax[a] += nx * fn_t * inv_m;
+                            s->ay[a] += ny * fn_t * inv_m;
+                            if (d < rsum) fn_sum += fn_t;
+                        }
+                    }
+                }
+            }
+            /* Solid castle tower repulsion (round or square stone towers) */
+            if (w->castle_tower_count > 0) {
+                float inv_m = (am1 > 1.0f) ? (1.0f / am1) : (1.0f / 80.0f);
+                for (int ti = 0; ti < w->castle_tower_count; ++ti) {
+                    const WorldCastleTower *tw = &w->castle_towers[ti];
+                    float dx = axp - tw->x;
+                    float dy = ayp - tw->y;
+                    float nx = 0.0f, ny = 0.0f, pen = -1e6f;
+                    if (tw->shape == 1) {
+                        float cx_cl = fmaxf(-tw->radius, fminf(tw->radius, dx));
+                        float cy_cl = fmaxf(-tw->radius, fminf(tw->radius, dy));
+                        float ex = dx - cx_cl, ey = dy - cy_cl;
+                        float d = sqrtf(ex * ex + ey * ey);
+                        if (d > 1e-4f) {
+                            nx = ex / d; ny = ey / d;
+                            pen = ar - d;
+                        } else {
+                            float px = tw->radius - fabsf(dx);
+                            float py = tw->radius - fabsf(dy);
+                            if (px < py) { nx = dx >= 0.0f ? 1.0f : -1.0f; pen = ar + px; }
+                            else         { ny = dy >= 0.0f ? 1.0f : -1.0f; pen = ar + py; }
+                        }
+                    } else {
+                        float d = sqrtf(dx * dx + dy * dy);
+                        nx = (d > 1e-4f) ? (dx / d) : 1.0f;
+                        ny = (d > 1e-4f) ? (dy / d) : 0.0f;
+                        pen = (tw->radius + ar) - d;
+                    }
+                    if (pen > -0.45f * S) {
+                        float fn_tw = 300.0f * S * expf(pen / fmaxf(0.5f, 0.14f * S));
+                        if (pen > 0.0f) {
+                            float vn = avx * nx + avy * ny;
+                            float f_el = w->contact_k * pen - w->contact_c * vn;
+                            if (f_el > 0.0f) fn_tw += f_el;
+                        }
+                        s->ax[a] += nx * fn_tw * inv_m;
+                        s->ay[a] += ny * fn_tw * inv_m;
+                        if (pen > 0.0f) fn_sum += fn_tw;
+                    }
+                }
+            }
+            /* Deep lake shoreline hydrostatic barrier (smoothly turns troops along lake shores) */
+            if (w->has_water && w->water_depth) {
+                float wd = 0.0f, wgx = 0.0f, wgy = 0.0f;
+                sample_water_grad(w, axp, ayp, &wd, &wgx, &wgy);
+                if (wd > WATER_DEEP_M * 0.65f) {
+                    float gmag = sqrtf(wgx * wgx + wgy * wgy);
+                    if (gmag > 1e-4f) {
+                        float nx = -wgx / gmag; /* toward shallower bank */
+                        float ny = -wgy / gmag;
+                        float pen = (wd - WATER_DEEP_M * 0.65f) / (WATER_DEEP_M * 0.35f);
+                        float push = (14.0f + 45.0f * pen * pen) * S;
+                        s->ax[a] += nx * push;
+                        s->ay[a] += ny * push;
+                    }
+                }
+            }
             }
             if (fn_sum > 0.0f && w->pressure) {
                 w->pressure[a] += (fn_sum / S) / (float)substeps;
@@ -5287,10 +5888,11 @@ static int seg_hits_aabb(float x0, float y0, float x1, float y1,
     return t0 <= t1;
 }
 
-static int formation_obb_hits_wall(const Walls *walls, Vec2 anchor, float facing_rad,
-                                   float lat_min, float lat_max, float dep_min, float dep_max,
-                                   float wall_pad_px) {
-    if (!walls || walls->count == 0) return 0;
+static int formation_obb_hits_obstacle(const World *w, Vec2 anchor, float facing_rad,
+                                       float lat_min, float lat_max, float dep_min, float dep_max,
+                                       float wall_pad_px) {
+    if (!w) return 0;
+    const Walls *walls = w->walls;
     float fx = cosf(facing_rad);
     float fy = sinf(facing_rad);
     float rx = -fy;
@@ -5299,37 +5901,67 @@ static int formation_obb_hits_wall(const Walls *walls, Vec2 anchor, float facing
     float umax = lat_max + wall_pad_px;
     float vmin = dep_min - wall_pad_px;
     float vmax = dep_max + wall_pad_px;
-    for (size_t i = 0; i < walls->count; ++i) {
-        float ax1 = walls->x1[i] - anchor.x;
-        float ay1 = walls->y1[i] - anchor.y;
-        float ax2 = walls->x2[i] - anchor.x;
-        float ay2 = walls->y2[i] - anchor.y;
-        float u1 = ax1 * rx + ay1 * ry;
-        float v1 = ax1 * fx + ay1 * fy;
-        float u2 = ax2 * rx + ay2 * ry;
-        float v2 = ax2 * fx + ay2 * fy;
-        if (seg_hits_aabb(u1, v1, u2, v2, umin, umax, vmin, vmax)) return 1;
+    if (walls && walls->count > 0) {
+        for (size_t i = 0; i < walls->count; ++i) {
+            float ax1 = walls->x1[i] - anchor.x;
+            float ay1 = walls->y1[i] - anchor.y;
+            float ax2 = walls->x2[i] - anchor.x;
+            float ay2 = walls->y2[i] - anchor.y;
+            float u1 = ax1 * rx + ay1 * ry;
+            float v1 = ax1 * fx + ay1 * fy;
+            float u2 = ax2 * rx + ay2 * ry;
+            float v2 = ax2 * fx + ay2 * fy;
+            if (seg_hits_aabb(u1, v1, u2, v2, umin, umax, vmin, vmax)) return 1;
+        }
+    }
+    if (w->castle_tower_count > 0) {
+        for (int ti = 0; ti < w->castle_tower_count; ++ti) {
+            const WorldCastleTower *tw = &w->castle_towers[ti];
+            float dx = tw->x - anchor.x;
+            float dy = tw->y - anchor.y;
+            float u = dx * rx + dy * ry;
+            float v = dx * fx + dy * fy;
+            float r = tw->radius + wall_pad_px * 0.5f;
+            float cu = fmaxf(umin, fminf(umax, u));
+            float cv = fmaxf(vmin, fminf(vmax, v));
+            float du = u - cu, dv = v - cv;
+            if (du * du + dv * dv < r * r) return 1;
+        }
+    }
+    if (w->has_water && w->water_depth) {
+        /* Sample a 3x3 grid across the formation OBB for deep water */
+        for (int iu = 0; iu <= 2; ++iu) {
+            float u = lat_min + (lat_max - lat_min) * (0.5f * (float)iu);
+            for (int iv = 0; iv <= 2; ++iv) {
+                float v = dep_min + (dep_max - dep_min) * (0.5f * (float)iv);
+                float px = anchor.x + rx * u + fx * v;
+                float py = anchor.y + ry * u + fy * v;
+                if (world_water_depth_at(w, px, py) >= WATER_DEEP_M * 0.85f) return 1;
+            }
+        }
     }
     return 0;
 }
 
-static Vec2 find_wall_clear_anchor(const Walls *walls, Vec2 anchor, float facing_rad,
+static Vec2 find_wall_clear_anchor(const World *w, Vec2 anchor, float facing_rad,
                                    float lat_min, float lat_max, float dep_min, float dep_max,
                                    float x_lo, float x_hi, float y_lo, float y_hi,
                                    float wall_pad_px, float min_pad_px) {
-    if (!walls || walls->count == 0) return anchor;
-    if (!formation_obb_hits_wall(walls, anchor, facing_rad, lat_min, lat_max, dep_min, dep_max, wall_pad_px)) {
+    if (!w) return anchor;
+    int any_obs = (w->walls && w->walls->count > 0) || w->castle_tower_count > 0 || w->has_water;
+    if (!any_obs) return anchor;
+    if (!formation_obb_hits_obstacle(w, anchor, facing_rad, lat_min, lat_max, dep_min, dep_max, wall_pad_px)) {
         return anchor;
     }
     float pads[2] = {wall_pad_px, min_pad_px};
-    const float radii[10] = {8.0f, 16.0f, 24.0f, 36.0f, 48.0f, 64.0f, 84.0f, 110.0f, 140.0f, 180.0f};
+    const float radii[12] = {8.0f, 16.0f, 24.0f, 36.0f, 48.0f, 64.0f, 84.0f, 110.0f, 140.0f, 180.0f, 230.0f, 290.0f};
     for (int pi = 0; pi < 2; ++pi) {
         float pad = pads[pi];
         int found = 0;
         Vec2 best = anchor;
         float best_d2 = 1.0e30f;
         /* Concentric ring search around clamped anchor */
-        for (int ri = 0; ri < 10 && !found; ++ri) {
+        for (int ri = 0; ri < 12 && !found; ++ri) {
             float rad = radii[ri];
             for (int ai = 0; ai < 16; ++ai) {
                 float ang = (float)ai * (6.2831853f / 16.0f);
@@ -5340,7 +5972,7 @@ static Vec2 find_wall_clear_anchor(const Walls *walls, Vec2 anchor, float facing
                 if (cy < y_lo) cy = y_lo;
                 if (cy > y_hi) cy = y_hi;
                 Vec2 cand = vec2(cx, cy);
-                if (!formation_obb_hits_wall(walls, cand, facing_rad, lat_min, lat_max, dep_min, dep_max, pad)) {
+                if (!formation_obb_hits_obstacle(w, cand, facing_rad, lat_min, lat_max, dep_min, dep_max, pad)) {
                     float d2 = (cx - anchor.x) * (cx - anchor.x) + (cy - anchor.y) * (cy - anchor.y);
                     if (d2 < best_d2) {
                         best_d2 = d2;
@@ -5352,14 +5984,14 @@ static Vec2 find_wall_clear_anchor(const Walls *walls, Vec2 anchor, float facing
         }
         /* Coarse fallback grid across valid anchor box */
         if (!found) {
-            for (int gy = 0; gy <= 8; ++gy) {
-                float ty = (float)gy / 8.0f;
+            for (int gy = 0; gy <= 10; ++gy) {
+                float ty = (float)gy / 10.0f;
                 float cy = y_lo + (y_hi - y_lo) * ty;
-                for (int gx = 0; gx <= 8; ++gx) {
-                    float tx = (float)gx / 8.0f;
+                for (int gx = 0; gx <= 10; ++gx) {
+                    float tx = (float)gx / 10.0f;
                     float cx = x_lo + (x_hi - x_lo) * tx;
                     Vec2 cand = vec2(cx, cy);
-                    if (!formation_obb_hits_wall(walls, cand, facing_rad, lat_min, lat_max, dep_min, dep_max, pad)) {
+                    if (!formation_obb_hits_obstacle(w, cand, facing_rad, lat_min, lat_max, dep_min, dep_max, pad)) {
                         float d2 = (cx - anchor.x) * (cx - anchor.x) + (cy - anchor.y) * (cy - anchor.y);
                         if (d2 < best_d2) {
                             best_d2 = d2;
@@ -5413,9 +6045,9 @@ Vec2 world_clamp_formation_anchor(const World *w, MobId id, Vec2 anchor, float f
         if (cy > y_hi) cy = y_hi;
     }
     Vec2 res = vec2(cx, cy);
-    if (w->walls && w->walls->count > 0) {
+    if ((w->walls && w->walls->count > 0) || w->castle_tower_count > 0 || w->has_water) {
         float wpad = fmaxf(max_r + 5.0f, 1.0f * S);
-        res = find_wall_clear_anchor(w->walls, res, facing_rad, lat_min, lat_max, dep_min, dep_max,
+        res = find_wall_clear_anchor(w, res, facing_rad, lat_min, lat_max, dep_min, dep_max,
                                      x_lo, x_hi, y_lo, y_hi, wpad, max_r + 3.0f);
     }
     return res;
@@ -5475,9 +6107,9 @@ Vec2 world_clamp_formation_anchor_rect(const World *w, MobId id, Vec2 anchor, fl
     }
 
     Vec2 res = vec2(cx, cy);
-    if (w->walls && w->walls->count > 0) {
+    if ((w->walls && w->walls->count > 0) || w->castle_tower_count > 0 || w->has_water) {
         float wpad = fmaxf(max_r + 5.0f, (wall_margin_m > 0.0f ? wall_margin_m : 1.2f) * S);
-        res = find_wall_clear_anchor(w->walls, res, facing_rad, lat_min, lat_max, dep_min, dep_max,
+        res = find_wall_clear_anchor(w, res, facing_rad, lat_min, lat_max, dep_min, dep_max,
                                      x_lo, x_hi, y_lo, y_hi, wpad, max_r + 3.0f);
     }
     return res;
@@ -5996,6 +6628,18 @@ static void tick_combat(World *w) {
         float charge_bonus = v_close > 1.2f ? fminf(is_cav ? 32.0f : 12.0f, (v_close - 1.2f) * (is_cav ? 11.0f : 6.0f)) : 0.0f;
         if (atk_in_form && ma->form_shape == FORM_WEDGE) charge_bonus *= 1.45f;
         if (ma && ma->doctrine == DRILL_PUSH) charge_bonus *= 1.25f;
+        if (is_cav && w->terrain_type) {
+            uint8_t atk_surf = world_terrain_type_at(w, s->x[a], s->y[a]);
+            uint8_t def_surf = world_terrain_type_at(w, s->x[b], s->y[b]);
+            if (atk_surf == TERRAIN_FOREST || def_surf == TERRAIN_FOREST) {
+                charge_bonus *= 0.40f; /* dense timber shatters mounted lance charges */
+                morale_shock *= 0.72f;
+            } else if (atk_surf == TERRAIN_WATER_SHALLOW || def_surf == TERRAIN_WATER_SHALLOW ||
+                       atk_surf == TERRAIN_BUSH || def_surf == TERRAIN_BUSH) {
+                charge_bonus *= 0.55f; /* wading water and thickets bog down warhorses */
+                morale_shock *= 0.82f;
+            }
+        }
         charge_bonus *= charge_def_mult;
         if (is_cav && v_close > 1.8f) {
             morale_shock += (charge_def_mult <= 0.25f) ? 0.015f : 0.085f;
@@ -6555,10 +7199,11 @@ static void tick_ranged(World *w) {
 
         float axp = s->x[a];
         float ayp = s->y[a];
-        /* High ground extends effective range (+3.5 m per meter of elevation) */
+        /* High ground extends effective range (+3.0 m per meter of elevation, capped at +12 m -> 40 m max) */
         float min_r_cur = is_archer ? min_r : (3.2f * S);
         float min_r2_cur = min_r_cur * min_r_cur;
-        float max_r_m = (is_archer ? 28.0f : 14.5f) + fmaxf(0.0f, s->z[a] * (is_archer ? 3.5f : 1.5f));
+        float elev_bonus_m = fminf(is_archer ? 12.0f : 4.5f, fmaxf(0.0f, s->z[a] * (is_archer ? 3.0f : 1.5f)));
+        float max_r_m = (is_archer ? 28.0f : 14.5f) + elev_bonus_m;
         float max_r = max_r_m * S;
         float max_r2 = max_r * max_r;
 
@@ -6654,6 +7299,13 @@ static void tick_ranged(World *w) {
                     float dy = w->csr_y[k] - ayp;
                     float d2 = dx * dx + dy * dy;
                     if (d2 < min_r2_cur || d2 > max_r2) continue;
+                    /* Bush & forest ambush concealment: distant archers cannot spot concealed soldiers
+                       unless they are actively fighting/firing or within close spotting range */
+                    if (w->terrain_type && s->atk_anim_t[b] <= 0.0f) {
+                        uint8_t bsurf = world_terrain_type_at(w, w->csr_x[k], w->csr_y[k]);
+                        if (bsurf == TERRAIN_BUSH && d2 > (12.5f * S) * (12.5f * S)) continue;
+                        if (bsurf == TERRAIN_FOREST && d2 > (15.5f * S) * (15.5f * S)) continue;
+                    }
                     /* Autonomous archer fire avoids shooting directly into dense friendly-occupied melee */
                     if (is_archer && !explicit_target &&
                         ranged_nearby_friendlies(w, w->csr_x[k], w->csr_y[k],
@@ -6670,12 +7322,15 @@ static void tick_ranged(World *w) {
         }
         if (target >= s->count) continue;
 
-        /* True 2.5D LOS check: walls and ridge crests block arrows (reverse-slope shelter!) */
+        /* True 2.5D LOS check: walls, castle towers, ridge crests & dense woods block arrows */
         if (has_walls && !walls_los_clear(w->walls, axp, ayp, s->x[target], s->y[target])) continue;
+        if (w->castle_tower_count > 0 && !castle_towers_los_clear(w, axp, ayp, s->x[target], s->y[target])) continue;
         if (w->terrain_enabled && !world_terrain_los_clear(w, axp, ayp, 1.85f,
                                                            s->x[target], s->y[target], 1.65f)) {
             continue;
         }
+        int forest_ray = count_forest_cells_on_ray(w, axp, ayp, s->x[target], s->y[target]);
+        if (forest_ray >= 6) continue; /* deep woodland completely screens long-range volleys */
 
         float dx = s->x[target] - axp;
         float dy = s->y[target] - ayp;
@@ -6726,7 +7381,7 @@ static void tick_ranged(World *w) {
             at->faction = s->faction[a];
         }
 
-        /* Hit chance scales with range, high-ground plunging fire, formation density & target size */
+        /* Hit chance scales with range, high-ground plunging fire, formation density & foliage cover */
         Mob *mb = (target < w->map_cap) ? mob_ptr(w, w->agent_mob[target]) : NULL;
         int t_in_form = (mb && mb->mode == MODE_FORMATION && s->state[target] == AGENT_ACTIVE);
         int t_shape = t_in_form ? mb->form_shape : -1;
@@ -6737,6 +7392,14 @@ static void tick_ranged(World *w) {
         else if (t_shape == FORM_LINE || t_shape == FORM_WEDGE) hit_p *= 1.25f; /* packed ranks */
         else if (t_shape == FORM_SKIRMISH) hit_p *= 0.45f; /* loose staggered screen evades volleys */
         if (s->unit_type[target] == UNIT_CAVALRY) hit_p *= 1.25f; /* horse + rider is a large target */
+        if (w->terrain_type) {
+            uint8_t tsurf = world_terrain_type_at(w, s->x[target], s->y[target]);
+            if (tsurf == TERRAIN_FOREST) hit_p *= 0.56f;      /* overhead boughs intercept arrows */
+            else if (tsurf == TERRAIN_BUSH) hit_p *= 0.68f;   /* brush thickets deflect/conceal */
+            if (forest_ray > 0) {
+                for (int fi = 0; fi < forest_ray; ++fi) hit_p *= 0.88f;
+            }
+        }
         if (hit_p > 0.88f) hit_p = 0.88f;
         if (world_randf(w) > hit_p) continue;
 
@@ -7235,10 +7898,12 @@ void world_deploy_zone(const World *w, uint8_t faction, Region *out) {
     float margin_x = 48.0f;
     float margin_y = 56.0f;
     float h = (float)WIN_HEIGHT - 2.0f * margin_y;
+    float west_hi = 0.31f * (float)WIN_WIDTH;
+    float east_lo = 0.69f * (float)WIN_WIDTH;
     if (faction == 1) {
-        *out = region_rect(margin_x, margin_y, 360.0f - margin_x, h);
+        *out = region_rect(margin_x, margin_y, west_hi - margin_x, h);
     } else if (faction == 2) {
-        *out = region_rect(440.0f, margin_y, ((float)WIN_WIDTH - margin_x) - 440.0f, h);
+        *out = region_rect(east_lo, margin_y, ((float)WIN_WIDTH - margin_x) - east_lo, h);
     } else {
         *out = region_rect(margin_x, margin_y, (float)WIN_WIDTH - 2.0f * margin_x, h);
     }
@@ -7904,6 +8569,24 @@ void world_step(World *w) {
             if (tobler > 1.15f) tobler = 1.15f;
             float cos_t = 1.0f / sqrtf(1.0f + g2);
             speed *= tobler * cos_t;
+        }
+        if (w->terrain_type) {
+            uint8_t surf = world_terrain_type_at(w, s->x[a], s->y[a]);
+            int is_cav = (s->unit_type[a] == UNIT_CAVALRY);
+            if (surf == TERRAIN_WATER_SHALLOW || surf == TERRAIN_WATER_DEEP) {
+                float wd = world_water_depth_at(w, s->x[a], s->y[a]);
+                float wf = fminf(1.0f, wd / WATER_DEEP_M);
+                speed *= is_cav ? (0.68f - 0.34f * wf) : (0.82f - 0.40f * wf);
+                if (w->combat_enabled && speed > 1.0f) {
+                    s->stamina[a] = fmaxf(0.15f, s->stamina[a] - 0.015f * wf * PHYSICS_DT);
+                }
+            } else if (surf == TERRAIN_FOREST) {
+                speed *= is_cav ? 0.50f : 0.78f;
+            } else if (surf == TERRAIN_BUSH) {
+                speed *= is_cav ? 0.60f : 0.68f;
+            } else if (surf == TERRAIN_ROAD || surf == TERRAIN_CASTLE_FLOOR) {
+                speed *= 1.06f;
+            }
         }
         if (w->combat_enabled && w->corpse_density) {
             /* O(1) corpse-density movement slowdown (never re-inserts dead into CSR grid) */

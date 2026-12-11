@@ -12,21 +12,25 @@ This project was created by Tsz-Fung Kok (@koktszfung) together with AI. The ori
 
 Swarm is a deterministic 2D/2.5D metric crowd and ancient/medieval combined-arms war simulator written in C17, SDL2, and OpenMP.
 
-- **Design Philosophy:** *Player = Grand Strategy; Soldiers = Micro-Doctrine.* The player designs command posture, deploys formations, selects unit doctrines, and issues simultaneous turn-based (**WEGO**) orders while soldiers execute local drill automatically through emergent physics (Helbing contacts, stamina, morale contagion, 2.5D slopes, and 2.5D line-of-sight).
-- **Engine:** Agents live in a Structure of Arrays (`swarm.c`). The unified physics engine (`mob.c`) runs metric Helbing social-force and stiff contact physics over a cache-packed flat CSR spatial grid, 2-tier slow/fast force splitting, Clash-Zone Substep LOD, and bit-for-bit deterministic gather-only OpenMP parallelism.
-- **Rendering:** Interactive SDL2 rendering (`render.c`) and headless PPM/video capture (`frames.c`) share a single canonical world renderer (`scene_draw.c`) and geometric general portrait renderer (`portrait_draw.c`).
+- **Design Philosophy:** *Player = Grand Strategy; Soldiers = Micro-Doctrine.* The player designs command posture, deploys formations, selects unit doctrines, and issues simultaneous turn-based (**WEGO**) orders while soldiers execute local drill automatically through emergent physics (Helbing contacts, stamina, morale contagion, 2.5D slopes, terrain cover/drag, and 2.5D line-of-sight).
+- **Engine:** Agents live in a Structure of Arrays (`swarm.c`) across a grand `1600×1000` (`168 m × 105 m`) battlefield. The unified physics engine (`mob.c`) runs metric Helbing social-force and stiff contact physics over a cache-packed flat CSR spatial grid, 2-tier slow/fast force splitting, Clash-Zone Substep LOD, landscape physics (lakes, fords, woods, bushes, castles, towers), and bit-for-bit deterministic gather-only OpenMP parallelism.
+- **Rendering:** Interactive SDL2 rendering (`render.c`) and headless PPM/video capture (`frames.c`) share a single canonical world renderer (`scene_draw.c`) and geometric general portrait renderer (`portrait_draw.c`), baking golden-hour terrain, lakes, roads, crenellated castles, bushes, and translucent 2.5D tree canopies.
 
 ## Screenshots
+
+| Citadel of Highwatch (`war_castle_siege` — Castle Siege) | Procedural Random Map (`war_random` — Watchtower Defile) |
+| --- | --- |
+| ![Castle Siege](docs/war_castle_siege.png) | ![Random Map](docs/war_random.png) |
+
+| Shukai Grand Plains (`war_shukai` — Combined Arms) | Active Clash Close-Up (Silhouettes, Shields & Badges) |
+| --- | --- |
+| ![Shukai Plains](docs/war_shukai.png) | ![Combat Close-Up](docs/combat_closeup.png) |
 
 | Ridge Assault (`war_ridge_assault` — Uphill Siege) | Gorge Choke Pass (`war_choke_pass` — Narrow Defile) |
 | --- | --- |
 | ![Ridge Assault](docs/war_ridge_assault.png) | ![Gorge Choke Pass](docs/war_choke_pass.png) |
 
-| Shukai Plains (`war_shukai` — Combined Arms) | Active Clash Close-Up (Silhouettes, Shields & Badges) |
-| --- | --- |
-| ![Shukai Plains](docs/war_shukai.png) | ![Combat Close-Up](docs/combat_closeup.png) |
-
-*Snapshots show unobstructed `WEGO_RESOLVE` combat, repelled NATO unit banners, distinct infantry/cavalry/archer silhouettes with combat action cues, and reactive geometric general portraits (`STRATEGIST` vs. `WARLORD` across `NEUTRAL`, `TRIUMPH`, and `ALARMED` states).*
+*Snapshots show unobstructed `WEGO_RESOLVE` combat, grand `168 m × 105 m` landscapes (castles, watchtowers, lakes, woods, bushes, feathered roads), repelled NATO unit banners, distinct infantry/cavalry/archer silhouettes with combat action cues, and reactive geometric general portraits (`STRATEGIST` vs. `WARLORD` across `NEUTRAL`, `TRIUMPH`, and `ALARMED` states).*
 
 ---
 
@@ -55,12 +59,14 @@ Zero third-party C source dependencies beyond SDL2, SDL2_ttf, and `libm`. On Win
 
 ## Scenarios
 
-Four combined-arms battlefields are selectable via `--scenario NAME` or hotkeys `F5`–`F8` (total soldier count overridable via `SWARM_N`, minimum `400`):
+Six grand `1600×1000` (`168 m × 105 m`) combined-arms battlefields are selectable via `--scenario NAME`, `--random-map`, or hotkeys `F5`–`F10` (total soldier count overridable via `SWARM_N`, minimum `400`). All scenarios separate opposing deployment zones by `>= 58 m` so archers must maneuver before engaging instead of sniping on tick 0:
 
-- **`war_shukai` (`F5`, default `2,200` soldiers):** Symmetric Shukai Plains combined arms — elastic center shield walls, 2.5D hilltop archers with parabolic ballistic volleys, heavy cavalry wings, reactive Reserve Generals, and Kings with Royal Guard Rings on both sides.
-- **`war_ridge_assault` (`F6`, `2,100` soldiers):** Asymmetric uphill siege — Blue Attacker (`1.4×`) assaults an elevated eastern ridge held by an entrenched Red Defender (`0.7×`); timeout favors Defender.
-- **`war_choke_pass` (`F7`, `2,000` soldiers):** Asymmetric gorge defile — impassable canyon walls create a narrow central pass and northern flank trail; Red braces the choke with high-ground archers; timeout favors Defender.
-- **`war_hammer_anvil` (`F8`, `2,000` soldiers):** Asymmetric mobile shock vs. heavy infantry — Blue fields dual heavy cavalry wings and a pinning screen against Red's dense infantry anvil and anti-cavalry square.
+- **`war_shukai` (`F5`, default `2,200` soldiers):** Symmetric Shukai Grand Plains combined arms — twin archer plateaus, northern mirror lake with ford, flanking oak/autumn woods, ambush thickets, central dirt road, elastic shield walls, heavy cavalry wings, Reserve Generals, and Kings with Royal Guard Rings.
+- **`war_ridge_assault` (`F6`, `2,100` soldiers):** Asymmetric uphill siege — Blue Attacker (`1.4×`) assaults an elevated eastern ridge crowned with stone watchtowers and flanked by timberlands and southern shallows held by an entrenched Red Defender (`0.7×`); timeout favors Defender.
+- **`war_choke_pass` (`F7`, `2,000` soldiers):** Asymmetric gorge defile — impassable canyon monoliths create a narrow central pass and northern flank trail with flanking ponds, woodland groves, and high-ground Red archers; timeout favors Defender.
+- **`war_hammer_anvil` (`F8`, `2,000` soldiers):** Asymmetric mobile shock vs. heavy infantry — Blue fields dual heavy cavalry wings and a pinning screen across open meadows, brush cover, and flanking copses against Red's dense infantry anvil and anti-cavalry square.
+- **`war_castle_siege` (`F9`, `2,200` soldiers):** *Citadel of Highwatch* — asymmetric fortress assault against crenellated stone curtain walls, 6 round towers, 2 inner square keep towers, a central gatehouse, a northern wall breach, elevated barbican archer terraces, a southern moat lake, siege road, and flanking woods; timeout favors Defender.
+- **`war_random` / `--random-map` (`F10`, `2,200` soldiers):** Deterministic seeded procedural battlefield generator featuring 5 archetypes (*Lakeside Fortress*, *Twin Lakes & Fords*, *Highland Timberlands*, *Watchtower Defile*, *Emerald River Valley*) with automatic BFS connectivity verification (`world_is_connected`) that carves a dry ford/causeway if obstacles ever divide the map. Pressing `F10` rolls a fresh seed on the fly.
 
 *(Note: Underlying crowd evacuation subsystems—smoke/fire diffusion, multi-exit dynamic routing, social groups, pre-evacuation social proof, and crush incapacitation—remain intact in `mob.c` even though legacy single-purpose `evac_*` scenarios were removed from `scenario.c`.)*
 
@@ -73,15 +79,21 @@ Environment overrides: `SWARM_SECONDS` quits after a wall-clock duration, `SWARM
 Physics steps use a fixed `dt` of `0.01 s`. The PRNG (`xorshift32` in `common.h`) is seeded and OpenMP loops are gather-only, so the same seed repeats bit-for-bit across `OMP_NUM_THREADS=1` and multi-threaded runs.
 
 ```sh
+# Launch Castle Siege or a seeded/fresh procedural random map interactively
+./main --scenario war_castle_siege --wego
+./main --random-map --wego                     # rolls a fresh random seed
+./main --random-map --seed 42 --wego           # deterministic replayable random map
+
 # Headless WEGO simulation + CSV + PPM frames
 ./main --headless --wego --scenario war_shukai --seed 1 --steps 2600 --csv shukai.csv --frames /tmp/frames --stride 10
 
 # Interactive AI-vs-AI WEGO spectator with preset or evolved genomes
-./main --scenario war_ridge_assault --ai-vs-ai --blue-general champion --red-general defensive
+./main --scenario war_castle_siege --ai-vs-ai --blue-general champion --red-general defensive
 ./main --scenario war_shukai --ai-vs-ai --blue-genome data/champion.h --red-general aggressive
 
 # Single 1280x800 HUD snapshot (supports --wego and --steps for mid-battle capture)
-./main --shot war_ridge_assault --wego --seed 1 --steps 7200 --out ridge_t18.ppm
+./main --shot war_castle_siege --wego --seed 1 --steps 7200 --out castle_siege.ppm
+./main --shot war_random --seed 5 --out random_map.ppm
 
 # 18 s 1080x1920 H.264 video capture (requires ffmpeg)
 ./main --record war_shukai --seed 1 --out shukai.mp4
@@ -98,26 +110,30 @@ Physics steps use a fixed `dt` of `0.01 s`. The PRNG (`xorshift32` in `common.h`
 
 | Module | Responsibility |
 | --- | --- |
-| `common.h` | Shared constants, `xorshift32` PRNG, window/physics parameters |
+| `common.h` | Shared constants (`1600×1000` world / `1280×800` default viewport), `xorshift32` PRNG, physics parameters |
 | `swarm.h` / `swarm.c` | Structure-of-Arrays (SoA) agent storage (metric mass, kinematics, states, combat, morale, stamina, formations, visual-only animation state) |
 | `walls.h` / `walls.c` | Segment wall storage, CSR wall spatial grid, swept anti-tunneling (`wall_block_tunnel`), and 2D LOS raycasting (`walls_los_clear`) |
-| `mob.h` / `mob.c` | Unified metric Helbing + CSR spatial grid + OpenMP engine, anisotropic 2.5D Dijkstra flow fields, smoke/fire grid, corpse-density grid, combined-arms combat, dynamic split/merge, morale cohesion & on-map rallying, command hierarchies, tactical AI, WEGO orders |
-| `ai_general.h` / `ai_general.c` | Utility-scored & GA-evolvable AI General (`GeneralGenome` with 28 knobs; `GEN_TACTICIAN`, `GEN_AGGRESSIVE`, `GEN_DEFENSIVE`, `GEN_CHAMPION`) for pre-battle deployment, hierarchy construction, and blind WEGO planning |
-| `scenario.h` / `scenario.c` | `war_shukai`, `war_ridge_assault`, `war_choke_pass`, and `war_hammer_anvil` setups, deployment rects, timeout rules, metrics, HUD state, and CSV/CLI reporting |
-| `scene_draw.h` / `scene_draw.c` | Canonical `DrawOps` world renderer and cached golden-hour 2.5D diorama terrain + 3D extruded canyon wall baker |
+| `mob.h` / `mob.c` | Unified metric Helbing + CSR spatial grid + OpenMP engine, anisotropic 2.5D Dijkstra flow fields, landscape physics (water depth, tree spatial grid, bush cover, castle walls/towers, BFS connectivity), smoke/fire & corpse-density grids, combined-arms combat, dynamic split/merge, morale cohesion & rallying, command hierarchies, tactical AI, WEGO orders |
+| `ai_general.h` / `ai_general.c` | Utility-scored & GA-evolvable AI General (`GeneralGenome` with 28 knobs; `GEN_TACTICIAN`, `GEN_AGGRESSIVE`, `GEN_DEFENSIVE`, `GEN_CHAMPION`) for pre-battle deployment, hierarchy construction, obstacle/lake-aware choke routing, and blind WEGO planning |
+| `scenario.h` / `scenario.c` | `war_shukai`, `war_ridge_assault`, `war_choke_pass`, `war_hammer_anvil`, `war_castle_siege`, and 5-archetype procedural `war_random` setups, deployment rects, timeout rules, metrics, HUD state, and CSV/CLI reporting |
+| `scene_draw.h` / `scene_draw.c` | Canonical `DrawOps` world renderer and cached golden-hour 2.5D diorama terrain baker (lakes, feathered roads, flagstone courtyards, crenellated stone castle walls, canyon bastions, bushes, cast shadows, 3D towers, translucent 2.5D tree canopies) |
 | `portrait_draw.h` / `portrait_draw.c` | Chiaroscuro sculpted general portraits (`STRATEGIST`, `WARLORD`, `BASTION`) with live battlefield mood evaluation (`NEUTRAL`, `TRIUMPH`, `ALARMED`) |
 | `vfx.h` / `vfx.c` | Visual-only real-time particle & decal engine (hoof/march dust, additive steel clash sparks, slash crescents, shield-block flares, battle scars, golden-hour motes, subtle impact shake) |
-| `render.h` / `render.c` | Single-atlas batched SDL2 `StudioRenderer` (procedural `1024x512` miniature & VFX atlas rendered via `SDL_RenderGeometry`), cached portrait textures, smooth damped camera, studio UI primitives |
+| `render.h` / `render.c` | Single-atlas batched SDL2 `StudioRenderer` (procedural `1024x640` miniature, tree, tower & VFX atlas rendered via `SDL_RenderGeometry`), cached portrait textures, smooth damped camera, studio UI primitives |
 | `frames.c` | Headless software rasterizer + obsidian-gold PPM/video frame composer backed by `scene_draw_world` and `portrait_draw_general` |
-| `main.c` | CLI (`--headless`, `--shot`, `--record`, `--bench`, `--wego`, `--ai-vs-ai`, `--*-general`, `--*-genome`) and interactive SDL2 loop |
+| `main.c` | CLI (`--headless`, `--random-map`, `--shot`, `--record`, `--bench`, `--wego`, `--ai-vs-ai`, `--*-general`, `--*-genome`) and interactive SDL2 loop |
 | `tools/bench_balance.c` | Headless deterministic pacing, doctrine/formation round-robin, intended-counter, and AI General benchmark suite |
 | `tools/train_general.c` | Headless OpenMP battle-parallel Genetic Algorithm trainer for `GeneralGenome` with Hall-of-Fame evaluation |
-| `tools/test_formations.c` | Unit and integration test suite for formations, doctrines, hierarchies, WEGO, King surrender, scenarios, and split/merge |
+| `tools/test_formations.c` | Unit and integration test suite for formations, doctrines, hierarchies, WEGO, King surrender, scenarios, split/merge, and grand landscape physics |
 
-### Physics, 2.5D Terrain & Performance
+### Physics, 2.5D Terrain & Grand Landscapes
 
-- **CPU Engine (`mob.c`):** Flat counting-sort CSR spatial grid with contiguous packed hot arrays (`csr_x/y/vx/vy/r/mass/agg/faction`), 2-tier slow/fast force splitting, decimated TTC avoidance (`20 Hz`) and morale contagion (`10 Hz`), Clash-Zone Substep LOD (`in_contact`), and lock-free gather-only OpenMP parallelism (`~2.9 µs/agent` at 4,000+ soldiers, bit-for-bit deterministic across thread counts).
-- **2.5D Terrain (`mob.c`, `walls.c`):** Bilinearly interpolated heightfield (`World.height`) with Tobler's walking speed curve ($v_{\text{eff}} = v_0 e^{-3.5 |s + 0.05|}$), downslope gravity vs. boot traction, auto-extracted cliff walls and ballistic cliff falls, anisotropic slope-weighted Dijkstra flow fields, and 2.5D heightfield LOS raymarching (`world_terrain_los_clear`) for reverse-slope shelter and high-ground overwatch.
+- **CPU Engine (`mob.c`):** Flat counting-sort CSR spatial grid with contiguous packed hot arrays (`csr_x/y/vx/vy/r/mass/agg/faction`), 2-tier slow/fast force splitting, decimated TTC avoidance (`20 Hz`) and morale contagion (`10 Hz`), Clash-Zone Substep LOD (`in_contact`), and lock-free gather-only OpenMP parallelism (bit-for-bit deterministic across thread counts).
+- **2.5D Terrain (`mob.c`, `walls.c`):** Bilinearly interpolated heightfield (`World.height`) with Tobler's walking speed curve ($v_{\text{eff}} = v_0 e^{-3.5 |s + 0.05|}$), downslope gravity vs. boot traction, auto-extracted cliff walls and ballistic cliff falls, anisotropic slope-weighted Dijkstra flow fields, and 2.5D heightfield LOS raymarching (`world_terrain_los_clear`) for reverse-slope shelter and high-ground overwatch. Archer elevation bonus is capped (`+3.0 m/m`, max `+12.0 m` → `40.0 m` max range) so armies must advance into bowshot rather than firing from initial spawns.
+- **Lakes & Fords (`water_depth`):** Deep water (`>= 0.85 m`) blocks Dijkstra pathfinding, applies shoreline hydrostatic repulsion in substeps, and hard-clamps agents out. Shallow water (`0.05–0.85 m`) slows wading (`0.82× → 0.42×` infantry, `0.68× → 0.34×` cavalry), drains extra stamina, and damps cavalry shock (`0.55×`) without obstructing arrow LOS.
+- **Trees & Woods (`world_add_tree`):** Solid trunks use a gather-only `40×25` coarse spatial grid for Helbing contact & sliding repulsion; forest floor penalizes movement (`0.78×` infantry, `0.50×` cavalry) and cavalry charges (`0.40×`); woods conceal non-fighting troops beyond `15.5 m`; canopies intercept volleys (`0.56×` cover + `0.88^n` per forest cell traversed, blocking dense `>= 6`-cell shots).
+- **Bushes (`world_add_bush`):** Viscous brush drag (`0.68×` infantry, `0.60×` cavalry), `0.55×` cavalry charge damping, ambush concealment beyond `12.5 m` when not actively fighting, and `0.68×` arrow cover.
+- **Castles, Towers & Roads (`world_add_castle_wall`, `world_add_castle_tower`):** Stone curtain walls and solid round/square towers block movement, Dijkstra routing, and arrow LOS (`castle_towers_los_clear`) with substepped repulsion and anti-tunnel pushout; dirt roads and flagstone courtyards grant `1.06×` firm-footing speed and lower Dijkstra cost.
 - **Corpse-Density Slowdown (`mob.c`):** Fallen soldiers increment a lightweight `corpse_density[FLOW_W * FLOW_H]` grid (without re-inserting `AGENT_DEAD` into CSR), smoothly slowing movement over dense carnage (`0.50×` floor for infantry, `0.40×` for cavalry).
 
 ### Formations, Unit Doctrines & Combat
@@ -193,7 +209,8 @@ Latest verified results:
 | `Space` / `.` | Pause / step one physics tick |
 | `[` `]` | Decrease / increase simulation speed (`0.25×`–`8×`) |
 | `G` / `C` / `F1` | Toggle Command Hierarchy overlay / cycle colour mode / toggle debug overlay |
-| `F5` / `F6` / `F7` / `F8` | Load `war_shukai` / `war_ridge_assault` / `war_choke_pass` / `war_hammer_anvil` |
+| `F5`–`F9` | Load `war_shukai` / `war_ridge_assault` / `war_choke_pass` / `war_hammer_anvil` / `war_castle_siege` |
+| `F10` | Generate a fresh procedural random landscape (`war_random`, new seed each press) |
 | `WASD`, Mouse wheel, Mid-drag | Pan & zoom camera |
 | `F` / `-` `=` / `R` (`Home`) | Focus camera on selection / zoom / reset camera |
 
@@ -202,8 +219,8 @@ Latest verified results:
 ## CI & Regression Tests
 
 GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs `make test`, compiling with `-O2 -fopenmp -Wall -Wextra -Werror -std=c17` and executing:
-1. [tools/test_formations.c](tools/test_formations.c) — Arbitrary-$N$ formations ($N \in \{1, 7, 15, 50, 137, 250\}$ across all 5 shapes), file-closing, Roman rank rotation, Shield Wall vs. Cavalry, Skirmish kiting, *Kingdom*-style command hierarchy trade-offs, WEGO simultaneous commits, `GeneralGenome` & `WEGO_DEPLOY`, dynamic King surrender & fleeing pursuit, asymmetric deploy rects & timeout rules, and dynamic split/merge & cooldown sync.
-2. [tools/test_regression.sh](tools/test_regression.sh) — Bit-for-bit OpenMP determinism (`OMP_NUM_THREADS=1` vs `2` across all 4 battlefields), `crossings=0 nan=0` health checks, timeout winner assertions, and headless PPM render smoke tests.
+1. [tools/test_formations.c](tools/test_formations.c) — Arbitrary-$N$ formations ($N \in \{1, 7, 15, 50, 137, 250\}$ across all 5 shapes), file-closing, Roman rank rotation, Shield Wall vs. Cavalry, Skirmish kiting, *Kingdom*-style command hierarchy trade-offs, WEGO simultaneous commits, `GeneralGenome` & `WEGO_DEPLOY`, dynamic King surrender & fleeing pursuit, asymmetric deploy rects & timeout rules, dynamic split/merge & cooldown sync, and **grand landscape physics** (lake impassability & BFS connectivity, wading/forest/bush cavalry drag, solid tree trunks & castle towers, bush concealment, and start-of-battle archer range safety).
+2. [tools/test_regression.sh](tools/test_regression.sh) — Bit-for-bit OpenMP determinism (`OMP_NUM_THREADS=1` vs `2` across all 5 fixed battlefields plus `war_random` seeds 1–5), `crossings=0 nan=0` health checks, zero start-of-battle archer sniping assertions, timeout winner checks, and headless PPM render smoke tests.
 
 ---
 

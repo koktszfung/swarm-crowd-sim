@@ -402,7 +402,7 @@ void ui_draw_bar_grad(SDL_Renderer *r, SDL_Rect rc, float frac,
 /* ==================== Procedural 1024x512 Miniature Sprite Atlas ==================== */
 
 #define ATLAS_COLS 8
-#define ATLAS_ROWS 4
+#define ATLAS_ROWS 5
 #define TILE_SZ    128
 #define ATLAS_W    (ATLAS_COLS * TILE_SZ)
 #define ATLAS_H    (ATLAS_ROWS * TILE_SZ)
@@ -420,7 +420,10 @@ enum {
     T_SLASH  = 20, T_SCAR = 21, T_ARROW = 22, T_GLOW  = 23,
     /* Row 3: Heraldry & UI */
     T_KING_RING = 24, T_SEL_RING = 25, T_BANNER_PLATE = 26, T_ICO_INF = 27,
-    T_ICO_CAV   = 28, T_ICO_ARC  = 29, T_ICO_KING     = 30, T_WHITE   = 31
+    T_ICO_CAV   = 28, T_ICO_ARC  = 29, T_ICO_KING     = 30, T_WHITE   = 31,
+    /* Row 4: Grand Landscape 2.5D Canopy & Castle Tower Sprites */
+    T_TREE_OAK = 32, T_TREE_PINE = 33, T_TREE_AUTUMN = 34,
+    T_CASTLE_TOWER = 35, T_CASTLE_KEEP = 36
 };
 
 static inline float clampf01(float v) {
@@ -1025,6 +1028,131 @@ static void paint_vfx_and_icons(uint8_t *atlas_rgba) {
     for (int i = 0; i < TILE_SZ * TILE_SZ * 4; ++i) tile[i] = 255;
     COMMIT_TILE(7, 3);
 
+    /* ---- Row 4: Grand Landscape 2.5D Tree Crowns & Medieval Castle Towers ---- */
+
+    /* (0,4): Lush Sunlit Oak Canopy Crown */
+    {
+        for (int y = 0; y < TILE_SZ; ++y) {
+            for (int x = 0; x < TILE_SZ; ++x) {
+                float dx = ((float)x + 0.5f - 64.0f) / 54.0f;
+                float dy = ((float)y + 0.5f - 64.0f) / 54.0f;
+                float ang = atan2f(dy, dx);
+                float lobe = 0.84f + 0.14f * sinf(ang * 5.0f + 0.8f) + 0.06f * cosf(ang * 9.0f - 0.5f);
+                float d = sqrtf(dx * dx + dy * dy) / lobe;
+                if (d > 1.02f) continue;
+                float cov = smoothstepf(1.02f, 0.84f, d);
+                float clump = 0.5f + 0.5f * sinf(dx * 9.0f + sinf(dy * 7.0f) * 1.4f) * cosf(dy * 9.0f);
+                float lit = clampf01(0.56f - dx * 0.44f - dy * 0.42f + (1.0f - d) * 0.25f + clump * 0.22f);
+                float rr = 34.0f + lit * 82.0f;
+                float rg = 64.0f + lit * 98.0f;
+                float rb = 28.0f + lit * 44.0f;
+                if (d > 0.88f) { rr *= 0.62f; rg *= 0.66f; rb *= 0.62f; }
+                tile_blend(tile, x, y, rr, rg, rb, cov * 0.94f);
+            }
+        }
+    }
+    COMMIT_TILE(0, 4);
+
+    /* (1,4): Star-Tiered Alpine Pine / Cypress Crown */
+    {
+        for (int y = 0; y < TILE_SZ; ++y) {
+            for (int x = 0; x < TILE_SZ; ++x) {
+                float dx = ((float)x + 0.5f - 64.0f) / 54.0f;
+                float dy = ((float)y + 0.5f - 64.0f) / 54.0f;
+                float ang = atan2f(dy, dx);
+                float star = 0.78f + 0.22f * fabsf(cosf(ang * 3.5f + 0.4f));
+                float d = sqrtf(dx * dx + dy * dy) / star;
+                if (d > 1.0f) continue;
+                float cov = smoothstepf(1.0f, 0.82f, d);
+                float tier = 0.5f + 0.5f * sinf(d * 18.0f);
+                float lit = clampf01(0.46f - dx * 0.42f - dy * 0.40f + (1.0f - d) * 0.34f + tier * 0.14f);
+                float rr = 22.0f + lit * 56.0f;
+                float rg = 50.0f + lit * 78.0f;
+                float rb = 30.0f + lit * 42.0f;
+                tile_blend(tile, x, y, rr, rg, rb, cov * 0.95f);
+            }
+        }
+    }
+    COMMIT_TILE(1, 4);
+
+    /* (2,4): Warm Russet-Amber Autumn Beech Crown */
+    {
+        for (int y = 0; y < TILE_SZ; ++y) {
+            for (int x = 0; x < TILE_SZ; ++x) {
+                float dx = ((float)x + 0.5f - 64.0f) / 54.0f;
+                float dy = ((float)y + 0.5f - 64.0f) / 54.0f;
+                float ang = atan2f(dy, dx);
+                float lobe = 0.84f + 0.14f * cosf(ang * 6.0f + 1.1f) + 0.06f * sinf(ang * 11.0f);
+                float d = sqrtf(dx * dx + dy * dy) / lobe;
+                if (d > 1.02f) continue;
+                float cov = smoothstepf(1.02f, 0.84f, d);
+                float clump = 0.5f + 0.5f * sinf(dx * 8.5f + dy * 6.5f);
+                float lit = clampf01(0.54f - dx * 0.44f - dy * 0.42f + (1.0f - d) * 0.28f + clump * 0.20f);
+                float rr = 96.0f + lit * 124.0f;
+                float rg = 52.0f + lit * 102.0f;
+                float rb = 22.0f + lit * 42.0f;
+                if (d > 0.88f) { rr *= 0.65f; rg *= 0.62f; rb *= 0.60f; }
+                tile_blend(tile, x, y, rr, rg, rb, cov * 0.94f);
+            }
+        }
+    }
+    COMMIT_TILE(2, 4);
+
+    /* (3,4): 3D Top-Down Round Medieval Stone Castle Tower (Machicolations + Conical Roof) */
+    {
+        /* Outer dark outline & stone machicolated drum */
+        paint_dome(tile, 64.0f, 64.0f, 56.0f, 152.0f, 146.0f, 136.0f, 0.08f, 3.0f);
+        /* 10 crenellated stone merlons around rim */
+        for (int m = 0; m < 10; ++m) {
+            float ang = (float)m * (6.2831853f / 10.0f);
+            float mx = 64.0f + cosf(ang) * 47.0f;
+            float my = 64.0f + sinf(ang) * 47.0f;
+            paint_dome(tile, mx, my, 7.2f, 178.0f, 172.0f, 160.0f, 0.12f, 1.4f);
+        }
+        /* Recessed stone parapet shadow ring */
+        paint_dome(tile, 64.0f, 64.0f, 39.0f, 92.0f, 88.0f, 82.0f, 0.04f, 1.5f);
+        /* Conical slate roof (tinted by faction color mod at draw time) */
+        paint_dome(tile, 64.0f, 64.0f, 35.0f, 198.0f, 196.0f, 194.0f, 0.24f, 1.8f);
+        /* Gilded bronze spire finial */
+        paint_dome(tile, 64.0f, 64.0f, 7.5f, 246.0f, 214.0f, 112.0f, 0.72f, 1.4f);
+    }
+    COMMIT_TILE(3, 4);
+
+    /* (4,4): 3D Top-Down Square Fortified Keep Tower (Battlements + Hipped Roof) */
+    {
+        for (int y = 8; y < 120; ++y) {
+            for (int x = 8; x < 120; ++x) {
+                float dx = (float)x - 64.0f;
+                float dy = (float)y - 64.0f;
+                float adx = fabsf(dx), ady = fabsf(dy);
+                float mx = fmaxf(adx, ady);
+                if (mx > 55.0f) continue;
+                if (mx > 52.0f) {
+                    tile_blend(tile, x, y, 24.0f, 24.0f, 28.0f, 0.94f);
+                } else if (mx > 37.0f) {
+                    /* Ashlar stone battlement rim with merlons */
+                    float edge_lit = (dx + dy < 0.0f) ? 1.15f : 0.76f;
+                    int merlon = (((int)adx / 14) + ((int)ady / 14)) & 1;
+                    float m_k = merlon ? 1.12f : 0.74f;
+                    tile_blend(tile, x, y, 148.0f * edge_lit * m_k, 142.0f * edge_lit * m_k,
+                               132.0f * edge_lit * m_k, 1.0f);
+                } else {
+                    /* Hipped pyramid keep roof (4 directional facets) */
+                    float f_lit = (adx > ady) ? (dx < 0.0f ? 1.14f : 0.72f)
+                                              : (dy < 0.0f ? 1.24f : 0.66f);
+                    tile_blend(tile, x, y, 186.0f * f_lit, 184.0f * f_lit, 182.0f * f_lit, 1.0f);
+                }
+            }
+        }
+        /* Corner turret merlons + gold keep crown finial */
+        paint_dome(tile, 19.0f, 19.0f, 8.0f, 186.0f, 180.0f, 168.0f, 0.14f, 1.5f);
+        paint_dome(tile, 109.0f, 19.0f, 8.0f, 168.0f, 162.0f, 152.0f, 0.14f, 1.5f);
+        paint_dome(tile, 19.0f, 109.0f, 8.0f, 162.0f, 156.0f, 146.0f, 0.14f, 1.5f);
+        paint_dome(tile, 109.0f, 109.0f, 8.0f, 128.0f, 122.0f, 114.0f, 0.14f, 1.5f);
+        paint_dome(tile, 64.0f, 64.0f, 8.5f, 248.0f, 214.0f, 112.0f, 0.76f, 1.6f);
+    }
+    COMMIT_TILE(4, 4);
+
     #undef COMMIT_TILE
     free(tile);
 }
@@ -1312,9 +1440,9 @@ void studio_render_world(StudioRenderer *sr, SDL_Renderer *renderer, const Camer
     SDL_SetRenderDrawColor(renderer, 118, 96, 58, 210);
     SDL_RenderDrawRectF(renderer, &plinth);
 
-    /* 1. Cached 1200x900 painted 2.5D diorama terrain + 3D stone walls (Draw Call #1, 0 uploads/frame!) */
-    const int bake_w = (WIN_WIDTH * 3) / 2;
-    const int bake_h = (WIN_HEIGHT * 3) / 2;
+    /* 1. Cached 1600x1000 painted 2.5D diorama terrain + lakes + medieval castle walls (Draw Call #1!) */
+    const int bake_w = WIN_WIDTH;
+    const int bake_h = WIN_HEIGHT;
     uint64_t ver = 0;
     const uint8_t *terrain_rgb = scene_get_baked_terrain(world, bake_w, bake_h, &ver);
     if (terrain_rgb) {
@@ -1596,6 +1724,39 @@ void studio_render_world(StudioRenderer *sr, SDL_Renderer *renderer, const Camer
                     fx_prev = fx_n; fy_prev = fy_n;
                 }
             }
+        }
+    }
+
+    /* 7b. Elevated 2.5D Medieval Castle Towers & Wind-Swaying Translucent Tree Canopies (batched!) */
+    {
+        int n_towers = world_castle_tower_count(world);
+        for (int ti = 0; ti < n_towers; ++ti) {
+            WorldCastleTower tw;
+            if (!world_castle_tower_info(world, ti, &tw)) continue;
+            float sx = w2s_x(camera, tw.x, shx);
+            float sy = w2s_y(camera, tw.y, shy);
+            float hs = tw.radius * 1.15f * sc;
+            int tid = (tw.shape == 1) ? T_CASTLE_KEEP : T_CASTLE_TOWER;
+            uint8_t cr = (tw.faction == 1) ? 196 : (tw.faction == 2 ? 248 : 228);
+            uint8_t cg = (tw.faction == 1) ? 216 : (tw.faction == 2 ? 196 : 228);
+            uint8_t cb = (tw.faction == 1) ? 255 : (tw.faction == 2 ? 188 : 234);
+            batch_sprite(ab, tid, sx, sy, hs, hs, 1.0f, 0.0f, cr, cg, cb, 255, vw, vh);
+        }
+        int n_trees = world_tree_count(world);
+        for (int ti = 0; ti < n_trees; ++ti) {
+            WorldTree tr;
+            if (!world_tree_info(world, ti, &tr)) continue;
+            float ph = (float)tr.shade * 0.045f + (float)ti * 0.37f;
+            float sway_x = sinf(time_s * 1.35f + ph) * 0.85f;
+            float sway_y = cosf(time_s * 1.05f + ph * 1.3f) * 0.65f;
+            float sx = w2s_x(camera, tr.x + sway_x, shx);
+            float sy = w2s_y(camera, tr.y + sway_y, shy);
+            float hs = tr.canopy_r * 1.18f * sc;
+            int tid = (tr.kind == 1) ? T_TREE_PINE : ((tr.kind == 2) ? T_TREE_AUTUMN : T_TREE_OAK);
+            float rot = (float)tr.shade * (6.2831853f / 255.0f);
+            float sv = 226.0f + ((float)(tr.shade & 31u));
+            uint8_t c = (uint8_t)(sv > 255.0f ? 255.0f : sv);
+            batch_sprite(ab, tid, sx, sy, hs, hs, cosf(rot), sinf(rot), c, c, c, 204, vw, vh);
         }
     }
 

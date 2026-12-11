@@ -148,11 +148,27 @@ typedef struct {
     uint8_t shade;
 } MapProp;
 
-/* Shared cached painted 2.5D diorama terrain + 3D stone bastion wall RGB baker. */
+static int box_is_castle_wall(const World *world, const WallBox *wb, uint8_t *out_is_keep) {
+    int n = world_castle_wall_count(world);
+    for (int i = 0; i < n; ++i) {
+        WorldCastleWall cw;
+        if (world_castle_wall_info(world, i, &cw)) {
+            if (fabsf(cw.x0 - wb->x0) < 3.0f && fabsf(cw.y0 - wb->y0) < 3.0f &&
+                fabsf(cw.x1 - wb->x1) < 3.0f && fabsf(cw.y1 - wb->y1) < 3.0f) {
+                if (out_is_keep) *out_is_keep = cw.is_keep;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Shared cached painted 2.5D diorama terrain + lakes + medieval castle walls + bushes/trunks RGB baker. */
 const uint8_t *scene_get_baked_terrain(World *world, int w, int h, uint64_t *out_version) {
     static uint8_t *t_cache = NULL;
     static int t_w = 0, t_h = 0;
     static const World *t_world = NULL;
+    static uint64_t t_epoch = 0;
     static float t_sig = -1.0f;
     static size_t t_wall_n = (size_t)-1;
     static uint64_t t_ver = 0;
@@ -160,36 +176,50 @@ const uint8_t *scene_get_baked_terrain(World *world, int w, int h, uint64_t *out
     if (!world || w < 8 || h < 8) return NULL;
 
     float z0 = 0.0f, z1 = 0.0f, z2 = 0.0f, z3 = 0.0f, z4 = 0.0f, z5 = 0.0f;
-    world_sample_terrain(world, 200.0f, 300.0f, &z0, NULL, NULL);
-    world_sample_terrain(world, 400.0f, 300.0f, &z1, NULL, NULL);
-    world_sample_terrain(world, 600.0f, 300.0f, &z2, NULL, NULL);
-    world_sample_terrain(world, 520.0f, 175.0f, &z3, NULL, NULL);
-    world_sample_terrain(world, 520.0f, 430.0f, &z4, NULL, NULL);
-    world_sample_terrain(world, 400.0f, 120.0f, &z5, NULL, NULL);
+    world_sample_terrain(world, (float)WIN_WIDTH * 0.25f, (float)WIN_HEIGHT * 0.50f, &z0, NULL, NULL);
+    world_sample_terrain(world, (float)WIN_WIDTH * 0.50f, (float)WIN_HEIGHT * 0.50f, &z1, NULL, NULL);
+    world_sample_terrain(world, (float)WIN_WIDTH * 0.75f, (float)WIN_HEIGHT * 0.50f, &z2, NULL, NULL);
+    world_sample_terrain(world, (float)WIN_WIDTH * 0.65f, (float)WIN_HEIGHT * 0.30f, &z3, NULL, NULL);
+    world_sample_terrain(world, (float)WIN_WIDTH * 0.65f, (float)WIN_HEIGHT * 0.70f, &z4, NULL, NULL);
+    world_sample_terrain(world, (float)WIN_WIDTH * 0.50f, (float)WIN_HEIGHT * 0.20f, &z5, NULL, NULL);
     Walls *walls = world_walls(world);
     size_t wall_n = walls ? walls->count : 0;
+    uint64_t l_epoch = world_landscape_epoch(world);
     float sig = z0 * 13.0f + z1 * 37.0f + z2 * 71.0f + z3 * 113.0f + z4 * 157.0f + z5 * 193.0f;
     if (walls && wall_n > 0) {
         sig += walls->x1[0] * 0.31f + walls->y1[0] * 0.47f + walls->x2[wall_n - 1] * 0.19f;
     }
 
-    if (!t_cache || t_w != w || t_h != h || t_world != world ||
+    if (!t_cache || t_w != w || t_h != h || t_world != world || t_epoch != l_epoch ||
         fabsf(t_sig - sig) > 1e-4f || t_wall_n != wall_n) {
         uint8_t *nb = realloc(t_cache, (size_t)w * (size_t)h * 3u);
         if (!nb) return NULL;
         t_cache = nb;
-        t_w = w; t_h = h; t_world = world; t_sig = sig; t_wall_n = wall_n;
+        t_w = w; t_h = h; t_world = world; t_epoch = l_epoch; t_sig = sig; t_wall_n = wall_n;
         t_ver++;
 
-        WallBox boxes[16];
-        int nboxes = extract_wall_boxes(walls, boxes, 16);
+        WallBox boxes[64];
+        uint8_t box_is_castle[64];
+        uint8_t box_is_keep[64];
+        int nboxes = extract_wall_boxes(walls, boxes, 64);
+        for (int bi = 0; bi < nboxes; ++bi) {
+            box_is_keep[bi] = 0;
+            box_is_castle[bi] = (uint8_t)box_is_castle_wall(world, &boxes[bi], &box_is_keep[bi]);
+        }
         int terrain_on = world_terrain_enabled(world);
+        int has_feats  = world_has_landscape_features(world);
+        int n_towers   = world_castle_tower_count(world);
+        WorldCastleTower towers[WORLD_MAX_CASTLE_TOWERS];
+        for (int ti = 0; ti < n_towers; ++ti) world_castle_tower_info(world, ti, &towers[ti]);
 
-        /* Precompute smooth physical + organic visual heightfields once on a 200x150 grid */
-        enum { GW = 200, GH = 150 };
+        /* Precompute smooth physical height, visual height, water depth & road/forest masks on 240x150 grid */
+        enum { GW = 240, GH = 150 };
         float *pgrid = malloc((size_t)GW * (size_t)GH * sizeof(float));
         float *vgrid = malloc((size_t)GW * (size_t)GH * sizeof(float));
-        if (pgrid && vgrid) {
+        float *wgrid = malloc((size_t)GW * (size_t)GH * sizeof(float));
+        float *rgrid = malloc((size_t)GW * (size_t)GH * sizeof(float));
+        float *fgrid = malloc((size_t)GW * (size_t)GH * sizeof(float));
+        if (pgrid && vgrid && wgrid && rgrid && fgrid) {
 #ifdef _OPENMP
             #pragma omp parallel for schedule(static)
 #endif
@@ -199,21 +229,50 @@ const uint8_t *scene_get_baked_terrain(World *world, int w, int h, uint64_t *out
                     float wx = (float)gx * ((float)WIN_WIDTH / (float)(GW - 1));
                     float pz = 0.0f;
                     float vz = terrain_on ? sample_visual_z(world, wx, wy, &pz) : 0.0f;
+                    float wd = world_water_depth_at(world, wx, wy);
+                    uint8_t tt = world_terrain_type_at(world, wx, wy);
                     pgrid[gy * GW + gx] = pz;
                     vgrid[gy * GW + gx] = vz;
+                    wgrid[gy * GW + gx] = wd;
+                    rgrid[gy * GW + gx] = (tt == TERRAIN_ROAD) ? 1.0f : 0.0f;
+                    fgrid[gy * GW + gx] = (tt == TERRAIN_FOREST) ? 1.0f : 0.0f;
                 }
+            }
+            /* 1-pass box blur on rgrid & fgrid so roads and forest floors taper organically with zero stair-stepping */
+            float *tmp = malloc((size_t)GW * (size_t)GH * sizeof(float));
+            if (tmp) {
+                for (int gy = 1; gy < GH - 1; ++gy) {
+                    for (int gx = 1; gx < GW - 1; ++gx) {
+                        int i = gy * GW + gx;
+                        tmp[i] = (rgrid[i] * 4.0f + rgrid[i - 1] + rgrid[i + 1] + rgrid[i - GW] + rgrid[i + GW] +
+                                  rgrid[i - GW - 1] + rgrid[i - GW + 1] + rgrid[i + GW - 1] + rgrid[i + GW + 1]) * (1.0f / 12.0f);
+                    }
+                }
+                for (int gy = 1; gy < GH - 1; ++gy) {
+                    for (int gx = 1; gx < GW - 1; ++gx) rgrid[gy * GW + gx] = tmp[gy * GW + gx];
+                }
+                for (int gy = 1; gy < GH - 1; ++gy) {
+                    for (int gx = 1; gx < GW - 1; ++gx) {
+                        int i = gy * GW + gx;
+                        tmp[i] = (fgrid[i] * 4.0f + fgrid[i - 1] + fgrid[i + 1] + fgrid[i - GW] + fgrid[i + GW]) * 0.125f;
+                    }
+                }
+                for (int gy = 1; gy < GH - 1; ++gy) {
+                    for (int gx = 1; gx < GW - 1; ++gx) fgrid[gy * GW + gx] = tmp[gy * GW + gx];
+                }
+                free(tmp);
             }
         }
 
-        /* Deterministic environmental props (woodland scrub & mossy boulders near edges/walls) */
+        /* Deterministic perimeter scrub & boulders when map has few explicit props */
         MapProp props[96];
         int nprops = 0;
-        for (int pi = 0; pi < 96 && nprops < 72; ++pi) {
-            uint32_t h1 = hash_u32_2d(pi * 17 + 3, (int)(sig * 10.0f) + 91);
+        for (int pi = 0; pi < 96 && nprops < 64; ++pi) {
+            uint32_t h1 = hash_u32_2d(pi * 17 + 3, (int)(sig * 10.0f) + (int)(l_epoch & 1023u) + 91);
             uint32_t h2 = hash_u32_2d(pi * 31 + 19, 409);
-            float px = 14.0f + (float)(h1 & 1023u) * ((float)(WIN_WIDTH - 28) / 1023.0f);
-            float py = 14.0f + (float)((h1 >> 10) & 1023u) * ((float)(WIN_HEIGHT - 28) / 1023.0f);
-            /* Keep central combat corridors clean: place near map rim or hugging canyon bastions */
+            float px = 16.0f + (float)(h1 & 1023u) * ((float)(WIN_WIDTH - 32) / 1023.0f);
+            float py = 16.0f + (float)((h1 >> 10) & 1023u) * ((float)(WIN_HEIGHT - 32) / 1023.0f);
+            if (world_water_depth_at(world, px, py) > 0.02f) continue;
             float edge_d = fminf(fminf(px, (float)WIN_WIDTH - px), fminf(py, (float)WIN_HEIGHT - py));
             int near_wall = 0;
             int inside_any = 0;
@@ -221,14 +280,14 @@ const uint8_t *scene_get_baked_terrain(World *world, int w, int h, uint64_t *out
                 float bdx = fmaxf(fmaxf(boxes[bi].x0 - px, 0.0f), px - boxes[bi].x1);
                 float bdy = fmaxf(fmaxf(boxes[bi].y0 - py, 0.0f), py - boxes[bi].y1);
                 float bd = sqrtf(bdx * bdx + bdy * bdy);
-                if (bd < 5.0f) inside_any = 1;
-                if (bd >= 5.0f && bd < 22.0f) near_wall = 1;
+                if (bd < 6.0f) inside_any = 1;
+                if (bd >= 6.0f && bd < 26.0f) near_wall = 1;
             }
             if (inside_any) continue;
-            if (edge_d > 48.0f && !near_wall) continue;
+            if (edge_d > 52.0f && !near_wall) continue;
             props[nprops].x = px;
             props[nprops].y = py;
-            props[nprops].r = 3.2f + (float)(h2 & 255u) * (4.0f / 255.0f);
+            props[nprops].r = 3.5f + (float)(h2 & 255u) * (4.5f / 255.0f);
             props[nprops].kind = (near_wall || ((h2 >> 8) & 3u) == 0u) ? 1 : 0;
             props[nprops].shade = (uint8_t)((h2 >> 12) & 255u);
             nprops++;
@@ -251,17 +310,21 @@ const uint8_t *scene_get_baked_terrain(World *world, int w, int h, uint64_t *out
 
                 float phys_z = (terrain_on && pgrid) ? sample_grid_bilerp(pgrid, GW, GH, wx, wy) : 0.0f;
                 float zc     = (terrain_on && vgrid) ? sample_grid_bilerp(vgrid, GW, GH, wx, wy) : 0.0f;
+                float wdepth = wgrid ? sample_grid_bilerp(wgrid, GW, GH, wx, wy) : 0.0f;
+                float rmask  = rgrid ? sample_grid_bilerp(rgrid, GW, GH, wx, wy) : 0.0f;
+                float fmask  = fgrid ? sample_grid_bilerp(fgrid, GW, GH, wx, wy) : 0.0f;
+                uint8_t surf = world_terrain_type_at(world, wx, wy);
 
                 /* Fast grid finite-difference surface normal */
-                float eps = 3.5f;
+                float eps = 4.5f;
                 float gx = 0.0f, gy = 0.0f;
                 if (terrain_on && vgrid) {
                     float zx1 = sample_grid_bilerp(vgrid, GW, GH, wx + eps, wy);
                     float zx0 = sample_grid_bilerp(vgrid, GW, GH, wx - eps, wy);
                     float zy1 = sample_grid_bilerp(vgrid, GW, GH, wx, wy + eps);
                     float zy0 = sample_grid_bilerp(vgrid, GW, GH, wx, wy - eps);
-                    gx = (zx1 - zx0) * (1.0f / (2.0f * eps)) * 10.5f;
-                    gy = (zy1 - zy0) * (1.0f / (2.0f * eps)) * 10.5f;
+                    gx = (zx1 - zx0) * (1.0f / (2.0f * eps)) * 12.0f;
+                    gy = (zy1 - zy0) * (1.0f / (2.0f * eps)) * 12.0f;
                 }
                 float inv_n = 1.0f / sqrtf(gx * gx + gy * gy + 1.0f);
                 float nx = -gx * inv_n;
@@ -269,62 +332,140 @@ const uint8_t *scene_get_baked_terrain(World *world, int w, int h, uint64_t *out
                 float nz =  inv_n;
                 float slope = sqrtf(gx * gx + gy * gy);
 
-                /* Organic biome variation (lush sage-olive meadows, warm autumn steppe, worn tracks) */
-                float n_biome = smooth_vnoise(wx * 0.011f + 21.4f, wy * 0.011f - 9.2f) * 0.65f +
-                                smooth_vnoise(wx * 0.025f - 6.1f,  wy * 0.025f + 12.3f) * 0.35f;
-                float n_clump = smooth_vnoise(wx * 0.068f - 4.7f,  wy * 0.068f + 17.1f);
-                float n_fine  = smooth_vnoise(wx * 0.32f, wy * 0.32f);
+                /* Organic biome variation */
+                float n_biome = smooth_vnoise(wx * 0.008f + 21.4f, wy * 0.008f - 9.2f) * 0.65f +
+                                smooth_vnoise(wx * 0.019f - 6.1f,  wy * 0.019f + 12.3f) * 0.35f;
+                float n_clump = smooth_vnoise(wx * 0.052f - 4.7f,  wy * 0.052f + 17.1f);
+                float n_fine  = smooth_vnoise(wx * 0.24f, wy * 0.24f);
                 float grain   = (hash_f01(x, y) - 0.5f);
 
-                float elev = clamp01(phys_z / 2.8f);
+                float elev = clamp01(phys_z / 3.4f);
 
-                /* Lowland verdant sage-olive meadow (slightly darker/richer so armies pop) */
-                float lr = 94.0f  + n_biome * 22.0f + (n_clump - 0.5f) * 18.0f;
+                /* Lowland verdant sage-olive meadow */
+                float lr = 90.0f  + n_biome * 22.0f + (n_clump - 0.5f) * 18.0f;
                 float lg = 112.0f + n_biome * 16.0f + (n_clump - 0.5f) * 20.0f;
-                float lb = 74.0f  + n_biome * 10.0f + (n_clump - 0.5f) * 12.0f;
+                float lb = 72.0f  + n_biome * 10.0f + (n_clump - 0.5f) * 12.0f;
 
                 /* Sun-warmed autumn steppe / highland plateau */
-                float hr = 176.0f + (n_clump - 0.5f) * 24.0f;
+                float hr = 178.0f + (n_clump - 0.5f) * 24.0f;
                 float hg = 156.0f + (n_clump - 0.5f) * 20.0f;
-                float hb = 110.0f + (n_clump - 0.5f) * 14.0f;
+                float hb = 108.0f + (n_clump - 0.5f) * 14.0f;
 
-                /* Blend lowland -> highland smoothly with elevation + biome breakup */
-                float ht = clamp01(elev * 1.18f + (n_biome - 0.5f) * 0.26f);
+                float ht = clamp01(elev * 1.15f + (n_biome - 0.5f) * 0.24f);
                 float br = lr + (hr - lr) * ht;
                 float bg = lg + (hg - lg) * ht;
                 float bb = lb + (hb - lb) * ht;
 
-                /* Subtle worn dirt campaign road meandering across central valley */
-                float road_y = 300.0f + sinf(wx * 0.012f) * 26.0f + (n_biome - 0.5f) * 26.0f;
-                float road_d = fabsf(wy - road_y);
-                float road_m = clamp01(1.0f - road_d / 28.0f) * clamp01(1.0f - elev * 1.4f);
-                road_m = road_m * road_m * (0.46f + 0.34f * n_clump);
-                br = br * (1.0f - road_m) + (146.0f + (n_fine - 0.5f) * 16.0f) * road_m;
-                bg = bg * (1.0f - road_m) + (130.0f + (n_fine - 0.5f) * 14.0f) * road_m;
-                bb = bb * (1.0f - road_m) + (98.0f  + (n_fine - 0.5f) * 10.0f) * road_m;
+                /* Smooth woodland humus / moss ground darkening under forest canopies */
+                if (fmask > 0.02f) {
+                    float fm = clamp01(fmask) * (0.34f + 0.14f * n_clump);
+                    br = br * (1.0f - fm) + 52.0f * fm;
+                    bg = bg * (1.0f - fm) + 68.0f * fm;
+                    bb = bb * (1.0f - fm) + 42.0f * fm;
+                }
+
+                /* Smooth organic packed dirt / sandstone campaign road */
+                if (surf == TERRAIN_CASTLE_FLOOR) {
+                    /* Medieval flagstone courtyard masonry with cut stone joints */
+                    float fx_m = fmodf(wx, 14.0f);
+                    float fy_m = fmodf(wy, 14.0f);
+                    int row_i = (int)(wy / 14.0f);
+                    float fx_off = fmodf(wx + (float)((row_i & 1) * 7), 14.0f);
+                    int mortar = (fx_off < 1.3f || fy_m < 1.3f);
+                    float tile_var = (hash_f01((int)(wx / 14.0f), row_i) - 0.5f) * 18.0f;
+                    float cr = (mortar ? 86.0f : (134.0f + tile_var)) + (n_fine - 0.5f) * 12.0f;
+                    float cg = (mortar ? 84.0f : (130.0f + tile_var)) + (n_fine - 0.5f) * 11.0f;
+                    float cb = (mortar ? 78.0f : (119.0f + tile_var)) + (n_fine - 0.5f) * 10.0f;
+                    (void)fx_m;
+                    br = br * 0.14f + cr * 0.86f;
+                    bg = bg * 0.14f + cg * 0.86f;
+                    bb = bb * 0.14f + cb * 0.86f;
+                } else if (rmask > 0.04f) {
+                    float r_soft = clamp01((rmask - 0.08f) * 1.35f + (n_clump - 0.5f) * 0.22f);
+                    float rm = r_soft * (0.72f + 0.14f * n_clump);
+                    float rr = 156.0f + (n_fine - 0.5f) * 20.0f;
+                    float rg = 136.0f + (n_fine - 0.5f) * 18.0f;
+                    float rb = 102.0f + (n_fine - 0.5f) * 14.0f;
+                    br = br * (1.0f - rm) + rr * rm;
+                    bg = bg * (1.0f - rm) + rg * rm;
+                    bb = bb * (1.0f - rm) + rb * rm;
+                } else if (!has_feats) {
+                    /* Legacy gentle dirt road when no explicit landscape features are present */
+                    float road_y = (float)WIN_HEIGHT * 0.5f + sinf(wx * 0.008f) * 32.0f + (n_biome - 0.5f) * 28.0f;
+                    float road_d = fabsf(wy - road_y);
+                    float road_m = clamp01(1.0f - road_d / 28.0f) * clamp01(1.0f - elev * 1.4f);
+                    road_m = road_m * road_m * (0.46f + 0.34f * n_clump);
+                    br = br * (1.0f - road_m) + (146.0f + (n_fine - 0.5f) * 16.0f) * road_m;
+                    bg = bg * (1.0f - road_m) + (130.0f + (n_fine - 0.5f) * 14.0f) * road_m;
+                    bb = bb * (1.0f - road_m) + (98.0f  + (n_fine - 0.5f) * 10.0f) * road_m;
+                }
 
                 /* Exposed stratified rock on steep hill slopes */
-                float rock_t = clamp01((slope - 0.40f) / 0.55f);
-                if (rock_t > 0.01f) {
+                float rock_t = (surf == TERRAIN_CASTLE_FLOOR) ? 0.0f : clamp01((slope - 0.42f) / 0.55f);
+                if (rock_t > 0.01f && wdepth <= 0.03f) {
                     float strata = sinf(zc * 11.0f + n_clump * 4.5f) * 0.5f + 0.5f;
-                    float rr = 94.0f + strata * 34.0f + (n_fine - 0.5f) * 18.0f;
-                    float rg = 88.0f + strata * 28.0f + (n_fine - 0.5f) * 16.0f;
-                    float rb = 80.0f + strata * 20.0f + (n_fine - 0.5f) * 14.0f;
+                    float rr = 96.0f + strata * 34.0f + (n_fine - 0.5f) * 18.0f;
+                    float rg = 90.0f + strata * 28.0f + (n_fine - 0.5f) * 16.0f;
+                    float rb = 82.0f + strata * 20.0f + (n_fine - 0.5f) * 14.0f;
                     br = br * (1.0f - rock_t) + rr * rock_t;
                     bg = bg * (1.0f - rock_t) + rg * rock_t;
                     bb = bb * (1.0f - rock_t) + rb * rock_t;
                 }
 
                 /* Subtle grass & soil micro-dapple */
-                float micro = (n_fine - 0.5f) * 9.0f + grain * 4.2f;
+                float micro = (n_fine - 0.5f) * 8.5f + grain * 4.0f;
                 br += micro; bg += micro * 1.05f; bb += micro * 0.85f;
+
+                /* Lakes & Shoreline Water Rendering (beach rim -> turquoise shallows -> deep cobalt!) */
+                int is_water = 0;
+                if (wdepth > 0.005f) {
+                    if (wdepth < 0.055f) {
+                        /* Warm sandy/pebbly shoreline beach */
+                        float bt = clamp01((wdepth - 0.005f) / 0.050f);
+                        float sand_r = 166.0f + (n_fine - 0.5f) * 20.0f;
+                        float sand_g = 152.0f + (n_fine - 0.5f) * 18.0f;
+                        float sand_b = 114.0f + (n_fine - 0.5f) * 14.0f;
+                        br = br * (1.0f - bt * 0.78f) + sand_r * (bt * 0.78f);
+                        bg = bg * (1.0f - bt * 0.78f) + sand_g * (bt * 0.78f);
+                        bb = bb * (1.0f - bt * 0.78f) + sand_b * (bt * 0.78f);
+                    } else {
+                        is_water = 1;
+                        float d_norm = clamp01((wdepth - 0.055f) / 1.45f);
+                        float deep_t = clamp01((wdepth - 0.78f) / 0.30f);
+                        /* Subtle wind-wave ripples & golden-hour caustics */
+                        float rip1 = sinf(wx * 0.14f + wy * 0.06f + n_clump * 5.0f) * 0.5f + 0.5f;
+                        float rip2 = sinf(wx * 0.07f - wy * 0.16f + n_biome * 4.0f) * 0.5f + 0.5f;
+                        float spec = powf(rip1 * rip2, 3.2f);
+                        /* Shallow sunlit turquoise-teal -> rich alpine cobalt-emerald deep water */
+                        float sh_r = 66.0f,  sh_g = 148.0f, sh_b = 146.0f;
+                        float dp_r = 22.0f,  dp_g = 62.0f,  dp_b = 104.0f;
+                        float wr = sh_r + (dp_r - sh_r) * d_norm;
+                        float wg = sh_g + (dp_g - sh_g) * d_norm;
+                        float wb = sh_b + (dp_b - sh_b) * d_norm;
+                        /* Darken slightly deeper past impassable contour so players read ford vs deep clearly */
+                        wr *= (1.0f - 0.18f * deep_t);
+                        wg *= (1.0f - 0.14f * deep_t);
+                        wb *= (1.0f - 0.06f * deep_t);
+                        /* Gentle shore foam halo right at water's edge + subtle contour at deep-water line */
+                        float foam = clamp01(1.0f - (wdepth - 0.055f) / 0.11f) * 0.42f;
+                        float deep_ring = expf(-powf((wdepth - 0.85f) / 0.06f, 2.0f)) * 0.14f;
+                        wr += spec * 54.0f + foam * 135.0f - deep_ring * 30.0f;
+                        wg += spec * 62.0f + foam * 125.0f - deep_ring * 20.0f;
+                        wb += spec * 48.0f + foam * 95.0f  + deep_ring * 12.0f;
+                        /* Soft shoreline blend */
+                        float wa = clamp01((wdepth - 0.055f) / 0.08f);
+                        br = br * (1.0f - wa) + wr * wa;
+                        bg = bg * (1.0f - wa) + wg * wa;
+                        bb = bb * (1.0f - wa) + wb * wa;
+                    }
+                }
 
                 /* Fast grid-raymarched soft cast shadow from terrain ridges along NW sun vector */
                 float shadow = 1.0f;
                 if (terrain_on && pgrid) {
-                    float ray_step = 8.0f;
-                    float sun_rise = 0.044f;
-                    for (int s = 1; s <= 9; ++s) {
+                    float ray_step = 10.0f;
+                    float sun_rise = 0.040f;
+                    for (int s = 1; s <= 10; ++s) {
                         float dist = (float)s * ray_step;
                         float rx = wx + sun_x * dist;
                         float ry = wy + sun_y * dist;
@@ -332,75 +473,149 @@ const uint8_t *scene_get_baked_terrain(World *world, int w, int h, uint64_t *out
                         float rz = sample_grid_bilerp(pgrid, GW, GH, rx, ry);
                         float occl = rz - (phys_z + dist * sun_rise);
                         if (occl > 0.0f) {
-                            float sh = 1.0f - clamp01(occl * 1.55f) * (1.0f - (float)s * 0.07f);
+                            float sh = 1.0f - clamp01(occl * 1.45f) * (1.0f - (float)s * 0.065f);
                             if (sh < shadow) shadow = sh;
                         }
                     }
                 }
 
-                /* 3D Extruded Stone Bastion / Canyon Monolith Shadows & Geometry */
-                int inside_wall = 0;
+                /* Castle Tower Ground Cast Shadows & Base Ambient Occlusion */
                 float wall_ao = 1.0f;
+                for (int ti = 0; ti < n_towers; ++ti) {
+                    const WorldCastleTower *tw = &towers[ti];
+                    float tsx = wx - (tw->x + 15.0f);
+                    float tsy = wy - (tw->y + 14.0f);
+                    float tsd = (tw->shape == 1)
+                                ? fmaxf(fabsf(tsx), fabsf(tsy))
+                                : sqrtf(tsx * tsx + tsy * tsy);
+                    if (tsd < tw->radius + 10.0f) {
+                        float shk = 0.45f + 0.55f * clamp01((tsd - tw->radius * 0.72f) / 14.0f);
+                        if (shk < shadow) shadow = shk;
+                    }
+                    float tdx = wx - tw->x;
+                    float tdy = wy - tw->y;
+                    float td = (tw->shape == 1)
+                               ? fmaxf(fabsf(tdx), fabsf(tdy))
+                               : sqrtf(tdx * tdx + tdy * tdy);
+                    if (td >= tw->radius && td < tw->radius + 10.0f) {
+                        float aok = 0.68f + 0.32f * clamp01((td - tw->radius) / 10.0f);
+                        if (aok < wall_ao) wall_ao = aok;
+                    }
+                }
+
+                /* 3D Extruded Medieval Castle Curtain Walls & Canyon Bastion Monoliths */
+                int inside_wall = 0;
                 for (int bi = 0; bi < nboxes; ++bi) {
                     const WallBox *wb = &boxes[bi];
-                    float sx0 = wb->x0 + 16.0f, sy0 = wb->y0 + 15.0f;
-                    float sx1 = wb->x1 + 16.0f, sy1 = wb->y1 + 15.0f;
+                    float sh_ox = box_is_castle[bi] ? 18.0f : 16.0f;
+                    float sh_oy = box_is_castle[bi] ? 16.0f : 15.0f;
+                    float sx0 = wb->x0 + sh_ox, sy0 = wb->y0 + sh_oy;
+                    float sx1 = wb->x1 + sh_ox, sy1 = wb->y1 + sh_oy;
                     float sdx = fmaxf(fmaxf(sx0 - wx, 0.0f), wx - sx1);
                     float sdy = fmaxf(fmaxf(sy0 - wy, 0.0f), wy - sy1);
                     float sdist = sqrtf(sdx * sdx + sdy * sdy);
-                    if (sdist < 9.5f) {
-                        float sh_k = 0.52f + 0.48f * clamp01(sdist / 9.5f);
+                    if (sdist < 10.5f) {
+                        float sh_k = 0.48f + 0.52f * clamp01(sdist / 10.5f);
                         if (sh_k < shadow) shadow = sh_k;
                     }
                     float bdx = fmaxf(fmaxf(wb->x0 - wx, 0.0f), wx - wb->x1);
                     float bdy = fmaxf(fmaxf(wb->y0 - wy, 0.0f), wy - wb->y1);
                     float bdist = sqrtf(bdx * bdx + bdy * bdy);
-                    if (bdist > 0.0f && bdist < 10.5f) {
-                        float ao_k = 0.70f + 0.30f * clamp01(bdist / 10.5f);
+                    if (bdist > 0.0f && bdist < 11.0f) {
+                        float ao_k = 0.68f + 0.32f * clamp01(bdist / 11.0f);
                         if (ao_k < wall_ao) wall_ao = ao_k;
                     }
 
-                    float crag = (smooth_vnoise(wx * 0.14f + 5.0f, wy * 0.14f - 3.0f) - 0.5f) * 3.8f;
-                    if (wx >= wb->x0 - 1.5f + crag && wx <= wb->x1 + 1.5f + crag &&
-                        wy >= wb->y0 - 1.5f + crag && wy <= wb->y1 + 1.5f + crag) {
-                        inside_wall = 1;
-                        float d_l = wx - (wb->x0 - 1.5f + crag);
-                        float d_r = (wb->x1 + 1.5f + crag) - wx;
-                        float d_t = wy - (wb->y0 - 1.5f + crag);
-                        float d_b = (wb->y1 + 1.5f + crag) - wy;
-                        float d_edge = fminf(fminf(d_l, d_r), fminf(d_t, d_b));
+                    if (box_is_castle[bi]) {
+                        /* Crisp Architectural Medieval Stone Castle Curtain Wall with Battlements! */
+                        if (wx >= wb->x0 - 0.5f && wx <= wb->x1 + 0.5f &&
+                            wy >= wb->y0 - 0.5f && wy <= wb->y1 + 0.5f) {
+                            inside_wall = 1;
+                            float d_l = wx - wb->x0;
+                            float d_r = wb->x1 - wx;
+                            float d_t = wy - wb->y0;
+                            float d_b = wb->y1 - wy;
+                            float d_edge = fminf(fminf(d_l, d_r), fminf(d_t, d_b));
+                            int horiz = (wb->x1 - wb->x0) >= (wb->y1 - wb->y0);
 
-                        float rn1 = fbm3(wx * 0.09f + 1.3f, wy * 0.09f + 8.7f);
-                        float rn2 = smooth_vnoise(wx * 0.38f, wy * 0.38f);
-                        float crack = fabsf(sinf(wx * 0.18f + wy * 0.11f + rn1 * 6.5f));
-                        float cleft = crack < 0.13f ? (0.65f + 0.35f * (crack / 0.13f)) : 1.0f;
+                            /* Coursed ashlar limestone blocks */
+                            float along = horiz ? wx : wy;
+                            float across = horiz ? wy : wx;
+                            float blk = fmodf(along, 16.0f);
+                            float cr = 152.0f, cg = 146.0f, cb = 136.0f;
+                            if (box_is_keep[bi]) { cr = 138.0f; cg = 136.0f; cb = 132.0f; }
+                            float rn = (smooth_vnoise(wx * 0.28f, wy * 0.28f) - 0.5f) * 20.0f;
+                            cr += rn; cg += rn * 0.95f; cb += rn * 0.90f;
 
-                        float wr = (120.0f + rn1 * 38.0f + (rn2 - 0.5f) * 18.0f) * cleft;
-                        float wg = (112.0f + rn1 * 32.0f + (rn2 - 0.5f) * 16.0f) * cleft;
-                        float wb_c = (101.0f + rn1 * 24.0f + (rn2 - 0.5f) * 14.0f) * cleft;
-
-                        float bevel = 1.0f;
-                        if (d_edge < 7.5f) {
-                            int is_nw = (d_l < 7.5f && d_l <= d_r) || (d_t < 7.5f && d_t <= d_b);
-                            int is_se = (d_r < 7.5f && d_r <  d_l) || (d_b < 7.5f && d_b <  d_t);
-                            if (is_se) {
-                                bevel = 0.46f + 0.44f * clamp01(d_edge / 7.5f);
-                            } else if (is_nw) {
-                                bevel = 1.28f - 0.20f * clamp01(d_edge / 7.5f);
+                            /* Crenellated merlons along outer rim & recessed stone parapet walkway */
+                            int is_merlon = (d_edge < 5.5f) && (blk < 9.5f);
+                            int is_walk   = (d_edge >= 5.5f);
+                            float shade_w = 1.0f;
+                            if (is_merlon) {
+                                shade_w = 1.20f;
+                                if (d_r < 5.5f || d_b < 5.5f) shade_w = 0.72f;
+                                if (blk < 1.2f || blk > 8.4f) shade_w *= 0.78f;
+                            } else if (is_walk) {
+                                /* Recessed battlement parapet walk */
+                                shade_w = 0.86f;
+                                if (fmodf(along + 8.0f, 16.0f) < 1.3f || fmodf(across, 9.0f) < 1.1f) {
+                                    shade_w *= 0.82f;
+                                }
+                            } else {
+                                /* Embrasure gap between merlons */
+                                shade_w = 0.64f;
                             }
-                        } else {
-                            float moss = clamp01((rn1 - 0.56f) * 3.0f);
-                            wr = wr * (1.0f - moss * 0.45f) + 84.0f * (moss * 0.45f);
-                            wg = wg * (1.0f - moss * 0.45f) + 102.0f * (moss * 0.45f);
-                            wb_c = wb_c * (1.0f - moss * 0.45f) + 70.0f * (moss * 0.45f);
-                            bevel = 1.10f;
-                        }
-                        if (d_edge < 1.6f) bevel *= 0.58f;
+                            if (d_edge < 1.4f) shade_w *= 0.54f;
 
-                        br = wr * bevel + grain * 5.0f;
-                        bg = wg * bevel + grain * 5.0f;
-                        bb = wb_c * bevel + grain * 4.0f;
-                        break;
+                            br = cr * shade_w + grain * 4.0f;
+                            bg = cg * shade_w + grain * 4.0f;
+                            bb = cb * shade_w + grain * 3.5f;
+                            break;
+                        }
+                    } else {
+                        /* Craggy Natural Canyon Rock Bastion */
+                        float crag = (smooth_vnoise(wx * 0.14f + 5.0f, wy * 0.14f - 3.0f) - 0.5f) * 3.8f;
+                        if (wx >= wb->x0 - 1.5f + crag && wx <= wb->x1 + 1.5f + crag &&
+                            wy >= wb->y0 - 1.5f + crag && wy <= wb->y1 + 1.5f + crag) {
+                            inside_wall = 1;
+                            float d_l = wx - (wb->x0 - 1.5f + crag);
+                            float d_r = (wb->x1 + 1.5f + crag) - wx;
+                            float d_t = wy - (wb->y0 - 1.5f + crag);
+                            float d_b = (wb->y1 + 1.5f + crag) - wy;
+                            float d_edge = fminf(fminf(d_l, d_r), fminf(d_t, d_b));
+
+                            float rn1 = fbm3(wx * 0.09f + 1.3f, wy * 0.09f + 8.7f);
+                            float rn2 = smooth_vnoise(wx * 0.38f, wy * 0.38f);
+                            float crack = fabsf(sinf(wx * 0.18f + wy * 0.11f + rn1 * 6.5f));
+                            float cleft = crack < 0.13f ? (0.65f + 0.35f * (crack / 0.13f)) : 1.0f;
+
+                            float wr = (120.0f + rn1 * 38.0f + (rn2 - 0.5f) * 18.0f) * cleft;
+                            float wg = (112.0f + rn1 * 32.0f + (rn2 - 0.5f) * 16.0f) * cleft;
+                            float wb_c = (101.0f + rn1 * 24.0f + (rn2 - 0.5f) * 14.0f) * cleft;
+
+                            float bevel = 1.0f;
+                            if (d_edge < 7.5f) {
+                                int is_nw = (d_l < 7.5f && d_l <= d_r) || (d_t < 7.5f && d_t <= d_b);
+                                int is_se = (d_r < 7.5f && d_r <  d_l) || (d_b < 7.5f && d_b <  d_t);
+                                if (is_se) {
+                                    bevel = 0.46f + 0.44f * clamp01(d_edge / 7.5f);
+                                } else if (is_nw) {
+                                    bevel = 1.28f - 0.20f * clamp01(d_edge / 7.5f);
+                                }
+                            } else {
+                                float moss = clamp01((rn1 - 0.56f) * 3.0f);
+                                wr = wr * (1.0f - moss * 0.45f) + 84.0f * (moss * 0.45f);
+                                wg = wg * (1.0f - moss * 0.45f) + 102.0f * (moss * 0.45f);
+                                wb_c = wb_c * (1.0f - moss * 0.45f) + 70.0f * (moss * 0.45f);
+                                bevel = 1.10f;
+                            }
+                            if (d_edge < 1.6f) bevel *= 0.58f;
+
+                            br = wr * bevel + grain * 5.0f;
+                            bg = wg * bevel + grain * 5.0f;
+                            bb = wb_c * bevel + grain * 4.0f;
+                            break;
+                        }
                     }
                 }
 
@@ -427,14 +642,14 @@ const uint8_t *scene_get_baked_terrain(World *world, int w, int h, uint64_t *out
                     }
                 }
 
-                if (!inside_wall) {
+                if (!inside_wall && !is_water) {
                     /* Golden-hour key light + cool blue-slate hemisphere ambient fill */
                     float ndotl = nx * sun_x + ny * sun_y + nz * sun_z;
                     float diff = clamp01(ndotl);
                     float direct = diff * shadow;
 
-                    float lit_r = 0.46f + direct * 0.80f;
-                    float lit_g = 0.50f + direct * 0.70f;
+                    float lit_r = 0.48f + direct * 0.78f;
+                    float lit_g = 0.51f + direct * 0.68f;
                     float lit_b = 0.56f + direct * 0.54f;
 
                     float valley_ao = (0.90f + 0.12f * elev) * wall_ao;
@@ -443,7 +658,7 @@ const uint8_t *scene_get_baked_terrain(World *world, int w, int h, uint64_t *out
                     bb *= lit_b * valley_ao;
 
                     /* Subtle antique-ink topographic contours */
-                    if (terrain_on && phys_z > 0.30f && rock_t < 0.45f) {
+                    if (terrain_on && phys_z > 0.35f && rock_t < 0.45f && surf != TERRAIN_CASTLE_FLOOR) {
                         float f1 = fabsf(phys_z - roundf(phys_z));
                         float band = 0.024f + slope * 0.028f;
                         if (f1 < band) {
@@ -453,23 +668,26 @@ const uint8_t *scene_get_baked_terrain(World *world, int w, int h, uint64_t *out
                             bb *= (1.0f - a);
                         }
                     }
+                } else if (is_water) {
+                    float wsh = 0.72f + 0.28f * shadow;
+                    br *= wsh; bg *= wsh; bb *= wsh;
                 }
 
                 /* Soft cinematic warm-dark atmospheric vignette around battlefield edges */
                 float vx = (wx / (float)WIN_WIDTH)  * 2.0f - 1.0f;
                 float vy = (wy / (float)WIN_HEIGHT) * 2.0f - 1.0f;
                 float r2 = vx * vx * 0.85f + vy * vy * 0.85f;
-                float vig = 1.0f - clamp01((r2 - 0.50f) * 0.36f);
+                float vig = 1.0f - clamp01((r2 - 0.52f) * 0.32f);
                 br *= vig; bg *= vig; bb *= vig;
 
                 /* Refined dark antique-bronze inner frame rule */
                 float edge_px = fminf(fminf(wx, (float)WIN_WIDTH - wx),
                                       fminf(wy, (float)WIN_HEIGHT - wy));
-                if (edge_px < 2.2f) {
+                if (edge_px < 2.5f) {
                     br = br * 0.32f + 16.0f;
                     bg = bg * 0.32f + 18.0f;
                     bb = bb * 0.32f + 22.0f;
-                } else if (edge_px >= 4.0f && edge_px <= 5.2f) {
+                } else if (edge_px >= 4.5f && edge_px <= 6.0f) {
                     br = br * 0.68f + 56.0f;
                     bg = bg * 0.68f + 46.0f;
                     bb = bb * 0.68f + 28.0f;
@@ -482,7 +700,7 @@ const uint8_t *scene_get_baked_terrain(World *world, int w, int h, uint64_t *out
             }
         }
 
-        /* Stamp painterly 2.5D perimeter woodland scrub tufts & mossy boulders (purely visual) */
+        /* Stamp painterly perimeter boulders & scrub */
         for (int pi = 0; pi < nprops; ++pi) {
             const MapProp *mp = &props[pi];
             float pcx = mp->x / sx_scale;
@@ -502,12 +720,10 @@ const uint8_t *scene_get_baked_terrain(World *world, int w, int h, uint64_t *out
                 for (int px = bx0; px <= bx1; ++px) {
                     float dx = ((float)px - pcx) / prx;
                     float dy = ((float)py - pcy) / pry;
-                    /* SE cast shadow */
-                    float sdx = dx - 0.55f;
-                    float sdy = dy - 0.50f;
+                    float sdx = dx - 0.55f, sdy = dy - 0.50f;
                     float sd = sqrtf(sdx * sdx + sdy * sdy);
                     if (sd < 1.05f) {
-                        float sa = (1.0f - sd / 1.05f) * 0.36f;
+                        float sa = (1.0f - sd / 1.05f) * 0.34f;
                         size_t idx = ((size_t)py * (size_t)w + (size_t)px) * 3u;
                         t_cache[idx]     = (uint8_t)((float)t_cache[idx]     * (1.0f - sa));
                         t_cache[idx + 1] = (uint8_t)((float)t_cache[idx + 1] * (1.0f - sa));
@@ -523,12 +739,10 @@ const uint8_t *scene_get_baked_terrain(World *world, int w, int h, uint64_t *out
                         float lit = clamp01(0.55f - dx * 0.38f - dy * 0.36f + (1.0f - d) * 0.25f);
                         float cr, cg, cb;
                         if (mp->kind == 0) {
-                            /* Sunlit Mediterranean olive/cypress foliage */
                             cr = 46.0f + lit * 48.0f + sv * 12.0f;
                             cg = 64.0f + lit * 56.0f + sv * 10.0f;
                             cb = 38.0f + lit * 28.0f;
                         } else {
-                            /* Weathered grey-ochre stone boulder */
                             cr = 86.0f + lit * 68.0f + sv * 10.0f;
                             cg = 82.0f + lit * 62.0f + sv * 8.0f;
                             cb = 74.0f + lit * 52.0f + sv * 6.0f;
@@ -542,8 +756,121 @@ const uint8_t *scene_get_baked_terrain(World *world, int w, int h, uint64_t *out
             }
         }
 
+        /* Stamp physical tactical Bushes (multi-lobed dappled bramble thickets on ground layer) */
+        int nbushes = world_bush_count(world);
+        for (int bi = 0; bi < nbushes; ++bi) {
+            WorldBush bsh;
+            if (!world_bush_info(world, bi, &bsh)) continue;
+            float pcx = bsh.x / sx_scale;
+            float pcy = bsh.y / sy_scale;
+            float prx = bsh.radius / sx_scale;
+            float pry = bsh.radius / sy_scale;
+            int bx0 = (int)floorf(pcx - prx * 1.4f), bx1 = (int)ceilf(pcx + prx * 1.8f);
+            int by0 = (int)floorf(pcy - pry * 1.4f), by1 = (int)ceilf(pcy + pry * 1.8f);
+            if (bx0 < 3) bx0 = 3;
+            if (by0 < 3) by0 = 3;
+            if (bx1 >= w - 3) bx1 = w - 4;
+            if (by1 >= h - 3) by1 = h - 4;
+            float sv = (float)bsh.shade * (1.0f / 255.0f);
+            for (int py = by0; py <= by1; ++py) {
+                for (int px = bx0; px <= bx1; ++px) {
+                    float dx = ((float)px - pcx) / prx;
+                    float dy = ((float)py - pcy) / pry;
+                    float sdx = dx - 0.35f, sdy = dy - 0.32f;
+                    float sd = sqrtf(sdx * sdx + sdy * sdy);
+                    if (sd < 1.05f) {
+                        float sa = (1.0f - sd / 1.05f) * 0.32f;
+                        size_t idx = ((size_t)py * (size_t)w + (size_t)px) * 3u;
+                        t_cache[idx]     = (uint8_t)((float)t_cache[idx]     * (1.0f - sa));
+                        t_cache[idx + 1] = (uint8_t)((float)t_cache[idx + 1] * (1.0f - sa));
+                        t_cache[idx + 2] = (uint8_t)((float)t_cache[idx + 2] * (1.0f - sa));
+                    }
+                    float ang = atan2f(dy, dx);
+                    float lobe = 0.80f + 0.18f * sinf(ang * 5.0f + sv * 6.28f)
+                                       + 0.08f * cosf(ang * 9.0f - sv * 4.0f);
+                    float d = sqrtf(dx * dx + dy * dy) / lobe;
+                    if (d < 1.0f) {
+                        float dapple = smooth_vnoise((float)px * 0.28f + sv * 17.0f, (float)py * 0.28f);
+                        float cov = clamp01((1.0f - d) * 2.6f) * (0.68f + 0.26f * dapple);
+                        float lit = clamp01(0.50f - dx * 0.35f - dy * 0.35f + dapple * 0.30f);
+                        float cr = 44.0f + lit * 56.0f + sv * 14.0f;
+                        float cg = 72.0f + lit * 68.0f + sv * 10.0f;
+                        float cb = 34.0f + lit * 26.0f;
+                        size_t idx = ((size_t)py * (size_t)w + (size_t)px) * 3u;
+                        t_cache[idx]     = (uint8_t)clamp255((float)t_cache[idx]     * (1.0f - cov) + cr * cov);
+                        t_cache[idx + 1] = (uint8_t)clamp255((float)t_cache[idx + 1] * (1.0f - cov) + cg * cov);
+                        t_cache[idx + 2] = (uint8_t)clamp255((float)t_cache[idx + 2] * (1.0f - cov) + cb * cov);
+                    }
+                }
+            }
+        }
+
+        /* Stamp physical Tree SE Canopy Shadows & Solid Brown Trunks on ground layer */
+        int ntrees = world_tree_count(world);
+        for (int ti = 0; ti < ntrees; ++ti) {
+            WorldTree tr;
+            if (!world_tree_info(world, ti, &tr)) continue;
+            /* Canopy cast shadow offset SE (+canopy_r*0.48, +canopy_r*0.42) */
+            float sh_cx = (tr.x + tr.canopy_r * 0.48f) / sx_scale;
+            float sh_cy = (tr.y + tr.canopy_r * 0.42f) / sy_scale;
+            float sh_rx = (tr.canopy_r * 1.05f) / sx_scale;
+            float sh_ry = (tr.canopy_r * 0.92f) / sy_scale;
+            int sx0 = (int)floorf(sh_cx - sh_rx), sx1 = (int)ceilf(sh_cx + sh_rx);
+            int sy0 = (int)floorf(sh_cy - sh_ry), sy1 = (int)ceilf(sh_cy + sh_ry);
+            if (sx0 < 3) sx0 = 3;
+            if (sy0 < 3) sy0 = 3;
+            if (sx1 >= w - 3) sx1 = w - 4;
+            if (sy1 >= h - 3) sy1 = h - 4;
+            for (int py = sy0; py <= sy1; ++py) {
+                for (int px = sx0; px <= sx1; ++px) {
+                    float dx = ((float)px - sh_cx) / sh_rx;
+                    float dy = ((float)py - sh_cy) / sh_ry;
+                    float d = sqrtf(dx * dx + dy * dy);
+                    if (d < 1.0f) {
+                        float sa = (1.0f - d * d) * 0.34f;
+                        size_t idx = ((size_t)py * (size_t)w + (size_t)px) * 3u;
+                        t_cache[idx]     = (uint8_t)((float)t_cache[idx]     * (1.0f - sa));
+                        t_cache[idx + 1] = (uint8_t)((float)t_cache[idx + 1] * (1.0f - sa));
+                        t_cache[idx + 2] = (uint8_t)((float)t_cache[idx + 2] * (1.0f - sa));
+                    }
+                }
+            }
+            /* Solid bark trunk circle at exact physical (tr.x, tr.y, tr.trunk_r) */
+            float tcx = tr.x / sx_scale;
+            float tcy = tr.y / sy_scale;
+            float trx = fmaxf(2.0f, tr.trunk_r / sx_scale);
+            float try_ = fmaxf(2.0f, tr.trunk_r / sy_scale);
+            int bx0 = (int)floorf(tcx - trx - 2.0f), bx1 = (int)ceilf(tcx + trx + 2.0f);
+            int by0 = (int)floorf(tcy - try_ - 2.0f), by1 = (int)ceilf(tcy + try_ + 2.0f);
+            if (bx0 < 3) bx0 = 3;
+            if (by0 < 3) by0 = 3;
+            if (bx1 >= w - 3) bx1 = w - 4;
+            if (by1 >= h - 3) by1 = h - 4;
+            for (int py = by0; py <= by1; ++py) {
+                for (int px = bx0; px <= bx1; ++px) {
+                    float dx = ((float)px - tcx) / trx;
+                    float dy = ((float)py - tcy) / try_;
+                    float d = sqrtf(dx * dx + dy * dy);
+                    if (d < 1.15f) {
+                        float cov = clamp01((1.15f - d) * 2.8f);
+                        float lit = clamp01(0.55f - dx * 0.4f - dy * 0.4f);
+                        float cr = 56.0f + lit * 44.0f;
+                        float cg = 38.0f + lit * 28.0f;
+                        float cb = 24.0f + lit * 16.0f;
+                        size_t idx = ((size_t)py * (size_t)w + (size_t)px) * 3u;
+                        t_cache[idx]     = (uint8_t)clamp255((float)t_cache[idx]     * (1.0f - cov) + cr * cov);
+                        t_cache[idx + 1] = (uint8_t)clamp255((float)t_cache[idx + 1] * (1.0f - cov) + cg * cov);
+                        t_cache[idx + 2] = (uint8_t)clamp255((float)t_cache[idx + 2] * (1.0f - cov) + cb * cov);
+                    }
+                }
+            }
+        }
+
         free(pgrid);
         free(vgrid);
+        free(wgrid);
+        free(rgrid);
+        free(fgrid);
     }
     if (out_version) *out_version = t_ver;
     return t_cache;
@@ -1333,6 +1660,104 @@ void scene_draw_world_ex(const DrawOps *ops, World *world, const Scenario *scena
             float d = rad * 0.75f;
             ops->thick_line(ops->ctx, px - d, py - d, px + d, py + d, 2.0f, 220, 40, 40);
             ops->thick_line(ops->ctx, px - d, py + d, px + d, py - d, 2.0f, 220, 40, 40);
+        }
+    }
+
+    /* 7b. Elevated 2.5D Castle Towers & Translucent Forest Tree Canopies (drawn over soldiers!) */
+    {
+        int n_towers = world_castle_tower_count(world);
+        for (int ti = 0; ti < n_towers; ++ti) {
+            WorldCastleTower tw;
+            if (!world_castle_tower_info(world, ti, &tw)) continue;
+            float tx = tw.x, ty = tw.y, tr = tw.radius;
+            uint8_t rr = (tw.faction == 1) ? 58  : (tw.faction == 2 ? 156 : 92);
+            uint8_t rg = (tw.faction == 1) ? 94  : (tw.faction == 2 ? 62  : 96);
+            uint8_t rb = (tw.faction == 1) ? 148 : (tw.faction == 2 ? 58  : 108);
+            if (tw.shape == 1) {
+                /* Square Keep Tower: dark outline -> ashlar stone -> merlon parapet -> slate hipped roof */
+                float r0 = tr + 1.5f;
+                float ox[4] = {tx - r0, tx + r0, tx + r0, tx - r0};
+                float oy[4] = {ty - r0, ty - r0, ty + r0, ty + r0};
+                op_poly_a(ops, ox, oy, 4, 34, 32, 30, 255);
+                float sx[4] = {tx - tr, tx + tr, tx + tr, tx - tr};
+                float sy[4] = {ty - tr, ty - tr, ty + tr, ty + tr};
+                op_poly_a(ops, sx, sy, 4, 152, 146, 136, 255);
+                float ri = tr * 0.68f;
+                float rx[4] = {tx - ri, tx + ri, tx + ri, tx - ri};
+                float ry[4] = {ty - ri, ty - ri, ty + ri, ty + ri};
+                op_poly_a(ops, rx, ry, 4, rr, rg, rb, 255);
+                /* NW highlight roof bevel */
+                float hx[3] = {tx - ri, tx + ri, tx};
+                float hy[3] = {ty - ri, ty - ri, ty};
+                op_poly_a(ops, hx, hy, 3, (uint8_t)fminf(255.0f, rr + 34), (uint8_t)fminf(255.0f, rg + 32),
+                          (uint8_t)fminf(255.0f, rb + 28), 220);
+                /* Corner merlons */
+                float mc = tr * 0.84f;
+                op_disk_a(ops, tx - mc, ty - mc, 3.2f, 192, 186, 174, 255);
+                op_disk_a(ops, tx + mc, ty - mc, 3.2f, 174, 168, 158, 255);
+                op_disk_a(ops, tx - mc, ty + mc, 3.2f, 164, 158, 148, 255);
+                op_disk_a(ops, tx + mc, ty + mc, 3.2f, 128, 122, 114, 255);
+                op_disk_a(ops, tx, ty, 3.0f, 232, 202, 118, 255);
+            } else {
+                /* Round Bastion Tower: stone drum -> machicolated rim -> conical turret roof */
+                op_disk_a(ops, tx, ty, tr + 1.5f, 36, 34, 32, 255);
+                op_disk_a(ops, tx, ty, tr, 148, 142, 132, 255);
+                op_disk_a(ops, tx - tr * 0.10f, ty - tr * 0.10f, tr * 0.88f, 174, 168, 156, 210);
+                /* Battlement merlons around perimeter */
+                for (int m = 0; m < 8; ++m) {
+                    float ang = (float)m * (6.2831853f / 8.0f);
+                    float mx = tx + cosf(ang) * (tr * 0.86f);
+                    float my = ty + sinf(ang) * (tr * 0.86f);
+                    uint8_t lit = (cosf(ang) + sinf(ang) < 0.0f) ? 196 : 126;
+                    op_disk_a(ops, mx, my, 2.8f, lit, (uint8_t)(lit - 6), (uint8_t)(lit - 14), 255);
+                }
+                /* Conical slate/terracotta roof + NW sunlit highlight + gilded finial */
+                op_disk_a(ops, tx, ty, tr * 0.66f, rr, rg, rb, 255);
+                op_disk_a(ops, tx - tr * 0.16f, ty - tr * 0.16f, tr * 0.36f,
+                          (uint8_t)fminf(255.0f, rr + 38), (uint8_t)fminf(255.0f, rg + 34),
+                          (uint8_t)fminf(255.0f, rb + 30), 210);
+                op_disk_a(ops, tx, ty, 2.8f, 238, 208, 122, 255);
+            }
+        }
+
+        /* Translucent 2.5D Tree Canopies above soldiers (oak, highland pine, russet autumn beech) */
+        int n_trees = world_tree_count(world);
+        for (int ti = 0; ti < n_trees; ++ti) {
+            WorldTree tr;
+            if (!world_tree_info(world, ti, &tr)) continue;
+            float cx = tr.x, cy = tr.y, cr = tr.canopy_r;
+            float sv = (float)tr.shade * (1.0f / 255.0f);
+            uint8_t r_dk, g_dk, b_dk, r_md, g_md, b_md, r_hi, g_hi, b_hi;
+            if (tr.kind == 1) {
+                /* Deep alpine pine */
+                r_dk = 24; g_dk = 54; b_dk = 32;
+                r_md = 38; g_md = 82; b_md = 46;
+                r_hi = 68; g_hi = 114; b_hi = 62;
+            } else if (tr.kind == 2) {
+                /* Warm russet-amber autumn beech */
+                r_dk = 96;  g_dk = 52;  b_dk = 24;
+                r_md = 152; g_md = 88;  b_md = 34;
+                r_hi = 204; g_hi = 142; b_hi = 54;
+            } else {
+                /* Sunlit Mediterranean oak */
+                r_dk = 34; g_dk = 66;  b_dk = 30;
+                r_md = 58; g_md = 102; b_md = 44;
+                r_hi = 98; g_hi = 142; b_hi = 62;
+            }
+            /* Base crown */
+            op_disk_a(ops, cx, cy, cr, r_dk, g_dk, b_dk, 172);
+            /* 4 organic foliage lobes */
+            for (int l = 0; l < 4; ++l) {
+                float ang = sv * 6.283f + (float)l * 1.5708f;
+                float lx = cx + cosf(ang) * cr * 0.36f;
+                float ly = cy + sinf(ang) * cr * 0.36f;
+                op_disk_a(ops, lx, ly, cr * 0.62f, r_md, g_md, b_md, 162);
+            }
+            /* Golden-hour NW sunlit crown highlight */
+            op_disk_a(ops, cx - cr * 0.28f, cy - cr * 0.28f, cr * 0.50f, r_hi, g_hi, b_hi, 155);
+            op_disk_a(ops, cx - cr * 0.38f, cy - cr * 0.36f, cr * 0.24f,
+                      (uint8_t)fminf(255.0f, r_hi + 32), (uint8_t)fminf(255.0f, g_hi + 28),
+                      (uint8_t)fminf(255.0f, b_hi + 20), 135);
         }
     }
 

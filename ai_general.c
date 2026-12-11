@@ -152,14 +152,12 @@ static float mob_point_edge_dist_m(const MobIntel *a, float qx, float qy, float 
 
 static int segment_clear_of_walls(const World *w, const Walls *walls,
                                   Vec2 a, Vec2 b, float near_clr) {
-    if (!walls_los_clear(walls, a.x, a.y, b.x, b.y)) return 0;
-    if (near_clr > 0.0f) {
-        const float ts[3] = { 0.25f, 0.50f, 0.75f };
-        for (int k = 0; k < 3; ++k) {
-            float sx = a.x + (b.x - a.x) * ts[k];
-            float sy = a.y + (b.y - a.y) * ts[k];
-            if (world_point_near_wall(w, sx, sy, near_clr)) return 0;
-        }
+    if (walls && walls->count > 0 && !walls_los_clear(walls, a.x, a.y, b.x, b.y)) return 0;
+    const float ts[5] = { 0.16f, 0.33f, 0.50f, 0.67f, 0.84f };
+    for (int k = 0; k < 5; ++k) {
+        float sx = a.x + (b.x - a.x) * ts[k];
+        float sy = a.y + (b.y - a.y) * ts[k];
+        if (world_point_impassable(w, sx, sy, near_clr)) return 0;
     }
     return 1;
 }
@@ -168,18 +166,19 @@ static void add_waypoint_cand(Vec2 *cands, int *n_cands, int max_cands,
                               const World *w, float x, float y, float wall_clr) {
     if (*n_cands >= max_cands) return;
     Vec2 p = clamp_map(x, y);
-    if (world_point_near_wall(w, p.x, p.y, wall_clr)) return;
+    if (world_point_impassable(w, p.x, p.y, wall_clr)) return;
     for (int i = 0; i < *n_cands; ++i) {
-        if (hypotf(cands[i].x - p.x, cands[i].y - p.y) < 14.0f) return;
+        if (hypotf(cands[i].x - p.x, cands[i].y - p.y) < 18.0f) return;
     }
     cands[(*n_cands)++] = p;
 }
 
-/* Wall/choke-aware waypointing: when direct LOS from `from` to `to` is blocked
-   by a wall, steer toward the best clear gap/choke portal instead of pushing into the wall. */
+/* Wall/lake/choke-aware waypointing: when direct LOS from `from` to `to` is blocked
+   by walls, towers, or deep lakes, steer toward the best clear gap/gate/causeway portal. */
 static Vec2 ai_route_around_walls(World *w, Vec2 from, Vec2 to, float S, float *io_facing) {
     Walls *walls = world_walls(w);
-    if (!walls || walls->count == 0) return to;
+    int has_obs = (walls && walls->count > 0) || world_has_landscape_features(w);
+    if (!has_obs) return to;
 
     float direct_d = hypotf(to.x - from.x, to.y - from.y);
     if (direct_d < 1.0f * S) return to;
@@ -192,19 +191,19 @@ static Vec2 ai_route_around_walls(World *w, Vec2 from, Vec2 to, float S, float *
     Vec2 cands[64];
     int n_cands = 0;
 
-    /* 1. Scan vertical & horizontal choke planes for contiguous wall-clear gap centers */
+    /* 1. Scan vertical & horizontal choke planes for contiguous impassable-clear gap centers */
     float mid_x = 0.5f * (from.x + to.x);
     float mid_y = 0.5f * (from.y + to.y);
     float pad_x = fminf(44.0f, 0.08f * (float)WIN_WIDTH);
     float pad_y = fminf(44.0f, 0.08f * (float)WIN_HEIGHT);
-    const int SAMPLES = 24;
+    const int SAMPLES = 40;
 
-    /* Vertical scan at mid_x (catches vertical gorge bastions like war_choke_pass) */
+    /* Vertical scan at mid_x (catches vertical gorge bastions, castle gates, and central lakes) */
     int in_gap = 0;
     float gap_start = 0.0f;
     for (int i = 0; i <= SAMPLES; ++i) {
         float y = pad_y + ((float)WIN_HEIGHT - 2.0f * pad_y) * ((float)i / (float)SAMPLES);
-        int clear = (i < SAMPLES) && !world_point_near_wall(w, mid_x, y, wall_clr);
+        int clear = (i < SAMPLES) && !world_point_impassable(w, mid_x, y, wall_clr);
         if (clear && !in_gap) {
             in_gap = 1;
             gap_start = y;
@@ -215,12 +214,12 @@ static Vec2 ai_route_around_walls(World *w, Vec2 from, Vec2 to, float S, float *
         }
     }
 
-    /* Horizontal scan at mid_y (catches horizontal wall dividers) */
+    /* Horizontal scan at mid_y (catches horizontal wall dividers and lakes) */
     in_gap = 0;
     gap_start = 0.0f;
     for (int i = 0; i <= SAMPLES; ++i) {
         float x = pad_x + ((float)WIN_WIDTH - 2.0f * pad_x) * ((float)i / (float)SAMPLES);
-        int clear = (i < SAMPLES) && !world_point_near_wall(w, x, mid_y, wall_clr);
+        int clear = (i < SAMPLES) && !world_point_impassable(w, x, mid_y, wall_clr);
         if (clear && !in_gap) {
             in_gap = 1;
             gap_start = x;
@@ -231,26 +230,28 @@ static Vec2 ai_route_around_walls(World *w, Vec2 from, Vec2 to, float S, float *
         }
     }
 
-    /* 2. Wall-endpoint clearance portals (handles thick box bastions and angled walls) */
-    for (size_t k = 0; k < walls->count && n_cands < 60; ++k) {
-        float wx1 = walls->x1[k], wy1 = walls->y1[k];
-        float wx2 = walls->x2[k], wy2 = walls->y2[k];
-        float dx = wx2 - wx1, dy = wy2 - wy1;
-        float wl = hypotf(dx, dy);
-        if (wl < 1e-3f) continue;
-        float tx = dx / wl, ty = dy / wl;
-        float nx = -ty, ny = tx;
-        /* Extend past both ends along the wall and diagonally outward */
-        add_waypoint_cand(cands, &n_cands, 64, w, wx1 - tx * corner_off, wy1 - ty * corner_off, wall_clr);
-        add_waypoint_cand(cands, &n_cands, 64, w, wx2 + tx * corner_off, wy2 + ty * corner_off, wall_clr);
-        add_waypoint_cand(cands, &n_cands, 64, w, wx1 - tx * corner_off + nx * corner_off,
-                          wy1 - ty * corner_off + ny * corner_off, wall_clr);
-        add_waypoint_cand(cands, &n_cands, 64, w, wx1 - tx * corner_off - nx * corner_off,
-                          wy1 - ty * corner_off - ny * corner_off, wall_clr);
-        add_waypoint_cand(cands, &n_cands, 64, w, wx2 + tx * corner_off + nx * corner_off,
-                          wy2 + ty * corner_off + ny * corner_off, wall_clr);
-        add_waypoint_cand(cands, &n_cands, 64, w, wx2 + tx * corner_off - nx * corner_off,
-                          wy2 + ty * corner_off - ny * corner_off, wall_clr);
+    /* 2. Wall-endpoint clearance portals (handles thick box bastions and castle walls) */
+    if (walls) {
+        for (size_t k = 0; k < walls->count && n_cands < 60; ++k) {
+            float wx1 = walls->x1[k], wy1 = walls->y1[k];
+            float wx2 = walls->x2[k], wy2 = walls->y2[k];
+            float dx = wx2 - wx1, dy = wy2 - wy1;
+            float wl = hypotf(dx, dy);
+            if (wl < 1e-3f) continue;
+            float tx = dx / wl, ty = dy / wl;
+            float nx = -ty, ny = tx;
+            /* Extend past both ends along the wall and diagonally outward */
+            add_waypoint_cand(cands, &n_cands, 64, w, wx1 - tx * corner_off, wy1 - ty * corner_off, wall_clr);
+            add_waypoint_cand(cands, &n_cands, 64, w, wx2 + tx * corner_off, wy2 + ty * corner_off, wall_clr);
+            add_waypoint_cand(cands, &n_cands, 64, w, wx1 - tx * corner_off + nx * corner_off,
+                              wy1 - ty * corner_off + ny * corner_off, wall_clr);
+            add_waypoint_cand(cands, &n_cands, 64, w, wx1 - tx * corner_off - nx * corner_off,
+                              wy1 - ty * corner_off - ny * corner_off, wall_clr);
+            add_waypoint_cand(cands, &n_cands, 64, w, wx2 + tx * corner_off + nx * corner_off,
+                              wy2 + ty * corner_off + ny * corner_off, wall_clr);
+            add_waypoint_cand(cands, &n_cands, 64, w, wx2 + tx * corner_off - nx * corner_off,
+                              wy2 + ty * corner_off - ny * corner_off, wall_clr);
+        }
     }
 
     /* 3. Pick lowest-cost reachable waypoint toward the destination */
@@ -261,11 +262,11 @@ static Vec2 ai_route_around_walls(World *w, Vec2 from, Vec2 to, float S, float *
         Vec2 wp = cands[i];
         float d1 = hypotf(wp.x - from.x, wp.y - from.y);
         if (d1 < 0.75f * S) continue;
-        if (!walls_los_clear(walls, from.x, from.y, wp.x, wp.y)) continue;
+        if (!segment_clear_of_walls(w, walls, from, wp, graze_clr * 0.5f)) continue;
         float d2 = hypotf(to.x - wp.x, to.y - wp.y);
-        int leg2_clear = walls_los_clear(walls, wp.x, wp.y, to.x, to.y);
+        int leg2_clear = segment_clear_of_walls(w, walls, wp, to, graze_clr * 0.5f);
         float cost = d1 + d2 + (leg2_clear ? 0.0f : 140.0f);
-        if (!world_point_near_wall(w, wp.x, wp.y, wide_clr)) cost -= 16.0f;
+        if (!world_point_impassable(w, wp.x, wp.y, wide_clr)) cost -= 16.0f;
         if (cost < best_cost) {
             best_cost = cost;
             best_i = i;
@@ -1758,7 +1759,8 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
             }
 
             /* Play 4: Disciplined Counter-Line (BRACE/ELASTIC vs PUSH, ROTATE vs sustained lines) */
-            float adv_m = fminf(6.8f, fmaxf(0.8f, d_primary + 0.5f));
+            float adv_cap = (d_primary > 18.0f) ? 14.0f : 6.8f;
+            float adv_m = fminf(adv_cap, fmaxf(0.8f, d_primary + 0.5f));
             int take_crest = (g.crest_affinity > 0.25f && crest_z > my_z + 0.35f && d_any < 10.0f);
             Vec2 y_pt = take_crest ? vec2(crest_x, crest_y)
                                    : vec2(me->cx + ux * adv_m * S, me->cy + uy * adv_m * S);
@@ -1790,7 +1792,8 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
             np++;
 
             /* Play 5: Aggressive Shock Push (breakthrough when outnumbering or Aggressive general) */
-            float push_m = fminf(8.5f, fmaxf(1.5f, d_primary + 0.8f));
+            float push_cap = (d_primary > 18.0f) ? 16.0f : 8.5f;
+            float push_m = fminf(push_cap, fmaxf(1.5f, d_primary + 0.8f));
             Vec2 push_pt = vec2(me->cx + ux * push_m * S, me->cy + uy * push_m * S);
             {
                 float f_adv  = 0.24f * norm01(force_ratio, 0.85f, 1.45f);
@@ -2146,11 +2149,14 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                 float prio_d = prio_is_routing ? mob_point_edge_dist_m(me, ptx, pty, S)
                                                : mob_edge_dist_m(me, &info[prio_t], S);
                 float prio_face = atan2f(pty - crest_y, ptx - crest_x);
+                int fac_role_a = world_faction_role(w, faction);
                 {
                     float f_crest = (crest_z > my_z + 0.20f)
                                     ? (0.18f * clampf_val(g.crest_affinity * 0.50f, 0.0f, 1.0f)) : 0.0f;
                     float f_duel  = (e_arch >= 0 && d_arch < 28.0f) ? 0.12f : 0.0f;
-                    float u = clampf_val(0.58f + f_crest + f_duel, 0.05f, 0.96f);
+                    float out_of_range_pen = (d_any > 32.0f && fac_role_a != FACTION_ROLE_DEFENDER)
+                                             ? (0.36f * norm01(d_any, 30.0f, 52.0f)) : 0.0f;
+                    float u = clampf_val(0.58f + f_crest + f_duel - out_of_range_pen, 0.05f, 0.96f);
                     plays[np].score = u * w_def;
                 }
                 plays[np].flex_m = 0.0f;
@@ -2166,11 +2172,12 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                 np++;
 
                 /* Play 3: Advance into preferred volley standoff (archer_standoff_m, edge-to-edge) */
-                float move_m = (d_any > g.archer_standoff_m + 1.5f) ? fminf(7.5f, d_any - g.archer_standoff_m) : 0.0f;
+                float max_step_m = (d_any > 34.0f) ? 16.0f : 9.0f;
+                float move_m = (d_any > g.archer_standoff_m + 1.5f) ? fminf(max_step_m, d_any - g.archer_standoff_m) : 0.0f;
                 {
-                    float u = clampf_val(0.26f + 0.56f * norm01(d_any - g.archer_standoff_m, 0.5f, 4.5f),
-                                         0.05f, 0.90f);
-                    plays[np].score = u * w_agg;
+                    float u = clampf_val(0.26f + 0.62f * norm01(d_any - g.archer_standoff_m, 0.5f, 6.0f),
+                                         0.05f, 0.94f);
+                    plays[np].score = u * fmaxf(w_agg, (d_any > 36.0f && fac_role_a != FACTION_ROLE_DEFENDER) ? 1.15f : w_agg);
                 }
                 plays[np].flex_m = 0.0f;
                 plays[np].play_type = AI_PLAY_ARCH_ADVANCE;

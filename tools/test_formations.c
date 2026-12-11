@@ -1458,6 +1458,168 @@ static void check_phase3_genome_and_scoring(void) {
     printf("  OK Phase 3 Genome Cleanup & Normalized Scoring: difficulty separation & Hammer-Anvil cav timing verified\n");
 }
 
+static void check_grand_landscape_physics(void) {
+    /* 1. Lake physics: deep water is impassable, shallow water slows wading, flow routes around lake */
+    {
+        World *w = world_create(128, 32);
+        assert(w != NULL);
+        world_seed(w, 301u);
+        world_set_evac_physics(w, 1, 3, 9.5f);
+        world_enable_combat(w, 1);
+
+        /* Paint a deep circular lake centered at (800, 500), radius 80px */
+        int fw = world_flow_width(), fh = world_flow_height();
+        for (int cy = 0; cy < fh; ++cy) {
+            float y = ((float)cy + 0.5f) * 8.0f;
+            for (int cx = 0; cx < fw; ++cx) {
+                float x = ((float)cx + 0.5f) * 8.0f;
+                float d = hypotf(x - 800.0f, y - 500.0f);
+                if (d < 85.0f) {
+                    float depth = 2.0f * (1.0f - d / 85.0f);
+                    world_set_water_depth(w, cx, cy, depth);
+                }
+            }
+        }
+        world_rebuild_landscape(w);
+        assert(world_is_connected(w, 500.0f, 500.0f, 1100.0f, 500.0f) == 1);
+
+        MobId m = mob_create(w, test_infantry());
+        world_place_in_mob(w, m, 2.3f, 680.0f, 500.0f);
+        mob_set_faction(w, m, 1);
+        mob_set_unit_type(w, m, UNIT_INFANTRY);
+        mob_set_goal(w, m, vec2(960.0f, 500.0f));
+        for (int st = 0; st < 260; ++st) {
+            world_step(w);
+            Swarm *s = world_swarm(w);
+            assert(world_water_depth_at(w, s->x[0], s->y[0]) < 0.92f); /* never enters deep water */
+        }
+        assert(world_nan_events(w) == 0);
+        world_destroy(w);
+    }
+
+    /* 2. Shallow wading vs open grass speed + Forest cavalry slowdown + Bush viscous drag */
+    {
+        World *w = world_create(64, 32);
+        assert(w != NULL);
+        world_seed(w, 302u);
+        world_set_evac_physics(w, 1, 3, 9.5f);
+        world_enable_combat(w, 1);
+
+        /* Lane 0 (y=200): open grass; Lane 1 (y=400): shallow water (0.55m);
+           Lane 2 (y=600): forest canopy; Lane 3 (y=800): dense bush */
+        int fw = world_flow_width(), fh = world_flow_height();
+        for (int cy = 0; cy < fh; ++cy) {
+            float y = ((float)cy + 0.5f) * 8.0f;
+            for (int cx = 0; cx < fw; ++cx) {
+                float x = ((float)cx + 0.5f) * 8.0f;
+                if (x >= 260.0f && x <= 700.0f) {
+                    if (fabsf(y - 400.0f) < 40.0f) world_set_water_depth(w, cx, cy, 0.55f);
+                    else if (fabsf(y - 600.0f) < 40.0f) world_set_terrain_type(w, cx, cy, TERRAIN_FOREST);
+                    else if (fabsf(y - 800.0f) < 40.0f) world_set_terrain_type(w, cx, cy, TERRAIN_BUSH);
+                }
+            }
+        }
+        world_rebuild_landscape(w);
+        MobId lanes[4];
+        float ys[4] = {200.0f, 400.0f, 600.0f, 800.0f};
+        for (int i = 0; i < 4; ++i) {
+            MobParams cp = test_infantry();
+            cp.v0 = 3.2f * 9.5f;
+            lanes[i] = mob_create(w, cp);
+            world_place_in_mob(w, lanes[i], 2.5f, 300.0f, ys[i]);
+            mob_set_faction(w, lanes[i], 1);
+            mob_set_unit_type(w, lanes[i], UNIT_CAVALRY);
+            mob_set_heading(w, lanes[i], vec2(1.0f, 0.0f));
+        }
+        for (int st = 0; st < 250; ++st) world_step(w);
+        Swarm *s = world_swarm(w);
+        assert(s->x[0] > s->x[1] + 20.0f); /* open faster than shallow water */
+        assert(s->x[0] > s->x[2] + 20.0f); /* open faster than forest for cavalry */
+        assert(s->x[0] > s->x[3] + 15.0f); /* open faster than bush */
+        printf("  OK Surface Drag (2.5s cav): open=+%.1fpx, shallow_water=+%.1fpx, forest=+%.1fpx, bush=+%.1fpx\n",
+               s->x[0] - 300.0f, s->x[1] - 300.0f, s->x[2] - 300.0f, s->x[3] - 300.0f);
+        world_destroy(w);
+    }
+
+    /* 3. Solid tree trunk & castle tower collision + bush ranged ambush concealment */
+    {
+        World *w = world_create(128, 32);
+        assert(w != NULL);
+        world_seed(w, 303u);
+        world_set_evac_physics(w, 1, 3, 9.5f);
+        world_enable_combat(w, 1);
+
+        world_add_tree(w, 400.0f, 300.0f, 5.0f, 18.0f, 0, 128);
+        world_add_castle_tower(w, 400.0f, 500.0f, 22.0f, 4.5f, 0, 2);
+        world_add_bush(w, 600.0f, 750.0f, 22.0f, 0.95f, 128);
+        world_rebuild_landscape(w);
+
+        /* Agent pushed straight at tree trunk & castle tower stays outside solid radii */
+        MobId m_tree = mob_create(w, test_infantry());
+        world_place_in_mob(w, m_tree, 2.3f, 380.0f, 300.0f);
+        mob_set_faction(w, m_tree, 1);
+        mob_set_goal(w, m_tree, vec2(420.0f, 300.0f));
+
+        MobId m_twr = mob_create(w, test_infantry());
+        world_place_in_mob(w, m_twr, 2.3f, 360.0f, 500.0f);
+        mob_set_faction(w, m_twr, 1);
+        mob_set_goal(w, m_twr, vec2(440.0f, 500.0f));
+
+        /* Bush concealment: Blue archers 19m (~180px) from Red unit hidden in bush cannot fire! */
+        MobId b_arc = mob_create(w, test_infantry());
+        mob_spawn_rect(w, b_arc, 24, region_rect(405.0f, 735.0f, 24.0f, 30.0f), 311u);
+        mob_set_faction(w, b_arc, 1);
+        mob_set_unit_type(w, b_arc, UNIT_ARCHER);
+        mob_hold(w, b_arc);
+
+        MobId r_bush = mob_create(w, test_infantry());
+        world_place_in_mob(w, r_bush, 2.3f, 600.0f, 750.0f);
+        mob_set_faction(w, r_bush, 2);
+        mob_set_unit_type(w, r_bush, UNIT_INFANTRY);
+        mob_hold(w, r_bush);
+
+        int ammo0 = mob_ammo_remaining(w, b_arc);
+        for (int st = 0; st < 160; ++st) {
+            world_step(w);
+            Swarm *s = world_swarm(w);
+            assert(hypotf(s->x[0] - 400.0f, s->y[0] - 300.0f) >= 5.5f);  /* outside trunk */
+            assert(hypotf(s->x[1] - 400.0f, s->y[1] - 500.0f) >= 23.0f); /* outside tower */
+        }
+        int ammo1 = mob_ammo_remaining(w, b_arc);
+        assert(ammo1 == ammo0); /* concealed in bush beyond 12.5m -> zero shots fired! */
+        assert(world_nan_events(w) == 0);
+        world_destroy(w);
+    }
+
+    /* 4. Default grand-map deployment separation prevents start-of-battle archer sniping */
+    {
+        World *w = world_create(256, 32);
+        assert(w != NULL);
+        world_seed(w, 304u);
+        world_set_evac_physics(w, 1, 3, 9.5f);
+        world_enable_combat(w, 1);
+        Region bz, rz;
+        world_deploy_zone(w, 1, &bz);
+        world_deploy_zone(w, 2, &rz);
+        assert(rz.x - (bz.x + bz.w) >= 500.0f); /* >= 52m no-man's-land separation */
+
+        MobId ba = mob_create(w, test_infantry());
+        mob_spawn_rect(w, ba, 30, region_rect(bz.x + bz.w - 60.0f, 450.0f, 40.0f, 100.0f), 321u);
+        mob_set_faction(w, ba, 1); mob_set_unit_type(w, ba, UNIT_ARCHER); mob_hold(w, ba);
+        MobId ra = mob_create(w, test_infantry());
+        mob_spawn_rect(w, ra, 30, region_rect(rz.x + 20.0f, 450.0f, 40.0f, 100.0f), 322u);
+        mob_set_faction(w, ra, 2); mob_set_unit_type(w, ra, UNIT_ARCHER); mob_hold(w, ra);
+        int b0 = mob_ammo_remaining(w, ba), r0 = mob_ammo_remaining(w, ra);
+        for (int st = 0; st < 120; ++st) world_step(w);
+        assert(mob_ammo_remaining(w, ba) == b0);
+        assert(mob_ammo_remaining(w, ra) == r0);
+        assert(world_arrow_count(w) == 0);
+        world_destroy(w);
+    }
+
+    printf("  OK Grand Landscape Physics: lakes, wading drag, tree trunks, bush concealment, castle towers & start-range safety verified\n");
+}
+
 int main(void) {
     const int ns[] = {1, 7, 15, 50, 137, 250};
     const int shapes[] = {FORM_LINE, FORM_WEDGE, FORM_RING, FORM_SQUARE, FORM_SKIRMISH};
@@ -1495,6 +1657,8 @@ int main(void) {
     check_phase2_ai_improvements();
     printf("=== Phase 3 Genome Cleanup & Normalized Scoring Tests ===\n");
     check_phase3_genome_and_scoring();
+    printf("=== Grand Landscapes Physics Tests (Lakes, Trees, Bushes, Castles & Start Range) ===\n");
+    check_grand_landscape_physics();
     printf("ALL FORMATION, DOCTRINE, HIERARCHY, WEGO & AI TESTS PASSED\n");
     return 0;
 }

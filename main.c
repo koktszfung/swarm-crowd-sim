@@ -81,7 +81,7 @@ static void camera_zoom_at(Camera *cam, float sx, float sy, float factor) {
 static void usage(void) {
     fprintf(stderr,
             "usage:\n"
-            "  ./main [--scenario NAME] [--wego] [--ai-vs-ai] [--seed S] [--steps N]\n"
+            "  ./main [--scenario NAME | --random-map] [--wego] [--ai-vs-ai] [--seed S] [--steps N]\n"
             "         [--blue-general STYLE] [--red-general STYLE]\n"
             "         [--blue-genome FILE]   [--red-genome FILE]\n"
             "  ./main --headless --scenario NAME --seed S --steps N [--wego] [--csv out.csv] [--frames dir] [--stride K]\n"
@@ -89,12 +89,12 @@ static void usage(void) {
             "  ./main --record NAME --seed S --out file.mp4\n"
             "  ./main --shot NAME --seed S --out file.ppm\n"
             "scenarios:\n"
-            "  war_shukai  |  war_ridge_assault  |  war_choke_pass  |  war_hammer_anvil\n"
+            "  war_shukai  |  war_ridge_assault  |  war_choke_pass  |  war_hammer_anvil  |  war_castle_siege  |  war_random\n"
             "controls:\n"
             "  Wheel / - =: zoom   WASD / Mid-Drag: pan   R: fit map   F: focus unit\n"
             "  LClick / Drag / 1-8: select units   RClick / RDrag: move, attack, or deploy line\n"
             "  Q/E/X: formation/doctrine/delay   U/M: split/merge   Enter: start/commit turn\n"
-            "  V: WEGO/Live   B: AI vs AI   Space: pause   [ ]: speed   F5-F8: maps   F1: FPS\n");
+            "  V: WEGO/Live   B: AI vs AI   Space: pause   [ ]: speed   F5-F9: maps   F10: random map   F1: FPS\n");
 }
 
 typedef struct {
@@ -254,6 +254,8 @@ static int parse_cli(int argc, char **argv, Cli *cli) {
             cli->red_gen.has_custom = 1;
             cli->red_gen.use_custom = 1;
             extract_genome_label(path, cli->red_gen.label, sizeof(cli->red_gen.label));
+        } else if (strcmp(argv[i], "--random-map") == 0) {
+            cli->scenario = "war_random";
         } else if (strcmp(argv[i], "--help") == 0) {
             usage();
             return 0;
@@ -263,7 +265,11 @@ static int parse_cli(int argc, char **argv, Cli *cli) {
             return 0;
         }
     }
-    if (!seed_set) cli->seed = cli->headless ? 1u : 0u;
+    if (!seed_set) {
+        int is_rand = cli->scenario &&
+                      (strcmp(cli->scenario, "war_random") == 0 || strcmp(cli->scenario, "random") == 0);
+        cli->seed = cli->headless ? 1u : (is_rand ? ((uint32_t)time(NULL) | 1u) : 0u);
+    }
     if (cli->bench || cli->record || cli->shot) return 1;
     if (cli->headless && (!cli->scenario || cli->steps <= 0)) {
         usage();
@@ -279,7 +285,7 @@ static const char *default_scenario(const Cli *cli) {
 }
 
 static int run_headless(const Cli *cli) {
-    World *world = world_create(4096, 256);
+    World *world = world_create(4096, 1024);
     if (!world) return 1;
     world_seed(world, cli->seed);
     Scenario *scenario = scenario_begin(world, cli->scenario, cli->seed);
@@ -414,11 +420,11 @@ static int run_bench(void) {
         if (cols > n) cols = n;
         int rows = (n + cols - 1) / cols;
         for (int i = 0; i < n; ++i) {
-            float x = 6.0f + (float)(i % cols) * (788.0f / (float)cols);
-            float y = 6.0f + (float)(i / cols) * (588.0f / (float)(rows > 1 ? rows : 1));
+            float x = 6.0f + (float)(i % cols) * (((float)WORLD_WIDTH - 12.0f) / (float)cols);
+            float y = 6.0f + (float)(i / cols) * (((float)WORLD_HEIGHT - 12.0f) / (float)(rows > 1 ? rows : 1));
             world_place_in_mob(world, id, 2.0f, x, y);
         }
-        mob_set_goal(world, id, vec2(400.0f, 300.0f));
+        mob_set_goal(world, id, vec2((float)WORLD_WIDTH * 0.5f, (float)WORLD_HEIGHT * 0.5f));
         for (int s = 0; s < 8; ++s) world_step(world);
         int steps = 40;
         double t0 = bench_now_ms();
@@ -468,7 +474,7 @@ static int run_bench(void) {
 
 static int run_record(const Cli *cli) {
     const char *out = cli->out ? cli->out : "out.mp4";
-    World *world = world_create(4096, 256);
+    World *world = world_create(4096, 1024);
     if (!world) return 1;
     world_seed(world, cli->seed);
     Scenario *scenario = scenario_begin(world, cli->scenario, cli->seed);
@@ -514,7 +520,7 @@ static int run_record(const Cli *cli) {
 
 static int run_shot(const Cli *cli) {
     const char *out = cli->out ? cli->out : "hud.ppm";
-    World *world = world_create(4096, 256);
+    World *world = world_create(4096, 1024);
     if (!world) return 1;
     world_seed(world, cli->seed);
     Scenario *scenario = scenario_begin(world, cli->scenario ? cli->scenario : "war_shukai", cli->seed);
@@ -1386,7 +1392,7 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
     camera_fit_world(world_camera, win_w, win_h, UI_TOP_H, UI_BOT_H);
-    world = world_create(4096, 256);
+    world = world_create(4096, 1024);
     if (!world) goto cleanup;
     world_seed(world, cli.seed);
     scenario = scenario_begin(world, scenario_name, cli.seed);
@@ -1466,7 +1472,7 @@ int main(int argc, char **argv) {
     if (cy_env && cy_env[0]) world_camera->target_y = world_camera->y = strtof(cy_env, NULL);
 
     /* Pre-warm baked 1200x900 diorama terrain before starting the interactive loop (zero frame-1 hitch) */
-    (void)scene_get_baked_terrain(world, (WIN_WIDTH * 3) / 2, (WIN_HEIGHT * 3) / 2, NULL);
+    (void)scene_get_baked_terrain(world, WIN_WIDTH, WIN_HEIGHT, NULL);
 
     bool running = true;
     SDL_Event event;
@@ -1954,20 +1960,28 @@ int main(int argc, char **argv) {
                 }
             }
         }
-        /* F5-F8 switch directly between the 4 battlefields */
+        /* F5-F9 switch battlefields; F10 generates a brand-new random grand landscape! */
         {
             int do_reload = 0;
-            const char *map_keys[4] = {"war_shukai", "war_ridge_assault", "war_choke_pass", "war_hammer_anvil"};
-            for (int mi = 0; mi < 4; ++mi) {
+            const char *map_keys[6] = {
+                "war_shukai", "war_ridge_assault", "war_choke_pass",
+                "war_hammer_anvil", "war_castle_siege", "war_random"
+            };
+            for (int mi = 0; mi < 6; ++mi) {
                 SDL_Scancode sc_k = (SDL_Scancode)(SDL_SCANCODE_F5 + mi);
                 if (curr_keys[sc_k] && !prev_keys[sc_k]) {
                     snprintf(scenario_name, sizeof(scenario_name), "%s", map_keys[mi]);
+                    if (mi == 5) {
+                        /* Roll a fresh seed on every F10 press for endless random maps */
+                        if (cli.seed == 0u) cli.seed = (uint32_t)time(NULL) | 1u;
+                        else cli.seed = (cli.seed * 1664525u + 1013904223u) | 1u;
+                    }
                     do_reload = 1;
                     break;
                 }
             }
             if (do_reload) {
-                World *rebuilt = world_create(4096, 256);
+                World *rebuilt = world_create(4096, 1024);
                 if (rebuilt) {
                     world_seed(rebuilt, cli.seed);
                     Scenario *next = scenario_begin(rebuilt, scenario_name, cli.seed);
