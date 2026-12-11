@@ -35,7 +35,7 @@ Swarm is a deterministic 2D/2.5D metric crowd and ancient/medieval combined-arms
 Linux (with SDL2, SDL2_ttf, and OpenMP):
 
 ```sh
-make          # builds ./main with -O2 -fopenmp -Wall -Wextra -Werror -std=c17
+make          # builds ./main with -O3 -fopenmp -Wall -Wextra -Werror -std=c17
 make test     # runs tools/test_formations.c and tools/test_regression.sh (OpenMP determinism, PPM shots)
 make bench    # builds & runs ./bench_balance --seeds 10 (headless round-robin pacing & balance benchmark)
 make train    # builds & runs ./train_general (headless GA trainer for GeneralGenome)
@@ -46,7 +46,7 @@ make asan     # AddressSanitizer + UBSan build
 Windows ([MSYS2](https://www.msys2.org/) `ucrt64`, with SDL2 and SDL2_ttf installed):
 
 ```sh
-gcc main.c swarm.c mob.c walls.c scenario.c scene_draw.c portrait_draw.c frames.c render.c ai_general.c -o main.exe -O2 -fopenmp -Wall -Wextra -std=c17 -LC:/msys64/ucrt64/lib -IC:/msys64/ucrt64/include/SDL2 -lmingw32 -lSDL2main -lSDL2 -lSDL2_ttf -lm
+gcc main.c swarm.c mob.c walls.c scenario.c scene_draw.c portrait_draw.c frames.c render.c vfx.c ai_general.c -o main.exe -O3 -fopenmp -Wall -Wextra -std=c17 -LC:/msys64/ucrt64/lib -IC:/msys64/ucrt64/include/SDL2 -lmingw32 -lSDL2main -lSDL2 -lSDL2_ttf -lm
 ```
 
 Zero third-party C source dependencies beyond SDL2, SDL2_ttf, and `libm`. On Windows, `C:\Windows\Fonts\ARIAL.TTF` is tried first; on Linux, Liberation Sans and DejaVu Sans are probed automatically.
@@ -104,10 +104,11 @@ Physics steps use a fixed `dt` of `0.01 s`. The PRNG (`xorshift32` in `common.h`
 | `mob.h` / `mob.c` | Unified metric Helbing + CSR spatial grid + OpenMP engine, anisotropic 2.5D Dijkstra flow fields, smoke/fire grid, corpse-density grid, combined-arms combat, dynamic split/merge, morale cohesion & on-map rallying, command hierarchies, tactical AI, WEGO orders |
 | `ai_general.h` / `ai_general.c` | Utility-scored & GA-evolvable AI General (`GeneralGenome` with 28 knobs; `GEN_TACTICIAN`, `GEN_AGGRESSIVE`, `GEN_DEFENSIVE`, `GEN_CHAMPION`) for pre-battle deployment, hierarchy construction, and blind WEGO planning |
 | `scenario.h` / `scenario.c` | `war_shukai`, `war_ridge_assault`, `war_choke_pass`, and `war_hammer_anvil` setups, deployment rects, timeout rules, metrics, HUD state, and CSV/CLI reporting |
-| `scene_draw.h` / `scene_draw.c` | Canonical `DrawOps` world renderer (pre-baked hillshaded terrain, smoke, damped soldier silhouettes & combat cues, ballistic arrows, King halos, repelled NATO banners, tiered WEGO overlays) |
-| `portrait_draw.h` / `portrait_draw.c` | Ancient-era geometric general portraits (`STRATEGIST`, `WARLORD`, `BASTION`) with live battlefield mood evaluation (`NEUTRAL`, `TRIUMPH`, `ALARMED`) |
-| `render.h` / `render.c` | Interactive SDL2 backend (alpha/polygon geometry, dashed rings, portrait backend, camera, glyph atlas) |
-| `frames.c` | Headless software rasterizer + PPM/video frame composer backed by `scene_draw_world` and `portrait_draw_general` |
+| `scene_draw.h` / `scene_draw.c` | Canonical `DrawOps` world renderer and cached golden-hour 2.5D diorama terrain + 3D extruded canyon wall baker |
+| `portrait_draw.h` / `portrait_draw.c` | Chiaroscuro sculpted general portraits (`STRATEGIST`, `WARLORD`, `BASTION`) with live battlefield mood evaluation (`NEUTRAL`, `TRIUMPH`, `ALARMED`) |
+| `vfx.h` / `vfx.c` | Visual-only real-time particle & decal engine (hoof/march dust, additive steel clash sparks, slash crescents, shield-block flares, battle scars, golden-hour motes, subtle impact shake) |
+| `render.h` / `render.c` | Single-atlas batched SDL2 `StudioRenderer` (procedural `1024x512` miniature & VFX atlas rendered via `SDL_RenderGeometry`), cached portrait textures, smooth damped camera, studio UI primitives |
+| `frames.c` | Headless software rasterizer + obsidian-gold PPM/video frame composer backed by `scene_draw_world` and `portrait_draw_general` |
 | `main.c` | CLI (`--headless`, `--shot`, `--record`, `--bench`, `--wego`, `--ai-vs-ai`, `--*-general`, `--*-genome`) and interactive SDL2 loop |
 | `tools/bench_balance.c` | Headless deterministic pacing, doctrine/formation round-robin, intended-counter, and AI General benchmark suite |
 | `tools/train_general.c` | Headless OpenMP battle-parallel Genetic Algorithm trainer for `GeneralGenome` with Hall-of-Fame evaluation |

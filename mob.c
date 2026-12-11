@@ -2396,49 +2396,6 @@ static float agent_aggression(const World *w, size_t a) {
     return m->params.aggression;
 }
 
-static void social_on(World *w, size_t a, size_t b) {
-    const Mob *m = mob_ptr_c(w, w->agent_mob[a]);
-    if (!m) return;
-    float A = m->params.A * m->params.aggression;
-    float B = m->params.B;
-    if (A <= 0.0f || B < 0.05f) return;
-    Swarm *s = w->swarm;
-    if (s->state[b] == AGENT_DEAD) return;
-    if (w->combat_enabled && s->state[a] == AGENT_ACTIVE && s->faction[a] != 0 && s->faction[b] != 0 &&
-        s->faction[a] != s->faction[b]) return;
-    if (s->group_id[a] >= 0 && s->group_id[a] == s->group_id[b]) A *= 0.35f;
-    if (m->rot_window > 0.0f && b < w->map_cap && w->agent_mob[a] == w->agent_mob[b]) A *= 0.35f;
-    float dx = s->x[b] - s->x[a];
-    float dy = s->y[b] - s->y[a];
-    float d2 = dx * dx + dy * dy;
-    float reach = s->r[a] + s->r[b] + 6.0f * B;
-    if (d2 < 1.0e-8f || d2 > reach * reach || d2 > CELL_DIM * CELL_DIM) return;
-    float d = sqrtf(d2);
-    float nx = dx / d;
-    float ny = dy / d;
-    float hx = w->desx[a];
-    float hy = w->desy[a];
-    float hlen = sqrtf(hx * hx + hy * hy);
-    if (hlen < 1.0e-3f) {
-        hx = s->vx[a];
-        hy = s->vy[a];
-        hlen = sqrtf(hx * hx + hy * hy);
-    }
-    float aniso = 1.0f;
-    if (hlen > 1.0e-3f) {
-        hx /= hlen;
-        hy /= hlen;
-        float cosphi = nx * hx + ny * hy;
-        if (cosphi > 1.0f) cosphi = 1.0f;
-        if (cosphi < -1.0f) cosphi = -1.0f;
-        aniso = aniso_lambda() + (1.0f - aniso_lambda()) * (0.5f * (1.0f + cosphi));
-    }
-    float arg = (s->r[a] + s->r[b] - d) / B;
-    if (arg > 3.0f) arg = 3.0f;
-    float push = A * expf(arg) * aniso;
-    s->ax[a] -= push * nx;
-    s->ay[a] -= push * ny;
-}
 
 static int segments_cross(float ax, float ay, float bx, float by, float cx, float cy, float dx, float dy) {
     float rx = bx - ax;
@@ -3267,6 +3224,8 @@ static void step_evac_physics(World *w) {
     size_t n = s->count < w->map_cap ? s->count : w->map_cap;
 
     /* 2-Tier Force Splitting (Pass 0, 100 Hz): compute slow social + 2.5D terrain forces once per step */
+    const float lam = aniso_lambda();
+    const float cell_dim2 = CELL_DIM * CELL_DIM;
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static) if(n >= 128)
 #endif
@@ -3293,34 +3252,98 @@ static void step_evac_physics(World *w) {
                 say -= (gy * inv_g) * slide * S;
             }
         }
-        /* Exponential social repulsion over 3x3 CSR cells */
+        /* Exponential social repulsion over 3x3 CSR cells (hoisted per-agent invariants + CSR-packed reads) */
         if (s->state[a] == AGENT_ACTIVE || s->state[a] == AGENT_ROUTING) {
-            s->ax[a] = 0.0f;
-            s->ay[a] = 0.0f;
-            int cx = (int)(s->x[a] * inv_cell);
-            int cy = (int)(s->y[a] * inv_cell);
-            if (cx < 0) cx = 0; else if (cx >= cw) cx = cw - 1;
-            if (cy < 0) cy = 0; else if (cy >= ch) cy = ch - 1;
-            int y0 = cy > 0 ? cy - 1 : 0;
-            int y1 = cy + 1 < ch ? cy + 1 : ch - 1;
-            int x0 = cx > 0 ? cx - 1 : 0;
-            int x1 = cx + 1 < cw ? cx + 1 : cw - 1;
-            for (int gy = y0; gy <= y1; ++gy) {
-                int row = gy * cw;
-                for (int gx = x0; gx <= x1; ++gx) {
-                    int end = w->csr_start[row + gx + 1];
-                    for (int k = w->csr_start[row + gx]; k < end; ++k) {
-                        size_t b = (size_t)w->csr_agents[k];
-                        if (b == a) continue;
-                        if (!w->fov_occlusion || !has_walls ||
-                            walls_los_clear(w->walls, s->x[a], s->y[a], s->x[b], s->y[b])) {
-                            social_on(w, a, b);
+            const Mob *ma = mob_ptr_c(w, w->agent_mob[a]);
+            float soc_ax = 0.0f;
+            float soc_ay = 0.0f;
+            if (ma) {
+                float A_base = ma->params.A * ma->params.aggression;
+                float B = ma->params.B;
+                if (A_base > 0.0f && B >= 0.05f) {
+                    float inv_B = 1.0f / B;
+                    float six_B = 6.0f * B;
+                    float axp = s->x[a];
+                    float ayp = s->y[a];
+                    float ar = s->r[a];
+                    uint8_t fac_a = s->faction[a];
+                    int active_a = (s->state[a] == AGENT_ACTIVE);
+                    int32_t gid_a = s->group_id[a];
+                    MobId mob_a = w->agent_mob[a];
+                    int in_rot = (ma->rot_window > 0.0f);
+
+                    float hx = w->desx[a];
+                    float hy = w->desy[a];
+                    float hlen = sqrtf(hx * hx + hy * hy);
+                    if (hlen < 1.0e-3f) {
+                        hx = s->vx[a];
+                        hy = s->vy[a];
+                        hlen = sqrtf(hx * hx + hy * hy);
+                    }
+                    int has_h = (hlen > 1.0e-3f);
+                    if (has_h) {
+                        hx /= hlen;
+                        hy /= hlen;
+                    }
+
+                    int cx = (int)(axp * inv_cell);
+                    int cy = (int)(ayp * inv_cell);
+                    if (cx < 0) cx = 0; else if (cx >= cw) cx = cw - 1;
+                    if (cy < 0) cy = 0; else if (cy >= ch) cy = ch - 1;
+                    int y0 = cy > 0 ? cy - 1 : 0;
+                    int y1 = cy + 1 < ch ? cy + 1 : ch - 1;
+                    int x0 = cx > 0 ? cx - 1 : 0;
+                    int x1 = cx + 1 < cw ? cx + 1 : cw - 1;
+                    for (int gy = y0; gy <= y1; ++gy) {
+                        int row = gy * cw;
+                        for (int gx = x0; gx <= x1; ++gx) {
+                            int end = w->csr_start[row + gx + 1];
+                            for (int k = w->csr_start[row + gx]; k < end; ++k) {
+                                size_t b = (size_t)w->csr_agents[k];
+                                if (b == a) continue;
+                                uint8_t fb = w->csr_faction[k];
+                                if (w->combat_enabled && active_a && fac_a != 0 && fb != 0 && fac_a != fb) continue;
+                                float bx = w->csr_x[k];
+                                float by = w->csr_y[k];
+                                float dx = bx - axp;
+                                float dy = by - ayp;
+                                float d2 = dx * dx + dy * dy;
+                                if (d2 < 1.0e-8f || d2 > cell_dim2) continue;
+                                float br = w->csr_r[k];
+                                float reach = ar + br + six_B;
+                                if (d2 > reach * reach) continue;
+                                if (w->fov_occlusion && has_walls &&
+                                    !walls_los_clear(w->walls, axp, ayp, bx, by)) {
+                                    continue;
+                                }
+                                float A = A_base;
+                                if (gid_a >= 0 && gid_a == s->group_id[b]) A *= 0.35f;
+                                if (in_rot && b < w->map_cap && mob_a == w->agent_mob[b]) A *= 0.35f;
+                                float d = sqrtf(d2);
+                                float inv_d = 1.0f / d;
+                                float nx = dx * inv_d;
+                                float ny = dy * inv_d;
+                                float aniso = 1.0f;
+                                if (has_h) {
+                                    float cosphi = nx * hx + ny * hy;
+                                    if (cosphi > 1.0f) cosphi = 1.0f;
+                                    else if (cosphi < -1.0f) cosphi = -1.0f;
+                                    aniso = lam + (1.0f - lam) * (0.5f * (1.0f + cosphi));
+                                }
+                                float arg = (ar + br - d) * inv_B;
+                                if (arg > 3.0f) arg = 3.0f;
+                                float push = A * expf(arg) * aniso;
+                                soc_ax -= push * nx;
+                                soc_ay -= push * ny;
+                            }
                         }
                     }
                 }
             }
-            sax += s->ax[a];
-            say += s->ay[a];
+            s->ax[a] = soc_ax;
+            s->ay[a] = soc_ay;
+            sax += soc_ax;
+            say += soc_ay;
             if (w->ttc_enabled && w->ttc_ax) {
                 sax += w->ttc_ax[a];
                 say += w->ttc_ay[a];
@@ -7653,6 +7676,9 @@ static void tick_visual_anims(World *w) {
     float S = w->px_per_meter > 0.1f ? w->px_per_meter : 25.0f;
     float inv_S = 1.0f / S;
 
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(s->count >= 128)
+#endif
     for (size_t a = 0; a < s->count; ++a) {
         if (s->state[a] == AGENT_DEAD || s->state[a] == AGENT_CAPTURED) {
             if (s->death_anim_t[a] > 0.0f) {

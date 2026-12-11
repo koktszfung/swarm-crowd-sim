@@ -63,6 +63,11 @@ static inline void scene_rgb_blend(uint8_t *rgb, int w, int h, int x, int y,
     rgb[i + 2] = (uint8_t)((float)rgb[i + 2] * (1.0f - a) + (float)b * a);
 }
 
+/* Cached painted 2.5D terrain + 3D rock bastion wall RGB baker.
+   Returns an RGB24 buffer of size w*h*3 (mapped onto [0..WIN_WIDTH, 0..WIN_HEIGHT]).
+   *out_version increments only when terrain/walls/size change so SDL2 uploads once per map. */
+const uint8_t *scene_get_baked_terrain(World *world, int w, int h, uint64_t *out_version);
+
 /* Canonical single-source-of-truth world renderer.
    colour_mode: 0 = canonical mob/evac/combat styling, 1 = speed heatmap, 2 = pressure heatmap. */
 void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario, int colour_mode);

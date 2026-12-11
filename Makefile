@@ -1,13 +1,13 @@
 CC      ?= gcc
 STD     ?= -std=c17
 WARN    ?= -Wall -Wextra -Werror
-OPT     ?= -O2
+OPT     ?= -O3
 OMP     ?= -fopenmp
 CFLAGS  := $(OPT) $(OMP) $(WARN) $(STD)
 LDFLAGS := -lSDL2 -lSDL2_ttf -lm
 
-SRCS := main.c swarm.c mob.c walls.c scenario.c scene_draw.c portrait_draw.c frames.c render.c ai_general.c
-HDRS := common.h swarm.h walls.h mob.h scenario.h scene_draw.h portrait_draw.h render.h ai_general.h
+SRCS := main.c swarm.c mob.c walls.c scenario.c scene_draw.c portrait_draw.c frames.c render.c vfx.c ai_general.c
+HDRS := common.h swarm.h walls.h mob.h scenario.h scene_draw.h portrait_draw.h render.h vfx.h ai_general.h
 TARGET := main
 
 .PHONY: all release debug asan test bench train clean

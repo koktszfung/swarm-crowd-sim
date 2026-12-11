@@ -382,128 +382,109 @@ static int frame_render_rgb(uint8_t *rgb, int w, int h, World *world, const Scen
     };
     scene_draw_world(&ops, world, scenario, 0);
 
-    /* Crisp navy frame border */
-    for (int i = 10; i < 14; ++i) {
-        for (int x = i; x < w - i; ++x) {
-            blend(rgb, w, h, x, i, 27, 36, 68, 1.0f);
-            blend(rgb, w, h, x, h - 1 - i, 27, 36, 68, 1.0f);
-        }
-        for (int y = i; y < h - i; ++y) {
-            blend(rgb, w, h, i, y, 27, 36, 68, 1.0f);
-            blend(rgb, w, h, w - 1 - i, y, 27, 36, 68, 1.0f);
-        }
-    }
+    /* Sleek dark obsidian & antique-gold top war-room banner */
+    fill_rect_a(rgb, w, h, 0.0f, 0.0f, (float)w, 50.0f, 12, 15, 22, 0.88f);
+    fill_rect_a(rgb, w, h, 0.0f, 49.0f, (float)w, 1.5f, 186, 154, 92, 0.85f);
 
-    int evac = world_evac_physics(world);
-    int is_lanes = scenario && strcmp(scenario_name(scenario), "evac_lanes") == 0;
-    int is_smoke = scenario && strcmp(scenario_name(scenario), "evac_smoke") == 0;
     int is_combat = world_combat_enabled(world);
-
     SceneHud hud;
     scenario_hud(scenario, &hud);
-    if (serif_font) {
-        SDL_Color ink = {27, 36, 68, 255};
-        blit_text(rgb, w, h, serif_font, hud.title, 28, is_combat ? 18 : 22, ink);
-    }
-    if (evac && sans_font) {
-        char tbuf[112];
-        SDL_Color ink = {27, 36, 68, 255};
-        if (is_combat) {
-            int ba = 0, br = 0, bd = 0, ra = 0, rr = 0, rd = 0;
-            world_faction_stats(world, 1, &ba, &br, &bd);
-            world_faction_stats(world, 2, &ra, &rr, &rd);
-            if (world_king_agent(world, 1) >= 0) {
-                int cap_done = world_king_captured(world, 1);
-                int cap_pct = (int)(world_king_capture(world, 1) * 100.0f + 0.5f);
-                if (cap_done) {
-                    snprintf(tbuf, sizeof(tbuf), "t = %.1f s   KING SURRENDERED   rout: B %d / R %d   dead: B %d / R %d",
-                             step * PHYSICS_DT, br, rr, bd, rd);
-                } else if (cap_pct > 0) {
-                    snprintf(tbuf, sizeof(tbuf), "t = %.1f s   King capture: %d%%   rout: B %d / R %d   dead: B %d / R %d",
-                             step * PHYSICS_DT, cap_pct, br, rr, bd, rd);
-                } else {
-                    snprintf(tbuf, sizeof(tbuf), "t = %.1f s   King: SAFE   rout: B %d / R %d   dead: B %d / R %d",
-                             step * PHYSICS_DT, br, rr, bd, rd);
-                }
-            } else {
-                snprintf(tbuf, sizeof(tbuf), "t = %.1f s   rout: B %d / R %d   dead: B %d / R %d",
-                         step * PHYSICS_DT, br, rr, bd, rd);
-            }
-        } else if (is_lanes) {
-            snprintf(tbuf, sizeof(tbuf), "t = %.1f s", step * PHYSICS_DT);
-        } else if (is_smoke) {
-            snprintf(tbuf, sizeof(tbuf), "t = %.1f s   panic = %.2f", step * PHYSICS_DT, world_mean_panic(world));
-        } else if (scenario && strcmp(scenario_name(scenario), "evac_react") == 0) {
-            snprintf(tbuf, sizeof(tbuf), "t = %.1f s   waiting = %u", step * PHYSICS_DT, world_pre_evac_count(world));
-        } else {
-            snprintf(tbuf, sizeof(tbuf), "t = %.1f s   fallen = %u", step * PHYSICS_DT, world_fallen_count(world));
-        }
-        blit_text(rgb, w, h, sans_font, tbuf, 28, is_combat ? 44 : 50, ink);
-    }
-    int cap_w = (int)strlen(hud.caption) * 8 + 36;
-    if (cap_w < 180) cap_w = 180;
-    if (cap_w > 640) cap_w = 640;
-    int cap_x = (w - cap_w) / 2;
-    rounded_fill(rgb, w, h, cap_x, h - 58, cap_w, 36, 16, 255, 255, 255);
-    if (sans_font) {
-        SDL_Color ink = {27, 36, 68, 255};
-        blit_text(rgb, w, h, sans_font, hud.caption, cap_x + 16, h - 50, ink);
-    }
-    if (is_combat) {
-        /* Compact top-right metrics card cleanly above the Red general portrait */
-        rounded_fill(rgb, w, h, w - 208, 18, 184, 52, 10, 255, 255, 255);
-        if (sans_font) {
-            char line[64];
-            SDL_Color ink = {27, 36, 68, 255};
-            snprintf(line, sizeof(line), "%s %.0f  |  %s %.0f", hud.a_label, hud.a, hud.b_label, hud.b);
-            blit_text(rgb, w, h, tiny_font ? tiny_font : sans_font, line, w - 196, 23, ink);
-        }
-        sparkline(rgb, w, h, w - 196, 40, 158, 22, hud.spark, hud.spark_n);
 
-        /* Phase V4: Ancient-Era Geometric General Portraits (Top-Left Blue, Top-Right Red) */
+    if (serif_font) {
+        SDL_Color gold_ivory = {244, 238, 224, 255};
+        fill_rect_a(rgb, w, h, 14.0f, 10.0f, 3.0f, 22.0f, 224, 186, 106, 0.95f);
+        blit_text(rgb, w, h, serif_font, hud.title, 24, 6, gold_ivory);
+    }
+
+    int ba = 0, br = 0, bd = 0, ra = 0, rr = 0, rd = 0;
+    if (is_combat) {
+        world_faction_stats(world, 1, &ba, &br, &bd);
+        world_faction_stats(world, 2, &ra, &rr, &rd);
+        if (sans_font) {
+            char tbuf[112];
+            snprintf(tbuf, sizeof(tbuf), "t = %.1fs   |   Fallen: %d / %d   |   Routing: %d / %d",
+                     step * PHYSICS_DT, bd, rd, br, rr);
+            SDL_Color muted = {176, 170, 156, 255};
+            blit_text(rgb, w, h, tiny_font ? tiny_font : sans_font, tbuf, 24, 31, muted);
+
+            char b_s[32], r_s[32];
+            snprintf(b_s, sizeof(b_s), "BLUE %d", ba);
+            snprintf(r_s, sizeof(r_s), "RED %d", ra);
+            int bw = 0, rw = 0;
+            TTF_SizeText(sans_font, b_s, &bw, NULL);
+            TTF_SizeText(sans_font, r_s, &rw, NULL);
+            SDL_Color c_blue = {126, 194, 255, 255};
+            SDL_Color c_red  = {255, 128, 120, 255};
+            SDL_Color c_vs   = {164, 152, 126, 255};
+            int rx_pos = w - 18 - rw;
+            int vs_pos = rx_pos - 26;
+            int bx_pos = vs_pos - bw - 8;
+            blit_text(rgb, w, h, sans_font, b_s, bx_pos, 14, c_blue);
+            blit_text(rgb, w, h, tiny_font ? tiny_font : sans_font, "vs", vs_pos, 17, c_vs);
+            blit_text(rgb, w, h, sans_font, r_s, rx_pos, 14, c_red);
+        }
+
+        /* Tug-of-war balance bar along bottom of top header */
+        int tot = ba + br + ra + rr;
+        if (tot > 0) {
+            float fw = (float)w * (float)(ba + br) / (float)tot;
+            fill_rect_a(rgb, w, h, 0.0f, 46.0f, fw, 3.0f, 74, 154, 248, 0.96f);
+            fill_rect_a(rgb, w, h, fw, 46.0f, (float)w - fw, 3.0f, 224, 72, 68, 0.96f);
+            fill_rect_a(rgb, w, h, (float)w * 0.5f - 1.0f, 44.0f, 2.0f, 6.0f, 248, 218, 134, 0.95f);
+        }
+
+        /* Studio Painted Chiaroscuro General Portraits */
         PortraitDrawOps pops = {
-            &ctx,
-            ppm_pt_fill_poly,
-            ppm_pt_fill_rect,
-            ppm_pt_stroke_rect,
-            ppm_pt_fill_circle
+            &ctx, ppm_pt_fill_poly, ppm_pt_fill_rect, ppm_pt_stroke_rect, ppm_pt_fill_circle
         };
-        float psize = 78.0f;
-        float py = 76.0f;
-        float bx = 22.0f;
-        float rx = (float)w - 22.0f - psize;
+        float psize = 76.0f;
+        float py = 60.0f;
+        float bx = 14.0f;
+        float rx = (float)w - 14.0f - psize;
         PortraitMood b_mood = portrait_eval_mood(world, 1, NULL, 0.0f);
         PortraitMood r_mood = portrait_eval_mood(world, 2, NULL, 0.0f);
         portrait_draw_general(&pops, bx, py, psize, psize, 1, PORTRAIT_ARCH_STRATEGIST, b_mood, 0.0f);
         portrait_draw_general(&pops, rx, py, psize, psize, 2, PORTRAIT_ARCH_WARLORD,    r_mood, 0.0f);
 
-        /* Crisp nameplate strip underneath each portrait */
-        fill_rect_a(rgb, w, h, bx, py + psize + 2.0f, psize, 15.0f, 16, 22, 34, 0.88f);
-        fill_rect_a(rgb, w, h, rx, py + psize + 2.0f, psize, 15.0f, 30, 16, 20, 0.88f);
+        fill_rect_a(rgb, w, h, bx, py + psize + 2.0f, psize, 16.0f, 14, 18, 28, 0.92f);
+        fill_rect_a(rgb, w, h, rx, py + psize + 2.0f, psize, 16.0f, 26, 14, 18, 0.92f);
         if (tiny_font) {
             const char *bm = portrait_mood_tag(b_mood);
             const char *rm = portrait_mood_tag(r_mood);
-            SDL_Color bcol = (b_mood == PORTRAIT_MOOD_ALARMED) ? (SDL_Color){248, 113, 113, 255}
-                           : (b_mood == PORTRAIT_MOOD_TRIUMPH) ? (SDL_Color){147, 197, 253, 255}
-                                                               : (SDL_Color){186, 212, 245, 255};
-            SDL_Color rcol = (r_mood == PORTRAIT_MOOD_ALARMED) ? (SDL_Color){252, 128, 128, 255}
-                           : (r_mood == PORTRAIT_MOOD_TRIUMPH) ? (SDL_Color){253, 186, 116, 255}
-                                                               : (SDL_Color){240, 178, 174, 255};
-            blit_text(rgb, w, h, tiny_font, bm ? bm : "STRATEGIST", (int)bx + 6, (int)(py + psize + 3.0f), bcol);
-            blit_text(rgb, w, h, tiny_font, rm ? rm : "WARLORD",    (int)rx + 6, (int)(py + psize + 3.0f), rcol);
+            const char *bt = bm ? bm : "STRATEGIST";
+            const char *rt = rm ? rm : "WARLORD";
+            int btw = 0, rtw = 0;
+            TTF_SizeText(tiny_font, bt, &btw, NULL);
+            TTF_SizeText(tiny_font, rt, &rtw, NULL);
+            SDL_Color bcol = (b_mood == PORTRAIT_MOOD_ALARMED) ? (SDL_Color){252, 122, 118, 255}
+                           : (b_mood == PORTRAIT_MOOD_TRIUMPH) ? (SDL_Color){250, 222, 134, 255}
+                                                               : (SDL_Color){198, 214, 238, 255};
+            SDL_Color rcol = (r_mood == PORTRAIT_MOOD_ALARMED) ? (SDL_Color){252, 122, 118, 255}
+                           : (r_mood == PORTRAIT_MOOD_TRIUMPH) ? (SDL_Color){252, 214, 130, 255}
+                                                               : (SDL_Color){236, 190, 182, 255};
+            blit_text(rgb, w, h, tiny_font, bt, (int)(bx + (psize - (float)btw) * 0.5f), (int)(py + psize + 3.0f), bcol);
+            blit_text(rgb, w, h, tiny_font, rt, (int)(rx + (psize - (float)rtw) * 0.5f), (int)(py + psize + 3.0f), rcol);
         }
-    } else {
-        rounded_fill(rgb, w, h, w - 210, 22, 182, 78, 14, 255, 255, 255);
-        if (sans_font) {
-            char line[64];
-            SDL_Color ink = {27, 36, 68, 255};
-            snprintf(line, sizeof(line), "%s  %.1f", hud.a_label, hud.a);
-            blit_text(rgb, w, h, sans_font, line, w - 196, 28, ink);
-            snprintf(line, sizeof(line), "%s  %.1f", hud.b_label, hud.b);
-            blit_text(rgb, w, h, sans_font, line, w - 196, 48, ink);
-        }
-        sparkline(rgb, w, h, w - 196, 68, 150, 24, hud.spark, hud.spark_n);
+    } else if (sans_font) {
+        rounded_fill(rgb, w, h, w - 210, 58, 192, 68, 8, 18, 22, 32);
+        sparkline(rgb, w, h, w - 196, 94, 160, 24, hud.spark, hud.spark_n);
     }
+
+    /* Sleek auto-sized obsidian caption ribbon at bottom (never overflows!) */
+    if (sans_font && hud.caption[0]) {
+        int cap_tw = 0, cap_th = 0;
+        TTF_SizeText(tiny_font ? tiny_font : sans_font, hud.caption, &cap_tw, &cap_th);
+        int cap_w = cap_tw + 32;
+        if (cap_w > w - 32) cap_w = w - 32;
+        int cap_x = (w - cap_w) / 2;
+        int cap_y = h - 32;
+        fill_rect_a(rgb, w, h, (float)cap_x, (float)cap_y, (float)cap_w, 22.0f, 12, 15, 22, 0.86f);
+        fill_rect_a(rgb, w, h, (float)cap_x, (float)cap_y, (float)cap_w, 1.0f, 178, 148, 88, 0.72f);
+        SDL_Color ivory = {224, 218, 204, 255};
+        blit_text(rgb, w, h, tiny_font ? tiny_font : sans_font, hud.caption,
+                  cap_x + (cap_w - cap_tw) / 2, cap_y + (22 - cap_th) / 2, ivory);
+    }
+
     return 1;
 }
 
@@ -527,72 +508,53 @@ int frame_write_ppm(const char *path, World *world, const Scenario *scenario, in
 }
 
 int frame_fill(uint8_t *dst, int dw, int dh, World *world, const Scenario *scenario, int step, int moblist) {
+    UNUSED(moblist);
     if (!dst || dw < 8 || dh < 8 || !world) return 0;
     const int bw = WIN_WIDTH;
     const int bh = WIN_HEIGHT;
     uint8_t *base = malloc((size_t)bw * (size_t)bh * 3u);
     if (!base) return 0;
     frame_render_rgb(base, bw, bh, world, scenario, step);
+    /* Deep obsidian war-room surround */
     for (int i = 0; i < dw * dh; ++i) {
-        dst[(size_t)i * 3u] = 238;
-        dst[(size_t)i * 3u + 1u] = 234;
-        dst[(size_t)i * 3u + 2u] = 226;
+        dst[(size_t)i * 3u]      = 11;
+        dst[(size_t)i * 3u + 1u] = 14;
+        dst[(size_t)i * 3u + 2u] = 20;
     }
     float scale = (float)dw / (float)bw;
     float sy = (float)dh / (float)bh;
     if (sy < scale) scale = sy;
-    /* A mob list needs a margin, so don't scale the world over the whole frame. */
-    if (moblist && dw >= bw + 220 && dh >= bh) scale = 1.0f;
     int vw = (int)((float)bw * scale);
     int vh = (int)((float)bh * scale);
     if (vw < 1) vw = 1;
     if (vh < 1) vh = 1;
-    int ox = moblist ? 16 : (dw - vw) / 2;
+    int ox = (dw - vw) / 2;
     int oy = (dh - vh) / 2;
+    /* Bilinear upscale for crisp high-resolution exports */
     for (int y = 0; y < vh; ++y) {
-        int syi = (int)((float)y / scale);
-        if (syi >= bh) syi = bh - 1;
+        float fy = ((float)y + 0.5f) / scale - 0.5f;
+        int y0 = (int)floorf(fy);
+        float ty = fy - (float)y0;
+        if (y0 < 0) { y0 = 0; ty = 0.0f; }
+        int y1 = y0 + 1 < bh ? y0 + 1 : bh - 1;
         for (int x = 0; x < vw; ++x) {
-            int sxi = (int)((float)x / scale);
-            if (sxi >= bw) sxi = bw - 1;
-            size_t s = ((size_t)syi * (size_t)bw + (size_t)sxi) * 3u;
+            float fx = ((float)x + 0.5f) / scale - 0.5f;
+            int x0 = (int)floorf(fx);
+            float tx = fx - (float)x0;
+            if (x0 < 0) { x0 = 0; tx = 0.0f; }
+            int x1 = x0 + 1 < bw ? x0 + 1 : bw - 1;
+            const uint8_t *p00 = base + ((size_t)y0 * (size_t)bw + (size_t)x0) * 3u;
+            const uint8_t *p10 = base + ((size_t)y0 * (size_t)bw + (size_t)x1) * 3u;
+            const uint8_t *p01 = base + ((size_t)y1 * (size_t)bw + (size_t)x0) * 3u;
+            const uint8_t *p11 = base + ((size_t)y1 * (size_t)bw + (size_t)x1) * 3u;
             size_t d = ((size_t)(oy + y) * (size_t)dw + (size_t)(ox + x)) * 3u;
-            dst[d] = base[s];
-            dst[d + 1] = base[s + 1];
-            dst[d + 2] = base[s + 2];
+            for (int c = 0; c < 3; ++c) {
+                float a = (float)p00[c] * (1.0f - tx) + (float)p10[c] * tx;
+                float b = (float)p01[c] * (1.0f - tx) + (float)p11[c] * tx;
+                dst[d + (size_t)c] = (uint8_t)(a * (1.0f - ty) + b * ty + 0.5f);
+            }
         }
     }
     free(base);
-    if (moblist) {
-        style_init();
-        int card_x = ox + vw + 16;
-        int card_w = dw - card_x - 16;
-        if (card_w < 180) {
-            card_x = 24;
-            card_w = 280;
-        }
-        int card_y = 24;
-        int rows = 0;
-        for (int m = 0; m < world_mob_slots(); ++m) if (mob_alive(world, m)) rows++;
-        int card_h = 36 + rows * 22 + 28;
-        if (card_h < 80) card_h = 80;
-        if (card_y + card_h > dh - 8) card_h = dh - card_y - 8;
-        rounded_fill(dst, dw, dh, card_x, card_y, card_w, card_h, 12, 255, 255, 255);
-        SDL_Color ink = {27, 36, 68, 255};
-        blit_text(dst, dw, dh, sans_font, "mobs  v0  tau  panic  right", card_x + 12, card_y + 8, ink);
-        char line[96];
-        snprintf(line, sizeof(line), "physics %.2f ms", world_last_step_ms(world));
-        blit_text(dst, dw, dh, sans_font, line, card_x + 12, card_y + card_h - 22, ink);
-        int ly = card_y + 30;
-        for (int m = 0; m < world_mob_slots(); ++m) {
-            if (!mob_alive(world, m)) continue;
-            MobParams p = mob_params(world, m);
-            snprintf(line, sizeof(line), "%d   %.0f  %.2f  %.2f  %.2f",
-                     m, p.v0, p.tau, p.panic, mob_keep_right(world, m));
-            blit_text(dst, dw, dh, sans_font, line, card_x + 12, ly, ink);
-            ly += 20;
-            if (ly > card_y + card_h - 28) break;
-        }
-    }
     return 1;
 }
