@@ -9,26 +9,22 @@
 #include "ai_general.h"
 
 static MobParams test_infantry(void) {
-    MobParams p;
-    p.v0 = 36.0f;
-    p.tau = 0.45f;
-    p.r_min = 4.0f;
-    p.r_max = 4.0f;
-    p.A = 40.0f;
-    p.B = 1.6f;
-    p.panic = 0.0f;
-    p.aggression = 1.0f;
-    p.cohesion = 0.0f;
-    p.colour = 0x2B59C3u;
+    MobParams p = mob_params_unit(UNIT_INFANTRY, 20.0f, 0x2B59C3u);
+    p.v0 = 36.0f; p.tau = 0.45f; p.r_min = 4.0f; p.r_max = 4.0f; p.A = 40.0f; p.B = 1.6f;
     return p;
 }
 
-static void check_shape(int shape, const char *label, int n) {
-    World *w = world_create((size_t)(n + 16), 32);
+static World *make_test_world(size_t cap, size_t wall_cap, uint32_t seed, int substeps, float S) {
+    World *w = world_create(cap, wall_cap);
     assert(w != NULL);
-    world_seed(w, 42u);
+    world_seed(w, seed);
     world_enable_combat(w, 1);
-    world_set_evac_physics(w, 1, 2, 18.0f);
+    world_set_evac_physics(w, 1, substeps, S);
+    return w;
+}
+
+static void check_shape(int shape, const char *label, int n) {
+    World *w = make_test_world((size_t)(n + 16), 32, 42u, 2, 18.0f);
 
     MobId m = mob_create(w, test_infantry());
     mob_set_faction(w, m, 1);
@@ -63,11 +59,7 @@ static void check_shape(int shape, const char *label, int n) {
 }
 
 static void check_file_closing(void) {
-    World *w = world_create(128, 32);
-    assert(w != NULL);
-    world_seed(w, 7u);
-    world_enable_combat(w, 1);
-    world_set_evac_physics(w, 1, 2, 20.0f);
+    World *w = make_test_world(128, 32, 7u, 2, 20.0f);
 
     MobId m = mob_create(w, test_infantry());
     mob_set_faction(w, m, 1);
@@ -132,11 +124,7 @@ static void check_file_closing(void) {
 }
 
 static void check_roman_rotation(void) {
-    World *w = world_create(300, 32);
-    assert(w != NULL);
-    world_seed(w, 11u);
-    world_enable_combat(w, 1);
-    world_set_evac_physics(w, 1, 2, 18.0f);
+    World *w = make_test_world(300, 32, 11u, 2, 18.0f);
 
     MobParams bp = test_infantry();
     bp.colour = 0x2B59C3u;
@@ -154,7 +142,7 @@ static void check_roman_rotation(void) {
     mob_set_retreat(w, red,  vec2(760.0f, 300.0f));
 
     mob_set_formation_auto(w, blue, vec2(394.0f, 300.0f), 0.0f, FORM_LINE, 0.0f, 4, 0.85f);
-    mob_set_formation_auto(w, red,  vec2(406.0f, 300.0f), 3.14159265f, FORM_LINE, 0.0f, 4, 0.85f);
+    mob_set_formation_auto(w, red,  vec2(406.0f, 300.0f), PI_F, FORM_LINE, 0.0f, 4, 0.85f);
     mob_set_doctrine(w, blue, DRILL_YIELD);
     mob_set_doctrine(w, red,  DRILL_NONE);
 
@@ -173,11 +161,7 @@ static void check_roman_rotation(void) {
 }
 
 static int run_cav_vs_inf(int inf_doctrine) {
-    World *w = world_create(160, 32);
-    assert(w != NULL);
-    world_seed(w, 19u);
-    world_enable_combat(w, 1);
-    world_set_evac_physics(w, 1, 2, 18.0f);
+    World *w = make_test_world(160, 32, 19u, 2, 18.0f);
 
     MobParams ip = test_infantry();
     MobParams cp = test_infantry();
@@ -200,7 +184,7 @@ static int run_cav_vs_inf(int inf_doctrine) {
 
     mob_set_formation_auto(w, inf, vec2(360.0f, 300.0f), 0.0f, FORM_LINE, 0.0f, 3, 0.85f);
     mob_set_doctrine(w, inf, inf_doctrine);
-    mob_set_formation_auto(w, cav, vec2(355.0f, 300.0f), 3.14159265f, FORM_WEDGE, 0.0f, 0, 1.1f);
+    mob_set_formation_auto(w, cav, vec2(355.0f, 300.0f), PI_F, FORM_WEDGE, 0.0f, 0, 1.1f);
     mob_set_doctrine(w, cav, DRILL_PUSH);
 
     for (int step = 0; step < 600; ++step) world_step(w);
@@ -220,11 +204,7 @@ static void check_brace_vs_cavalry(void) {
 }
 
 static void check_skirmish_kite(void) {
-    World *w = world_create(128, 32);
-    assert(w != NULL);
-    world_seed(w, 5u);
-    world_enable_combat(w, 1);
-    world_set_evac_physics(w, 1, 2, 18.0f);
+    World *w = make_test_world(128, 32, 5u, 2, 18.0f);
 
     MobId sk = mob_create(w, test_infantry());
     MobId en = mob_create(w, test_infantry());
@@ -235,7 +215,7 @@ static void check_skirmish_kite(void) {
 
     mob_set_formation_auto(w, sk, vec2(320.0f, 300.0f), 0.0f, FORM_SKIRMISH, 0.0f, 2, 0.85f);
     mob_set_doctrine(w, sk, DRILL_SKIRMISH);
-    mob_set_formation_auto(w, en, vec2(370.0f, 300.0f), 3.14159265f, FORM_LINE, 0.0f, 2, 0.85f);
+    mob_set_formation_auto(w, en, vec2(370.0f, 300.0f), PI_F, FORM_LINE, 0.0f, 2, 0.85f);
 
     for (int step = 0; step < 250; ++step) world_step(w);
     Swarm *s = world_swarm(w);
@@ -330,11 +310,7 @@ static void check_command_hierarchy(void) {
 }
 
 static void check_wego_queue(void) {
-    World *w = world_create(160, 32);
-    assert(w != NULL);
-    world_seed(w, 41u);
-    world_enable_combat(w, 1);
-    world_set_evac_physics(w, 1, 2, 18.0f);
+    World *w = make_test_world(160, 32, 41u, 2, 18.0f);
 
     MobId b = mob_create(w, test_infantry());
     MobId r = mob_create(w, test_infantry());
@@ -346,7 +322,7 @@ static void check_wego_queue(void) {
     world_wego_set_phase(w, WEGO_PLAN_BLUE, 1, 0);
     WegoOrder ob = {1, 1, CMD_NONE, b, vec2(320.0f, 300.0f), 0.0f, FORM_SQUARE, 0.0f, 2, 0.85f, DRILL_BRACE, 0.0f, 0, 0, MOB_NONE};
     WegoOrder ob2 = {1, 1, CMD_NONE, b, vec2(350.0f, 300.0f), 0.0f, FORM_LINE, 10.0f, 3, 0.85f, DRILL_YIELD, 0.5f, 0, 0, MOB_NONE};
-    WegoOrder or1 = {1, 2, CMD_NONE, r, vec2(450.0f, 300.0f), 3.14159265f, FORM_WEDGE, 0.0f, 0, 0.85f, DRILL_PUSH, 0.0f, 0, 0, MOB_NONE};
+    WegoOrder or1 = {1, 2, CMD_NONE, r, vec2(450.0f, 300.0f), PI_F, FORM_WEDGE, 0.0f, 0, 0.85f, DRILL_PUSH, 0.0f, 0, 0, MOB_NONE};
     world_wego_queue_order(w, &ob);
     world_wego_queue_order(w, &ob2); /* replaces ob in-place for same mob */
     world_wego_queue_order(w, &or1);
@@ -374,11 +350,7 @@ static void check_wego_queue(void) {
 }
 
 static uint64_t run_ai_vs_ai(uint32_t seed, int *out_blue, int *out_red) {
-    World *w = world_create(320, 32);
-    assert(w != NULL);
-    world_seed(w, seed);
-    world_enable_combat(w, 1);
-    world_set_evac_physics(w, 1, 2, 18.0f);
+    World *w = make_test_world(320, 32, seed, 2, 18.0f);
 
     /* Blue (Tactician): 60 Inf + 30 Cav + 30 Archers */
     MobId bi = mob_create(w, test_infantry());
@@ -426,11 +398,7 @@ static uint64_t run_ai_vs_ai(uint32_t seed, int *out_blue, int *out_red) {
 
 static void check_ai_general(void) {
     /* 1. Verify reactive rule: infantry forms anti-cavalry square when cavalry closes within 8 m */
-    World *w = world_create(128, 32);
-    assert(w != NULL);
-    world_seed(w, 55u);
-    world_enable_combat(w, 1);
-    world_set_evac_physics(w, 1, 2, 18.0f);
+    World *w = make_test_world(128, 32, 55u, 2, 18.0f);
     MobId inf = mob_create(w, test_infantry());
     MobId cav = mob_create(w, test_infantry());
     mob_spawn_rect(w, inf, 40, region_rect(300.0f, 250.0f, 60.0f, 100.0f), 55u);
@@ -516,11 +484,7 @@ static void check_general_genome(void) {
     assert(fabsf(bad.cmd_hop_delay_s - 1.20f) < 1e-5f);
 
     /* Genome knobs alter orders: Aggressive 5-rank PUSH vs Defensive high-brace BRACE */
-    World *w = world_create(160, 32);
-    assert(w != NULL);
-    world_seed(w, 61u);
-    world_enable_combat(w, 1);
-    world_set_evac_physics(w, 1, 2, 18.0f);
+    World *w = make_test_world(160, 32, 61u, 2, 18.0f);
     MobId b = mob_create(w, test_infantry());
     MobId r = mob_create(w, test_infantry());
     mob_spawn_rect(w, b, 50, region_rect(250.0f, 240.0f, 60.0f, 120.0f), 61u);
@@ -554,11 +518,7 @@ static void check_general_genome(void) {
 }
 
 static void check_wego_deploy_and_hierarchy(void) {
-    World *w = world_create(400, 32);
-    assert(w != NULL);
-    world_seed(w, 91u);
-    world_enable_combat(w, 1);
-    world_set_evac_physics(w, 1, 2, 14.0f);
+    World *w = make_test_world(400, 32, 91u, 2, 14.0f);
     world_enable_terrain(w, 1, 0.72f, 0.90f);
 
     /* Add a North-West archer ridge (z = 2.5m around x=240, y=115) */
@@ -697,7 +657,7 @@ static void check_king_surrender(void) {
     mob_spawn_rect(wa, am, 30, region_rect(370.0f, 250.0f, 50.0f, 100.0f), 102u);
     mob_set_faction(wa, am, 2);
     mob_set_unit_type(wa, am, UNIT_ARCHER);
-    mob_set_formation_auto(wa, am, vec2(390.0f, 300.0f), 3.14159265f, FORM_SKIRMISH, 10.0f, 2, 0.85f);
+    mob_set_formation_auto(wa, am, vec2(390.0f, 300.0f), PI_F, FORM_SKIRMISH, 10.0f, 2, 0.85f);
     mob_set_target_mob(wa, am, km);
 
     for (int st = 0; st < 600; ++st) world_step(wa);
@@ -744,11 +704,7 @@ static void check_king_surrender(void) {
 }
 
 static void check_target_fleeing_soldiers(void) {
-    World *w = world_create(160, 32);
-    assert(w != NULL);
-    world_seed(w, 111u);
-    world_enable_combat(w, 1);
-    world_set_evac_physics(w, 1, 2, 14.0f);
+    World *w = make_test_world(160, 32, 111u, 2, 14.0f);
 
     MobId b_arc = mob_create(w, test_infantry());
     mob_spawn_rect(w, b_arc, 24, region_rect(180.0f, 250.0f, 40.0f, 100.0f), 111u);
@@ -803,11 +759,7 @@ static void check_target_fleeing_soldiers(void) {
 }
 
 static int run_king_pin_bench(float kx, float ky, int *out_pinned) {
-    World *w = world_create(128, 32);
-    assert(w != NULL);
-    world_seed(w, 121u);
-    world_enable_combat(w, 1);
-    world_set_evac_physics(w, 1, 2, 14.0f);
+    World *w = make_test_world(128, 32, 121u, 2, 14.0f);
 
     /* Blue army fighting far away so army is NOT collapsed (>15% active), plus King + 2 enemies */
     MobId b_line = mob_create(w, test_infantry());
@@ -903,11 +855,7 @@ static void check_bounds_and_corner_pinning(void) {
 }
 
 static void check_phase3a_deploy_and_timeout(void) {
-    World *w = world_create(320, 32);
-    assert(w != NULL);
-    world_seed(w, 141u);
-    world_enable_combat(w, 1);
-    world_set_evac_physics(w, 1, 2, 10.0f);
+    World *w = make_test_world(320, 32, 141u, 2, 10.0f);
     world_enable_terrain(w, 1, 0.72f, 0.90f);
 
     /* Central stone bastion wall (x=380..420, y=150..450) */
@@ -982,11 +930,7 @@ static void check_phase3a_deploy_and_timeout(void) {
 }
 
 static void check_phase3b_split_merge(void) {
-    World *w = world_create(400, 32);
-    assert(w != NULL);
-    world_seed(w, 151u);
-    world_enable_combat(w, 1);
-    world_set_evac_physics(w, 1, 2, 12.0f);
+    World *w = make_test_world(400, 32, 151u, 2, 12.0f);
 
     MobId b_inf = mob_create(w, test_infantry());
     MobId b_sml = mob_create(w, test_infantry());
@@ -1004,7 +948,7 @@ static void check_phase3b_split_merge(void) {
     mob_deploy_formation(w, b_inf, vec2(240.0f, 300.0f), 0.0f, FORM_LINE, 14.0f, 4, 0.80f);
     mob_deploy_formation(w, b_sml, vec2(150.0f, 470.0f), 0.0f, FORM_LINE,  6.0f, 3, 0.80f);
     mob_deploy_formation(w, b_arc, vec2(220.0f, 420.0f), 0.0f, FORM_SKIRMISH, 10.0f, 2, 0.80f);
-    mob_deploy_formation(w, r_en,  vec2(510.0f, 300.0f), 3.14159265f, FORM_LINE, 12.0f, 4, 0.80f);
+    mob_deploy_formation(w, r_en,  vec2(510.0f, 300.0f), PI_F, FORM_LINE, 12.0f, 4, 0.80f);
 
     /* Build Blue command hierarchy and queue a pending order on b_inf */
     MobId bmobs[3] = {b_inf, b_sml, b_arc};
@@ -1094,7 +1038,7 @@ static void check_phase3b_split_merge(void) {
     mob_set_faction(ws, s_b, 1); mob_set_unit_type(ws, s_b, UNIT_INFANTRY);
     mob_set_faction(ws, s_r, 2); mob_set_unit_type(ws, s_r, UNIT_INFANTRY);
     mob_deploy_formation(ws, s_b, vec2(260.0f, 300.0f), 0.0f, FORM_LINE, 16.0f, 4, 0.80f);
-    mob_deploy_formation(ws, s_r, vec2(450.0f, 300.0f), 3.14159265f, FORM_LINE, 12.0f, 4, 0.80f);
+    mob_deploy_formation(ws, s_r, vec2(450.0f, 300.0f), PI_F, FORM_LINE, 12.0f, 4, 0.80f);
     GeneralGenome g_sp = ai_general_preset(GEN_AGGRESSIVE);
     g_sp.split_flank_thresh = 0.90f;
     g_sp.merge_depleted_frac = 0.0f;
@@ -1123,7 +1067,7 @@ static void check_phase3b_split_merge(void) {
     mob_set_faction(wm, m_r,  2); mob_set_unit_type(wm, m_r,  UNIT_INFANTRY);
     mob_deploy_formation(wm, m_b1, vec2(260.0f, 260.0f), 0.0f, FORM_LINE, 10.0f, 4, 0.80f);
     mob_deploy_formation(wm, m_b2, vec2(260.0f, 340.0f), 0.0f, FORM_LINE, 10.0f, 4, 0.80f);
-    mob_deploy_formation(wm, m_r,  vec2(480.0f, 300.0f), 3.14159265f, FORM_LINE, 12.0f, 4, 0.80f);
+    mob_deploy_formation(wm, m_r,  vec2(480.0f, 300.0f), PI_F, FORM_LINE, 12.0f, 4, 0.80f);
     /* Step once so initial_n=40 is latched, then inflict heavy casualties -> 12/40 = 30% each */
     world_step(wm);
     Swarm *sm = world_swarm(wm);
@@ -1176,7 +1120,7 @@ static void check_phase3b_split_merge(void) {
         mob_set_faction(wk, k_ri, 2); mob_set_unit_type(wk, k_ri, UNIT_INFANTRY);
         mob_deploy_formation(wk, k_bi, vec2(290.0f, 300.0f), 0.0f, FORM_LINE, 12.0f, 4, 0.80f);
         mob_deploy_formation(wk, k_ba, vec2(250.0f, 180.0f), 0.0f, FORM_SKIRMISH, 10.0f, 2, 0.80f);
-        mob_deploy_formation(wk, k_ri, vec2(440.0f, 300.0f), 3.14159265f, FORM_LINE, 10.0f, 4, 0.80f);
+        mob_deploy_formation(wk, k_ri, vec2(440.0f, 300.0f), PI_F, FORM_LINE, 10.0f, 4, 0.80f);
         GeneralGenome g_atk = ai_general_preset(GEN_AGGRESSIVE);
         g_atk.inf_wedge_bias = 1.0f;
         g_atk.focus_fire_bias = 0.90f;
@@ -1243,7 +1187,7 @@ static void check_phase2_ai_improvements(void) {
         /* Deploy deep 6-rank line (front at x=260, body West) & cav wedge (tip at x=360, body East):
            front-to-front ~8.3m (< 10.5m square trigger) while centroids are ~14m apart (> 11.5m) */
         mob_deploy_formation(w, inf, vec2(260.0f, 300.0f), 0.0f, FORM_LINE, 8.0f, 6, 0.85f);
-        mob_deploy_formation(w, cav, vec2(360.0f, 300.0f), 3.14159265f, FORM_WEDGE, 0.0f, 0, 1.15f);
+        mob_deploy_formation(w, cav, vec2(360.0f, 300.0f), PI_F, FORM_WEDGE, 0.0f, 0, 1.15f);
         world_wego_set_phase(w, WEGO_PLAN_BLUE, 1, 0);
         world_wego_ai_plan(w, 1, GEN_DEFENSIVE, 0.0f);
         WegoOrder o;
@@ -1274,8 +1218,8 @@ static void check_phase2_ai_improvements(void) {
         mob_set_faction(w, r2, 2); mob_set_unit_type(w, r2, UNIT_INFANTRY);
         mob_deploy_formation(w, b1, vec2(210.0f, 200.0f), 0.0f, FORM_LINE, 10.0f, 4, 0.80f);
         mob_deploy_formation(w, b2, vec2(210.0f, 310.0f), 0.0f, FORM_LINE, 10.0f, 4, 0.80f);
-        mob_deploy_formation(w, r1, vec2(440.0f, 250.0f), 3.14159265f, FORM_LINE, 10.0f, 4, 0.80f);
-        mob_deploy_formation(w, r2, vec2(475.0f, 410.0f), 3.14159265f, FORM_LINE, 10.0f, 4, 0.80f);
+        mob_deploy_formation(w, r1, vec2(440.0f, 250.0f), PI_F, FORM_LINE, 10.0f, 4, 0.80f);
+        mob_deploy_formation(w, r2, vec2(475.0f, 410.0f), PI_F, FORM_LINE, 10.0f, 4, 0.80f);
         GeneralGenome g = ai_general_preset(GEN_AGGRESSIVE);
         g.split_flank_thresh = 0.0f;
         world_wego_set_phase(w, WEGO_PLAN_BLUE, 1, 0);
@@ -1347,7 +1291,7 @@ static void check_phase2_ai_improvements(void) {
         mob_set_faction(w, b, 1); mob_set_unit_type(w, b, UNIT_INFANTRY);
         mob_set_faction(w, r, 2); mob_set_unit_type(w, r, UNIT_INFANTRY);
         mob_deploy_formation(w, b, vec2(320.0f, 465.0f), 0.0f, FORM_LINE, 10.0f, 4, 0.80f);
-        mob_deploy_formation(w, r, vec2(485.0f, 465.0f), 3.14159265f, FORM_LINE, 10.0f, 4, 0.80f);
+        mob_deploy_formation(w, r, vec2(485.0f, 465.0f), PI_F, FORM_LINE, 10.0f, 4, 0.80f);
 
         GeneralGenome g = ai_general_preset(GEN_AGGRESSIVE);
         g.split_flank_thresh = 0.0f;
@@ -1423,7 +1367,7 @@ static void check_phase3_genome_and_scoring(void) {
         mob_set_faction(wb, ri, 2); mob_set_unit_type(wb, ri, UNIT_INFANTRY);
         mob_deploy_formation(wb, bi, vec2(280.0f, 300.0f), 0.0f, FORM_LINE, 10.0f, 4, 0.80f);
         mob_deploy_formation(wb, bc2, vec2(345.0f, 415.0f), 0.0f, FORM_WEDGE, 0.0f, 0, 1.05f);
-        mob_deploy_formation(wb, ri, vec2(450.0f, 300.0f), 3.14159265f, FORM_LINE, 12.0f, 4, 0.80f);
+        mob_deploy_formation(wb, ri, vec2(450.0f, 300.0f), PI_F, FORM_LINE, 12.0f, 4, 0.80f);
         world_wego_set_phase(wb, WEGO_PLAN_BLUE, 1, 0);
         world_wego_ai_plan_genome(wb, 1, &g, 0.0f);
         int found_cav = 0;

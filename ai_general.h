@@ -60,6 +60,24 @@ typedef struct {
     float order_delay_s;         /* [0.00, 2.00] staggered timing delay (s) for reserve/flank infantry waves */
 } GeneralGenome;
 
+#include <stdio.h>
+#include <stddef.h>
+
+typedef struct {
+    const char *name;
+    size_t offset;
+    int is_int;
+    int optimizable;
+    float lo;
+    float hi;
+} GeneralGeneSpec;
+
+int                    ai_general_gene_count(void);
+const GeneralGeneSpec *ai_general_gene_spec(int idx);
+float                  ai_general_gene_get(const GeneralGenome *genome, int idx);
+void                   ai_general_gene_set(GeneralGenome *genome, int idx, float val);
+void                   ai_general_print_genome(FILE *fp, const GeneralGenome *genome, const char *var_name);
+
 const char   *ai_general_style_name(GeneralStyle style);
 int           ai_general_parse_style(const char *name, GeneralStyle *out);
 GeneralGenome ai_general_preset(GeneralStyle style);
@@ -85,3 +103,8 @@ void world_wego_ai_deploy(World *world, uint8_t faction, GeneralStyle style);
 void world_wego_ai_plan_genome(World *world, uint8_t faction, const GeneralGenome *genome,
                                float randomness_override);
 void world_wego_ai_plan(World *world, uint8_t faction, GeneralStyle style, float randomness);
+
+/* Execute a full simultaneous AI-vs-AI WEGO planning phase + commit for one turn. */
+void world_wego_plan_turn_genomes(World *world, int turn, int turn_steps,
+                                  const GeneralGenome *blue_g, float blue_rand,
+                                  const GeneralGenome *red_g, float red_rand);

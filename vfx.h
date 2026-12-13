@@ -15,8 +15,7 @@ typedef enum {
     VFX_SPARK  = 1,  /* Sharp steel-on-steel clash spark (additive blend) */
     VFX_BLOOD  = 2,  /* Painterly dark crimson impact fleck (alpha blend) */
     VFX_SLASH  = 3,  /* Sweeping weapon gleam crescent (additive blend) */
-    VFX_BLOCK  = 4,  /* Shield-block golden-white arc burst (additive blend) */
-    VFX_RING   = 5   /* Expanding soft shock ring on heavy kills/charges (additive) */
+    VFX_BLOCK  = 4   /* Shield-block golden-white arc burst (additive blend) */
 } VfxKind;
 
 typedef struct {
@@ -76,6 +75,3 @@ void vfx_destroy(VfxSystem *vfx);
 
 /* Observe current World state and advance all particles/motes/shake by dt seconds. */
 void vfx_update(VfxSystem *vfx, World *world, float dt, int sim_running);
-
-/* Add trauma [0..1] for subtle tactile camera shake on heavy impacts or victories. */
-void vfx_add_trauma(VfxSystem *vfx, float amount);

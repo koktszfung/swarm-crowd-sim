@@ -12,60 +12,23 @@
 
 int frame_fill(uint8_t *dst, int dw, int dh, World *world, const Scenario *scenario, int step, int moblist);
 
-static const char *shape_str(int s) {
-    switch (s) {
-        case FORM_LINE: return "LINE";
-        case FORM_WEDGE: return "WEDGE";
-        case FORM_RING: return "RING";
-        case FORM_SQUARE: return "SQUARE";
-        case FORM_SKIRMISH: return "SKIRMISH";
-        default: return "FREE";
-    }
-}
-
-static const char *drill_str(int d) {
-    switch (d) {
-        case DRILL_ROTATE_RANKS: return "ROTATE";
-        case DRILL_BRACE: return "BRACE";
-        case DRILL_PUSH: return "PUSH";
-        case DRILL_SKIRMISH: return "SKIRMISH";
-        case DRILL_ELASTIC_HOLD: return "YIELD";
-        default: return "NONE";
-    }
-}
+static const char *shape_str(int s) { return mob_shape_name(s); }
+static const char *drill_str(int d) { return mob_doctrine_name(d); }
 
 static MobParams unit_params(float v0, float r, uint32_t col) {
-    MobParams p;
+    MobParams p = mob_params_unit(UNIT_INFANTRY, 21.0f, col);
     p.v0 = v0;
     p.tau = 0.45f;
     p.r_min = r;
     p.r_max = r;
     p.A = 42.0f;
     p.B = 1.6f;
-    p.panic = 0.0f;
-    p.aggression = 1.0f;
-    p.cohesion = 0.0f;
-    p.colour = col;
     return p;
 }
 
 static WegoOrder make_order(uint8_t fac, int cmd_node, MobId mob, Vec2 anchor, float facing,
                             int shape, float frontage, int ranks, int drill, float delay_s) {
-    WegoOrder o;
-    memset(&o, 0, sizeof(o));
-    o.active = 1;
-    o.faction = fac;
-    o.cmd_node = cmd_node;
-    o.mob_id = mob;
-    o.anchor = anchor;
-    o.facing_rad = facing;
-    o.shape = shape;
-    o.frontage_m = frontage;
-    o.target_ranks = ranks;
-    o.spacing_m = 0.85f;
-    o.doctrine = drill;
-    o.delay_s = delay_s;
-    return o;
+    return wego_order_make(fac, cmd_node, mob, anchor, facing, shape, frontage, ranks, 0.85f, drill, delay_s);
 }
 
 static void emit_frame(FILE *ff, uint8_t *buf, int dw, int dh, World *w, int step, int repeats) {

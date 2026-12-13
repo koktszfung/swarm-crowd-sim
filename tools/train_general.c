@@ -24,7 +24,6 @@
 #include <omp.h>
 #endif
 
-#define PI_F 3.14159265f
 #define WEGO_TURN_STEPS 400 /* 4.0s @ 100 Hz */
 #define BASELINE_OPPS 3
 #define HOF_MAX 16
@@ -95,96 +94,30 @@ static double wall_seconds(void) {
 }
 
 /* ============================================================================
- * 2. GeneralGenome Gene Descriptor Table (27 Tactical Genes + 2 Fixed Settings)
+ * 2. GeneralGenome Gene Descriptor Table (delegated to ai_general.h)
  * ============================================================================ */
 #define MAX_GENES 32
 
-typedef struct {
-    const char *name;
-    size_t offset;
-    int is_int;
-    int optimizable; /* 1 = tactical gene optimized by Sep-CMA-ES; 0 = fixed difficulty/style setting */
-    float lo;
-    float hi;
-} GeneSpec;
-
-#define GENE_F(field, lo, hi)       { #field, offsetof(GeneralGenome, field), 0, 1, (lo), (hi) }
-#define GENE_I(field, lo, hi)       { #field, offsetof(GeneralGenome, field), 1, 1, (lo), (hi) }
-#define GENE_FIXED_F(field, lo, hi) { #field, offsetof(GeneralGenome, field), 0, 0, (lo), (hi) }
-
-static const GeneSpec GENES[] = {
-    GENE_F(w_agg,                  0.40f,  2.00f),
-    GENE_F(w_def,                  0.40f,  2.00f),
-    GENE_F(w_tac,                  0.40f,  2.00f),
-    GENE_FIXED_F(randomness,       0.00f,  0.60f),
-
-    GENE_F(wing_asymmetry,        -1.00f,  1.00f),
-    GENE_F(reserve_frac,           0.00f,  0.45f),
-    GENE_F(crest_affinity,         0.00f,  2.00f),
-
-    GENE_F(inf_frontage_m,         7.00f, 18.00f),
-    GENE_I(inf_ranks,              2.00f,  6.00f),
-    GENE_F(elastic_flex_m,         0.00f,  8.00f),
-    GENE_F(brace_bias,             0.00f,  1.00f),
-    GENE_F(rotate_stamina_thresh,  0.50f,  0.95f),
-
-    GENE_F(cav_delay_prob,         0.00f,  1.00f),
-    GENE_F(cav_delay_s,            0.00f,  3.00f),
-    GENE_F(cleanup_broken_frac,    0.10f,  0.50f),
-    GENE_F(king_guard_radius_m,    4.00f, 12.00f),
-    GENE_F(retreat_panic_thresh,   0.25f,  0.85f),
-
-    GENE_F(archer_standoff_m,     14.00f, 24.00f),
-    GENE_F(kite_dist_m,            8.00f, 16.00f),
-    GENE_F(split_flank_thresh,     0.00f,  1.00f),
-    GENE_F(merge_depleted_frac,    0.00f,  0.50f),
-
-    GENE_I(cmd_squad_size,         5.00f, 25.00f),
-    GENE_I(cmd_group_by,           1.00f,  6.00f),
-    GENE_FIXED_F(cmd_hop_delay_s,  0.20f,  1.20f),
-
-    GENE_F(defender_posture_shift,-0.50f,  0.80f),
-    GENE_F(inf_wedge_bias,         0.00f,  1.00f),
-    GENE_F(focus_fire_bias,        0.00f,  1.00f),
-    GENE_F(split_echelon_bias,     0.00f,  1.00f),
-    GENE_F(order_delay_s,          0.00f,  2.00f)
-};
-
-static const int NUM_GENES = (int)(sizeof(GENES) / sizeof(GENES[0]));
 static int OPT_GENE_IDX[MAX_GENES];
 static int NUM_OPT_GENES = 0;
 
 static void init_opt_gene_table(void) {
     NUM_OPT_GENES = 0;
-    for (int i = 0; i < NUM_GENES && NUM_OPT_GENES < MAX_GENES; ++i) {
-        if (GENES[i].optimizable) {
+    int ng = ai_general_gene_count();
+    for (int i = 0; i < ng && NUM_OPT_GENES < MAX_GENES; ++i) {
+        const GeneralGeneSpec *sp = ai_general_gene_spec(i);
+        if (sp && sp->optimizable) {
             OPT_GENE_IDX[NUM_OPT_GENES++] = i;
         }
     }
 }
 
 static float gene_get(const GeneralGenome *g, int idx) {
-    const unsigned char *base = (const unsigned char *)g;
-    if (GENES[idx].is_int) {
-        int v = 0;
-        memcpy(&v, base + GENES[idx].offset, sizeof(int));
-        return (float)v;
-    }
-    float v = 0.0f;
-    memcpy(&v, base + GENES[idx].offset, sizeof(float));
-    return v;
+    return ai_general_gene_get(g, idx);
 }
 
 static void gene_set(GeneralGenome *g, int idx, float val) {
-    unsigned char *base = (unsigned char *)g;
-    if (val < GENES[idx].lo) val = GENES[idx].lo;
-    if (val > GENES[idx].hi) val = GENES[idx].hi;
-    if (GENES[idx].is_int) {
-        int iv = (int)lroundf(val);
-        memcpy(base + GENES[idx].offset, &iv, sizeof(int));
-    } else {
-        memcpy(base + GENES[idx].offset, &val, sizeof(float));
-    }
+    ai_general_gene_set(g, idx, val);
 }
 
 /* Smoothly reflect out-of-bounds continuous coordinates back into [0, 1]. */
@@ -197,8 +130,9 @@ static double reflect01(double x) {
 static void genome_encode_u(const GeneralGenome *g, double u_out[MAX_GENES]) {
     for (int d = 0; d < NUM_OPT_GENES; ++d) {
         int gi = OPT_GENE_IDX[d];
-        double span = (double)(GENES[gi].hi - GENES[gi].lo);
-        double u = (span > 1e-9) ? (((double)gene_get(g, gi) - (double)GENES[gi].lo) / span) : 0.5;
+        const GeneralGeneSpec *sp = ai_general_gene_spec(gi);
+        double span = (double)(sp->hi - sp->lo);
+        double u = (span > 1e-9) ? (((double)gene_get(g, gi) - (double)sp->lo) / span) : 0.5;
         if (u < 0.0) u = 0.0;
         if (u > 1.0) u = 1.0;
         u_out[d] = u;
@@ -209,10 +143,11 @@ static GeneralGenome genome_decode_u(const double u[MAX_GENES], float fixed_rand
     GeneralGenome g = ai_general_preset(GEN_TACTICIAN);
     for (int d = 0; d < NUM_OPT_GENES; ++d) {
         int gi = OPT_GENE_IDX[d];
+        const GeneralGeneSpec *sp = ai_general_gene_spec(gi);
         double c = u[d];
         if (c < 0.0) c = 0.0;
         if (c > 1.0) c = 1.0;
-        float val = GENES[gi].lo + (float)c * (GENES[gi].hi - GENES[gi].lo);
+        float val = sp->lo + (float)c * (sp->hi - sp->lo);
         gene_set(&g, gi, val);
     }
     ai_general_apply_difficulty(&g, fixed_rand, fixed_hop_delay);
@@ -221,17 +156,7 @@ static GeneralGenome genome_decode_u(const double u[MAX_GENES], float fixed_rand
 }
 
 static void genome_print_c_initializer(FILE *fp, const char *var_name, const GeneralGenome *g) {
-    fprintf(fp, "static const GeneralGenome %s = {\n", var_name);
-    for (int i = 0; i < NUM_GENES; ++i) {
-        if (GENES[i].is_int) {
-            fprintf(fp, "    .%-22s = %d%s\n", GENES[i].name, (int)lroundf(gene_get(g, i)),
-                    (i + 1 < NUM_GENES) ? "," : "");
-        } else {
-            fprintf(fp, "    .%-22s = %.3ff%s\n", GENES[i].name, gene_get(g, i),
-                    (i + 1 < NUM_GENES) ? "," : "");
-        }
-    }
-    fprintf(fp, "};\n");
+    ai_general_print_genome(fp, g, var_name);
 }
 
 /* ============================================================================
@@ -253,25 +178,12 @@ static const char *REAL_SCENARIO_NAMES[GA_SC_COUNT] = {
     "war_hammer_anvil"
 };
 
-static const char *COMPACT_SCENARIO_NAMES[GA_SC_COUNT] = {
-    "ga_shukai",
-    "ga_ridge_assault",
-    "ga_choke_pass",
-    "ga_hammer_anvil"
-};
-
 static MobParams ga_params(float v0, float tau, float r, float S, uint32_t col) {
-    MobParams p;
+    MobParams p = mob_params_unit(UNIT_INFANTRY, S, col);
     p.v0 = v0;
     p.tau = tau;
     p.r_min = r;
     p.r_max = r;
-    p.A = 2.0f * S;
-    p.B = 0.06f * S;
-    p.panic = 0.0f;
-    p.aggression = 1.0f;
-    p.cohesion = 0.0f;
-    p.colour = col;
     return p;
 }
 
@@ -296,21 +208,6 @@ static void ga_add_hill(World *w, float hx, float hy, float rad, float peak_m) {
     }
 }
 
-static int first_agent_of(const World *w, MobId m) {
-    const Swarm *s = world_swarm((World *)w);
-    for (size_t a = 0; a < s->count; ++a) {
-        if (world_agent_mob(w, a) == m) return (int)a;
-    }
-    return -1;
-}
-
-static void add_ga_box_wall(World *w, float x0, float y0, float x1, float y1) {
-    world_add_wall(w, x0, y0, x1, y0);
-    world_add_wall(w, x1, y0, x1, y1);
-    world_add_wall(w, x1, y1, x0, y1);
-    world_add_wall(w, x0, y1, x0, y0);
-}
-
 static void add_ga_king_and_guard(World *w, uint8_t fac, float S, float kx, float ky,
                                   int guard_n, uint32_t seed) {
     uint32_t col_k = (fac == 1) ? 0xFACC15u : 0xFDE047u;
@@ -323,7 +220,7 @@ static void add_ga_king_and_guard(World *w, uint8_t fac, float S, float kx, floa
     mob_set_faction(w, km, fac);
     mob_set_unit_type(w, km, UNIT_INFANTRY);
     mob_set_retreat(w, km, vec2(kx, ky));
-    int ka = first_agent_of(w, km);
+    int ka = mob_first_agent(w, km);
     if (ka >= 0) world_set_agent_role(w, (size_t)ka, ROLE_KING, 450.0f, 100.0f, 0.26f * S);
 
     mob_spawn_disc(w, gm, (size_t)guard_n, region_disc(kx, ky, 2.8f * S), seed);
@@ -431,8 +328,8 @@ static World *build_compact_scenario(int sc_id, uint32_t seed, int substeps, Sce
         add_ga_king_and_guard(w, 2, S, 690.0f, 300.0f, 10, seed * 19u + 10u);
     } else if (sc_id == GA_SC_CHOKE_PASS) {
         /* Stone gorge pass with central gap + secondary North flank pass */
-        add_ga_box_wall(w, 372.0f, 120.0f, 428.0f, 238.0f);
-        add_ga_box_wall(w, 372.0f, 362.0f, 428.0f, 578.0f);
+        world_add_wall_box(w, 372.0f, 120.0f, 428.0f, 238.0f);
+        world_add_wall_box(w, 372.0f, 362.0f, 428.0f, 578.0f);
         ga_add_hill(w, 515.0f, 165.0f, 105.0f, 2.6f);
         ga_add_hill(w, 515.0f, 435.0f, 105.0f, 2.6f);
         meta.expected_strength_ratio = 1.25f;
@@ -804,7 +701,7 @@ static float genome_norm_dist(const GeneralGenome *a, const GeneralGenome *b) {
     int cnt = 0;
     for (int d = 0; d < NUM_OPT_GENES; ++d) {
         int gi = OPT_GENE_IDX[d];
-        float span = GENES[gi].hi - GENES[gi].lo;
+        float span = ai_general_gene_spec(gi)->hi - ai_general_gene_spec(gi)->lo;
         if (span < 1e-6f) continue;
         float diff = (gene_get(a, gi) - gene_get(b, gi)) / span;
         sum_sq += diff * diff;
@@ -1484,8 +1381,7 @@ int main(int argc, char **argv) {
         }
         run_stage2_validation(&eval_g, baselines, master_seed, val_seed_start,
                               val_seeds, validate_steps, val_sc_filter, val_csv_path);
-        (void)COMPACT_SCENARIO_NAMES;
-        return 0;
+            return 0;
     }
 
     int n_promote = (suite_mode == SUITE_MULTIFIDELITY) ? (int)ceilf((float)pop_n * promote_frac) : 0;
@@ -1546,7 +1442,7 @@ int main(int argc, char **argv) {
     printf("Suite: %s | Lambda: %d | Gens: %d | Seeds: %d | Threads: %d\n",
            suite_label, pop_n, gens, seeds_per_sc, n_threads);
     printf("Tactical Genes: %d/%d optimized (Fixed difficulty: rand=%.2f, hop_delay=%.2fs) | Sigma0=%.2f\n",
-           NUM_OPT_GENES, NUM_GENES, fixed_rand, fixed_hop_delay, init_sigma);
+           NUM_OPT_GENES, ai_general_gene_count(), fixed_rand, fixed_hop_delay, init_sigma);
     if (suite_mode == SUITE_MULTIFIDELITY) {
         printf("Multi-Fidelity: promote top %d/%d (%.0f%%) to full 2000-agent (%d steps, %d seed%s) | HoF: max %d\n",
                n_promote, pop_n, 100.0f * (float)n_promote / (float)pop_n,
@@ -2030,7 +1926,6 @@ int main(int argc, char **argv) {
                               val_seeds, validate_steps, val_sc_filter, val_csv_path);
     }
 
-    (void)COMPACT_SCENARIO_NAMES;
     free(jobs);
     free(results);
     if (csv_fp) fclose(csv_fp);

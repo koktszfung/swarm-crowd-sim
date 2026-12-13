@@ -2,19 +2,14 @@
 
 #include <stdint.h>
 #include "scenario.h"
+#include "portrait_draw.h"
 
-/* Backend-agnostic drawing primitives shared by both interactive SDL2 (render.c)
-   and headless software PPM rendering (frames.c). */
+/* Backend-agnostic alpha-aware drawing primitives shared by headless software PPM
+   rendering (frames.c) and tactical overlay helpers. */
 typedef struct {
     void *ctx;
     void (*fill_bg)(void *ctx, uint8_t r, uint8_t g, uint8_t b);
     void (*blit_rgb)(void *ctx, const uint8_t *rgb, int w, int h);
-    void (*disk)(void *ctx, float x, float y, float r, uint8_t R, uint8_t G, uint8_t B);
-    void (*thick_line)(void *ctx, float x0, float y0, float x1, float y1, float thick,
-                       uint8_t R, uint8_t G, uint8_t B);
-    void (*ring_arc)(void *ctx, float x, float y, float rad, float frac, float thick,
-                     uint8_t R, uint8_t G, uint8_t B);
-    /* Alpha-aware & polygon primitives (Phases V1/V3) */
     void (*disk_a)(void *ctx, float x, float y, float r,
                    uint8_t R, uint8_t G, uint8_t B, uint8_t A);
     void (*thick_line_a)(void *ctx, float x0, float y0, float x1, float y1, float thick,
@@ -24,6 +19,27 @@ typedef struct {
     void (*poly_a)(void *ctx, const float *xs, const float *ys, int n,
                    uint8_t R, uint8_t G, uint8_t B, uint8_t A);
 } DrawOps;
+
+/* Shared software 2D canvas supporting RGB24 (bpp=3, frames.c) and RGBA32 (bpp=4, render.c). */
+typedef struct {
+    uint8_t *buf;
+    int w;
+    int h;
+    int bpp; /* 3 = RGB24, 4 = RGBA32 (premultiplied-compatible source-over) */
+} SoftCanvas;
+
+void soft_canvas_blend(const SoftCanvas *c, int x, int y,
+                       uint8_t r, uint8_t g, uint8_t b, float a);
+int  soft_point_in_poly(const float *xs, const float *ys, int n, float px, float py);
+void soft_canvas_fill_poly(const SoftCanvas *c, const float *xs, const float *ys, int n,
+                           uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+void soft_canvas_fill_rect(const SoftCanvas *c, float x, float y, float rw, float rh,
+                           uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+void soft_canvas_stroke_rect(const SoftCanvas *c, float x, float y, float rw, float rh,
+                             float thick, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+void soft_canvas_fill_circle(const SoftCanvas *c, float cx, float cy, float rad,
+                             uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+PortraitDrawOps soft_canvas_portrait_ops(SoftCanvas *c);
 
 /* Optional interactive UI visibility context (Phase V1 indicator hierarchy & badge layout).
    Pass NULL in headless/non-interactive contexts. */
@@ -48,9 +64,18 @@ typedef struct {
 } BannerLayout;
 
 /* Compute non-overlapping NATO unit banner positions via 3 relaxation passes.
-   Shared between scene_draw.c (NATO plates) and main.c (count tags & banner picking). */
+   Shared between scene_draw.c (NATO plates), render.c, and main.c (count tags & picking). */
 int scene_compute_banner_layout(const World *world, float view_scale,
                                 BannerLayout *out, int max_out);
+
+/* Shared formation footprint & 1-turn reach arrow overlay helper used by scene_draw.c,
+   render.c, and main.c. Only ops->thick_line_a and ops->ring_arc_a are required. */
+void scene_draw_formation_footprint(const DrawOps *ops, float ax, float ay, float facing,
+                                    int shape, float frontage_px, float depth_px,
+                                    float line_w, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+void scene_draw_reach_arrow(const DrawOps *ops, float sx, float sy, float ex, float ey,
+                            float reach_px, float line_w, uint8_t r, uint8_t g, uint8_t b,
+                            uint8_t a_solid, uint8_t a_dash, int draw_arrowhead);
 
 /* Shared software alpha-blend pixel helper used by scene_draw.c and frames.c. */
 static inline void scene_rgb_blend(uint8_t *rgb, int w, int h, int x, int y,
@@ -68,7 +93,7 @@ static inline void scene_rgb_blend(uint8_t *rgb, int w, int h, int x, int y,
    *out_version increments only when terrain/walls/size change so SDL2 uploads once per map. */
 const uint8_t *scene_get_baked_terrain(World *world, int w, int h, uint64_t *out_version);
 
-/* Canonical single-source-of-truth world renderer.
+/* Canonical single-source-of-truth world renderer (used by headless PPM frames.c).
    colour_mode: 0 = canonical mob/evac/combat styling, 1 = speed heatmap, 2 = pressure heatmap. */
 void scene_draw_world(const DrawOps *ops, World *world, const Scenario *scenario, int colour_mode);
 void scene_draw_world_ex(const DrawOps *ops, World *world, const Scenario *scenario,

@@ -10,7 +10,6 @@ struct Scenario {
     char title[80];
     char caption[180];
     ScenarioMeta meta;
-    int crowd0;
     float ahead;
     float behind;
     float spark[96];
@@ -123,7 +122,7 @@ static const ScenarioDesc SCENARIOS[] = {
     }
 };
 
-static const int SCENARIO_COUNT = (int)(sizeof(SCENARIOS) / sizeof(SCENARIOS[0]));
+static const int SCENARIO_COUNT = (int)ARRAY_COUNT(SCENARIOS);
 
 static Region deploy_rect_to_region(DeployRect r) {
     return region_rect(r.min_x, r.min_y, r.max_x - r.min_x, r.max_y - r.min_y);
@@ -138,6 +137,15 @@ static void apply_scenario_meta(World *w, const ScenarioMeta *meta) {
     world_set_timeout_winner(w, meta->timeout_winner);
 }
 
+static const ScenarioDesc *find_scenario_desc(const char *name) {
+    if (!name || !name[0]) return NULL;
+    if (name_is(name, "random")) name = "war_random";
+    for (int i = 0; i < SCENARIO_COUNT; ++i) {
+        if (name_is(name, SCENARIOS[i].name)) return &SCENARIOS[i];
+    }
+    return NULL;
+}
+
 int scenario_count(void) {
     return SCENARIO_COUNT;
 }
@@ -148,15 +156,11 @@ const char *scenario_name_at(int index) {
 }
 
 int scenario_meta_for_name(const char *name, ScenarioMeta *out) {
-    if (!name || !out) return 0;
-    if (name_is(name, "random")) name = "war_random";
-    for (int i = 0; i < SCENARIO_COUNT; ++i) {
-        if (name_is(name, SCENARIOS[i].name)) {
-            *out = SCENARIOS[i].meta;
-            return 1;
-        }
-    }
-    return 0;
+    if (!out) return 0;
+    const ScenarioDesc *desc = find_scenario_desc(name);
+    if (!desc) return 0;
+    *out = desc->meta;
+    return 1;
 }
 
 const ScenarioMeta *scenario_meta(const Scenario *scenario) {
@@ -173,35 +177,6 @@ const char *scenario_outcome_name(int outcome) {
     }
 }
 
-int scenario_battle_winner(const Scenario *scenario, const World *world, int timed_out, int *out_outcome) {
-    (void)scenario;
-    return world_battle_winner(world, timed_out, out_outcome);
-}
-
-static MobParams params_of(float v0, float tau, float r0, float r1, float A, float B,
-                           float panic, float aggression, float cohesion, uint32_t colour) {
-    MobParams p;
-    p.v0 = v0;
-    p.tau = tau;
-    p.r_min = r0;
-    p.r_max = r1;
-    p.A = A;
-    p.B = B;
-    p.panic = panic;
-    p.aggression = aggression;
-    p.cohesion = cohesion;
-    p.colour = colour;
-    return p;
-}
-
-static int first_agent(World *w, MobId id) {
-    Swarm *s = world_swarm(w);
-    for (size_t i = 0; i < s->count; ++i) {
-        if (world_agent_mob(w, i) == id) return (int)i;
-    }
-    return -1;
-}
-
 static void set_copy(Scenario *sc, const char *title, const char *caption) {
     snprintf(sc->title, sizeof(sc->title), "%s", title);
     snprintf(sc->caption, sizeof(sc->caption), "%s", caption);
@@ -210,14 +185,7 @@ static void set_copy(Scenario *sc, const char *title, const char *caption) {
 Scenario *scenario_begin(World *world, const char *name, uint32_t seed) {
     if (!world) return NULL;
     if (!name || !name[0]) name = "war_shukai";
-    if (name_is(name, "random")) name = "war_random";
-    const ScenarioDesc *desc = NULL;
-    for (int i = 0; i < SCENARIO_COUNT; ++i) {
-        if (name_is(name, SCENARIOS[i].name)) {
-            desc = &SCENARIOS[i];
-            break;
-        }
-    }
+    const ScenarioDesc *desc = find_scenario_desc(name);
     if (!desc) {
         fprintf(stderr, "Unknown scenario '%s' (available:", name);
         for (int i = 0; i < SCENARIO_COUNT; ++i) {
@@ -287,7 +255,7 @@ void scenario_report(const Scenario *sc, const World *w, FILE *fp) {
     world_faction_stats(w, 2, &r_act, &r_rt, &r_dead);
     int kcap = world_king_captured(w, 1) ? 1 : (world_king_captured(w, 2) ? 2 : 0);
     int outcome = OUTCOME_ONGOING;
-    int winner = scenario_battle_winner(sc, w, 1, &outcome);
+    int winner = world_battle_winner(w, 1, &outcome);
     fprintf(fp,
             "RESULT %s n=%zu king_captured=%d winner=%d outcome=%s blue_active=%d blue_routing=%d blue_dead=%d red_active=%d red_routing=%d red_dead=%d crossings=%u nan=%u hash=%llu\n",
             sc->name, world_swarm((World *)w)->count, kcap,
@@ -310,26 +278,54 @@ static void setup_war_physics(World *w, float S) {
     world_enable_terrain(w, 1, 0.72f, 0.90f);
 }
 
-static void add_wall_box(World *w, float x0, float y0, float x1, float y1) {
-    world_add_wall(w, x0, y0, x1, y0);
-    world_add_wall(w, x1, y0, x1, y1);
-    world_add_wall(w, x1, y1, x0, y1);
-    world_add_wall(w, x0, y1, x0, y0);
+static void init_war_scenario(World *w, int default_n, int *out_n, float *out_S) {
+    int total_n = env_int("SWARM_N", default_n);
+    if (total_n < 400) total_n = 400;
+    float S = (total_n > 3200) ? 8.0f : 9.5f;
+    setup_war_physics(w, S);
+    if (out_n) *out_n = total_n;
+    if (out_S) *out_S = S;
 }
 
-static float rng_range(uint32_t *rng, float lo, float hi) {
-    return lo + (hi - lo) * xorshift32_unit(rng);
+typedef struct {
+    float x, y, rx, ry, h;
+} HillBlob;
+
+static void paint_gaussian_hills(World *w, const HillBlob *hills, int n,
+                                 float cap_z, int preserve_water) {
+    int fw = world_flow_width();
+    int fh = world_flow_height();
+    for (int cy = 0; cy < fh; ++cy) {
+        for (int cx = 0; cx < fw; ++cx) {
+            if (preserve_water && world_water_depth_cell(w, cx, cy) > 0.02f) continue;
+            float x = ((float)cx + 0.5f) * 8.0f;
+            float y = ((float)cy + 0.5f) * 8.0f;
+            float z = 0.0f;
+            for (int i = 0; i < n; ++i) {
+                float dx = (x - hills[i].x) / hills[i].rx;
+                float dy = (y - hills[i].y) / hills[i].ry;
+                z += hills[i].h * expf(-(dx * dx + dy * dy));
+            }
+            if (cap_z > 0.0f && z > cap_z) z = cap_z;
+            if (preserve_water) {
+                float cur = 0.0f;
+                world_sample_terrain(w, x, y, &cur, NULL, NULL);
+                z = fmaxf(cur, z);
+            }
+            world_set_height(w, cx, cy, z);
+        }
+    }
 }
 
 /* Organic multi-harmonic lake painter: smoothly transitions from shore -> wadeable shallows -> deep water */
 static void paint_lake(World *w, float cx, float cy, float rx, float ry, float max_depth, uint32_t seed) {
     uint32_t rng = seed ? seed : 0x5A17u;
-    float p1 = rng_range(&rng, 0.0f, 6.28318f);
-    float p2 = rng_range(&rng, 0.0f, 6.28318f);
-    float p3 = rng_range(&rng, 0.0f, 6.28318f);
-    float a1 = rng_range(&rng, 0.10f, 0.22f);
-    float a2 = rng_range(&rng, 0.06f, 0.14f);
-    float a3 = rng_range(&rng, 0.03f, 0.08f);
+    float p1 = xorshift32_range(&rng, 0.0f, 6.28318f);
+    float p2 = xorshift32_range(&rng, 0.0f, 6.28318f);
+    float p3 = xorshift32_range(&rng, 0.0f, 6.28318f);
+    float a1 = xorshift32_range(&rng, 0.10f, 0.22f);
+    float a2 = xorshift32_range(&rng, 0.06f, 0.14f);
+    float a3 = xorshift32_range(&rng, 0.03f, 0.08f);
     int fw = world_flow_width();
     int fh = world_flow_height();
     for (int y = 0; y < fh; ++y) {
@@ -436,30 +432,15 @@ static void paint_castle_courtyard(World *w, float x0, float y0, float x1, float
     }
 }
 
-static int point_in_closed_wall_box(const World *w, float x, float y, float pad) {
-    const Walls *walls = world_walls((World *)w);
-    if (!walls || walls->count < 4) return 0;
-    for (size_t i = 0; i + 3 < walls->count; i += 4) {
-        float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
-        int ok = 1;
-        for (size_t k = 0; k < 4; ++k) {
-            float x1 = walls->x1[i + k], y1 = walls->y1[i + k];
-            float x2 = walls->x2[i + k], y2 = walls->y2[i + k];
-            if (fabsf(y1 - y2) >= 2.0f && fabsf(x1 - x2) >= 2.0f) { ok = 0; break; }
-            if (x1 < minx) minx = x1;
-            if (x2 < minx) minx = x2;
-            if (x1 > maxx) maxx = x1;
-            if (x2 > maxx) maxx = x2;
-            if (y1 < miny) miny = y1;
-            if (y2 < miny) miny = y2;
-            if (y1 > maxy) maxy = y1;
-            if (y2 > maxy) maxy = y2;
-        }
-        if (ok && (maxx - minx) >= 6.0f && (maxy - miny) >= 6.0f) {
-            if (x >= minx - pad && x <= maxx + pad && y >= miny - pad && y <= maxy + pad) return 1;
-        }
-    }
-    return 0;
+static int is_valid_flora_spot(const World *w, float x, float y, float border_pad, float box_pad, float imp_pad) {
+    if (x < border_pad || x > (float)WIN_WIDTH - border_pad ||
+        y < border_pad || y > (float)WIN_HEIGHT - border_pad) return 0;
+    if (world_water_depth_at(w, x, y) > 0.03f) return 0;
+    if (walls_point_in_box(world_walls((World *)w), x, y, box_pad)) return 0;
+    if (world_point_impassable(w, x, y, imp_pad)) return 0;
+    uint8_t tt = world_terrain_type_at(w, x, y);
+    if (tt == TERRAIN_ROAD || tt == TERRAIN_CASTLE_FLOOR) return 0;
+    return 1;
 }
 
 static int tree_too_close(const World *w, float x, float y, float min_dist) {
@@ -475,26 +456,37 @@ static int tree_too_close(const World *w, float x, float y, float min_dist) {
     return 0;
 }
 
+static void scatter_bushes(World *w, float cx, float cy, float rx, float ry,
+                           int count, int attempts_mult, int ring_mode,
+                           float br_lo, float br_hi, float den_lo, float den_hi, uint32_t *rng) {
+    int planted = 0;
+    for (int k = 0; k < count * attempts_mult && planted < count; ++k) {
+        float ang = xorshift32_range(rng, 0.0f, TWO_PI_F);
+        float rad = ring_mode ? xorshift32_range(rng, 0.72f, 1.15f) : sqrtf(xorshift32_unit(rng));
+        float bx = cx + cosf(ang) * rx * rad;
+        float by = cy + sinf(ang) * ry * rad;
+        if (!is_valid_flora_spot(w, bx, by, 30.0f, 18.0f, 18.0f)) continue;
+        float br = xorshift32_range(rng, br_lo, br_hi);
+        world_add_bush(w, bx, by, br, xorshift32_range(rng, den_lo, den_hi), (uint8_t)(xorshift32_u32(rng) & 255u));
+        planted++;
+    }
+}
+
 /* Plant an organic woodland grove with solid spaced tree trunks + perimeter undergrowth bushes */
 static void plant_forest_grove(World *w, float cx, float cy, float rx, float ry,
                                int target_trees, uint8_t dominant_kind, uint32_t *rng) {
     int planted = 0;
     int attempts = target_trees * 10;
     for (int k = 0; k < attempts && planted < target_trees; ++k) {
-        float ang = rng_range(rng, 0.0f, 6.2831853f);
+        float ang = xorshift32_range(rng, 0.0f, TWO_PI_F);
         float rad = sqrtf(xorshift32_unit(rng));
         float tx = cx + cosf(ang) * rx * rad;
         float ty = cy + sinf(ang) * ry * rad;
-        if (tx < 36.0f || tx > (float)WIN_WIDTH - 36.0f || ty < 36.0f || ty > (float)WIN_HEIGHT - 36.0f) continue;
-        if (world_water_depth_at(w, tx, ty) > 0.03f) continue;
-        if (point_in_closed_wall_box(w, tx, ty, 22.0f)) continue;
-        if (world_point_impassable(w, tx, ty, 24.0f)) continue;
-        uint8_t tt = world_terrain_type_at(w, tx, ty);
-        if (tt == TERRAIN_ROAD || tt == TERRAIN_CASTLE_FLOOR) continue;
+        if (!is_valid_flora_spot(w, tx, ty, 36.0f, 22.0f, 24.0f)) continue;
         if (tree_too_close(w, tx, ty, 24.0f)) continue;
 
-        float trunk_r  = rng_range(rng, 3.6f, 5.2f);
-        float canopy_r = rng_range(rng, 14.5f, 22.5f);
+        float trunk_r  = xorshift32_range(rng, 3.6f, 5.2f);
+        float canopy_r = xorshift32_range(rng, 14.5f, 22.5f);
         uint8_t kind = dominant_kind;
         float u = xorshift32_unit(rng);
         if (u > 0.80f) kind = (uint8_t)((dominant_kind + 1) % 3);
@@ -503,42 +495,12 @@ static void plant_forest_grove(World *w, float cx, float cy, float rx, float ry,
         planted++;
     }
     /* Scatter mossy undergrowth bushes along grove margins */
-    int bush_n = target_trees / 3 + 2;
-    for (int k = 0; k < bush_n * 5 && bush_n > 0; ++k) {
-        float ang = rng_range(rng, 0.0f, 6.2831853f);
-        float rad = rng_range(rng, 0.72f, 1.15f);
-        float bx = cx + cosf(ang) * rx * rad;
-        float by = cy + sinf(ang) * ry * rad;
-        if (bx < 30.0f || bx > (float)WIN_WIDTH - 30.0f || by < 30.0f || by > (float)WIN_HEIGHT - 30.0f) continue;
-        if (world_water_depth_at(w, bx, by) > 0.03f) continue;
-        if (point_in_closed_wall_box(w, bx, by, 18.0f)) continue;
-        if (world_point_impassable(w, bx, by, 18.0f)) continue;
-        uint8_t tt = world_terrain_type_at(w, bx, by);
-        if (tt == TERRAIN_ROAD || tt == TERRAIN_CASTLE_FLOOR) continue;
-        float br = rng_range(rng, 9.5f, 16.0f);
-        world_add_bush(w, bx, by, br, rng_range(rng, 0.65f, 0.95f), (uint8_t)(xorshift32_u32(rng) & 255u));
-        bush_n--;
-    }
+    scatter_bushes(w, cx, cy, rx, ry, target_trees / 3 + 2, 5, 1, 9.5f, 16.0f, 0.65f, 0.95f, rng);
 }
 
 /* Plant tactical ambush bushes / hedgerows */
 static void plant_bush_cluster(World *w, float cx, float cy, float rx, float ry, int count, uint32_t *rng) {
-    int planted = 0;
-    for (int k = 0; k < count * 6 && planted < count; ++k) {
-        float ang = rng_range(rng, 0.0f, 6.2831853f);
-        float rad = sqrtf(xorshift32_unit(rng));
-        float bx = cx + cosf(ang) * rx * rad;
-        float by = cy + sinf(ang) * ry * rad;
-        if (bx < 30.0f || bx > (float)WIN_WIDTH - 30.0f || by < 30.0f || by > (float)WIN_HEIGHT - 30.0f) continue;
-        if (world_water_depth_at(w, bx, by) > 0.03f) continue;
-        if (point_in_closed_wall_box(w, bx, by, 18.0f)) continue;
-        if (world_point_impassable(w, bx, by, 18.0f)) continue;
-        uint8_t tt = world_terrain_type_at(w, bx, by);
-        if (tt == TERRAIN_ROAD || tt == TERRAIN_CASTLE_FLOOR) continue;
-        float br = rng_range(rng, 10.5f, 17.5f);
-        world_add_bush(w, bx, by, br, rng_range(rng, 0.70f, 1.0f), (uint8_t)(xorshift32_u32(rng) & 255u));
-        planted++;
-    }
+    scatter_bushes(w, cx, cy, rx, ry, count, 6, 0, 10.5f, 17.5f, 0.70f, 1.0f, rng);
 }
 
 /* Construct a full medieval stone castle enclosure on the eastern (or arbitrary) sector:
@@ -630,8 +592,7 @@ static MobId spawn_war_unit(World *w, uint8_t fac, uint8_t unit_type, int count,
                             int shape, float frontage_m, int target_ranks, float spacing_m,
                             int doctrine, int ai_mode, Vec2 retreat_pt, int add_leader) {
     if (count < 1) count = 1;
-    MobParams p = params_of(1.35f * S, 0.55f, 0.22f * S, 0.24f * S,
-                            2.0f * S, 0.06f * S, 0.0f, 1.0f, 0.0f, colour);
+    MobParams p = mob_params_unit(UNIT_INFANTRY, S, colour);
     if (unit_type == UNIT_ARCHER) {
         p.v0 = 1.55f * S;
     } else if (unit_type == UNIT_CAVALRY) {
@@ -654,7 +615,7 @@ static MobId spawn_war_unit(World *w, uint8_t fac, uint8_t unit_type, int count,
     mob_set_faction(w, id, fac);
     mob_set_unit_type(w, id, unit_type);
     if (add_leader) {
-        int ldr = first_agent(w, id);
+        int ldr = mob_first_agent(w, id);
         if (ldr >= 0) {
             float lrad = (unit_type == UNIT_CAVALRY) ? (0.37f * S) : (0.28f * S);
             float lmass = (unit_type == UNIT_CAVALRY) ? 540.0f : 105.0f;
@@ -676,25 +637,21 @@ static MobId spawn_war_unit(World *w, uint8_t fac, uint8_t unit_type, int count,
 static void spawn_king_and_guard(World *w, uint8_t fac, int guard_n, float S,
                                  uint32_t king_col, uint32_t guard_col,
                                  Vec2 want_pos, float facing, uint32_t seed) {
-    if (guard_n < 16) guard_n = 16;
-    if (guard_n > 40) guard_n = 40;
+    guard_n = clampi(guard_n, 16, 40);
     Region z;
     world_deploy_zone(w, fac, &z);
     float kpad = fmaxf(8.5f * S, 86.0f);
-    float kx = fmaxf(z.x + 42.0f, fminf(z.x + z.w - 42.0f, want_pos.x));
-    float ky = fmaxf(z.y + 42.0f, fminf(z.y + z.h - 42.0f, want_pos.y));
-    kx = fmaxf(kpad, fminf((float)WIN_WIDTH - kpad, kx));
-    ky = fmaxf(kpad, fminf((float)WIN_HEIGHT - kpad, ky));
+    float kx = clampf(clampf(want_pos.x, z.x + 42.0f, z.x + z.w - 42.0f), kpad, (float)WIN_WIDTH - kpad);
+    float ky = clampf(clampf(want_pos.y, z.y + 42.0f, z.y + z.h - 42.0f), kpad, (float)WIN_HEIGHT - kpad);
 
-    MobParams inf_p = params_of(1.35f * S, 0.55f, 0.22f * S, 0.24f * S,
-                                2.0f * S, 0.06f * S, 0.0f, 1.0f, 0.0f, guard_col);
+    MobParams inf_p = mob_params_unit(UNIT_INFANTRY, S, guard_col);
     MobParams k_p = inf_p;
     k_p.v0 = 1.15f * S;
     k_p.colour = king_col;
 
     MobId kmob = mob_create(w, k_p);
     world_place_in_mob(w, kmob, 0.30f * S, kx, ky);
-    int k_agent = first_agent(w, kmob);
+    int k_agent = mob_first_agent(w, kmob);
     mob_set_faction(w, kmob, fac);
     if (k_agent >= 0) world_set_agent_role(w, (size_t)k_agent, ROLE_KING, 550.0f, 105.0f, 0.30f * S);
     mob_set_goal(w, kmob, vec2(kx, ky));
@@ -726,48 +683,36 @@ static void spawn_king_and_guard(World *w, uint8_t fac, int guard_n, float S,
 }
 
 static void finalize_war_agents(World *w, Scenario *sc) {
-    world_rebuild_landscape(w);
+    UNUSED(sc);
     Swarm *sw = world_swarm(w);
     for (size_t i = 0; i < sw->count; ++i) {
         float zg = 0.0f;
         world_sample_terrain(w, sw->x[i], sw->y[i], &zg, NULL, NULL);
         sw->z[i] = zg;
     }
-    sc->crowd0 = (int)sw->count;
 }
 
 /* ============================================================================
  * Scenario 1: war_shukai (F5) — Shukai Grand Plains (1600x1000 = 168m x 105m)
  * ============================================================================ */
 static void build_war_shukai(World *w, Scenario *sc, uint32_t seed) {
-    int total_n = env_int("SWARM_N", 2200);
-    if (total_n < 400) total_n = 400;
-    float S = (total_n > 3200) ? 8.0f : 9.5f;
+    int total_n = 0;
+    float S = 9.5f;
+    init_war_scenario(w, 2200, &total_n, &S);
 
     char title[80];
     snprintf(title, sizeof(title), "Shukai Grand Plains (%d Soldiers)", total_n);
     set_copy(sc, title,
              "Grand 168m valley: twin archer plateaus, northern mirror lake with ford, flank woods & ambush thickets.");
-    setup_war_physics(w, S);
 
     /* Sweeping symmetric 2.5D valley: twin NW/NE archer plateaus + central ridge + south cavalry highland */
-    int fw = world_flow_width();
-    int fh = world_flow_height();
-    for (int cy = 0; cy < fh; ++cy) {
-        for (int cx = 0; cx < fw; ++cx) {
-            float x = ((float)cx + 0.5f) * 8.0f;
-            float y = ((float)cy + 0.5f) * 8.0f;
-            float dx1 = (x - 420.0f) / 185.0f, dy1 = (y - 210.0f) / 115.0f;
-            float h1 = 2.95f * expf(-(dx1 * dx1 + dy1 * dy1));
-            float dx2 = (x - 1180.0f) / 185.0f, dy2 = (y - 210.0f) / 115.0f;
-            float h2 = 2.95f * expf(-(dx2 * dx2 + dy2 * dy2));
-            float dx3 = (x - 800.0f) / 300.0f, dy3 = (y - 835.0f) / 135.0f;
-            float h3 = 2.15f * expf(-(dx3 * dx3 + dy3 * dy3));
-            float dx4 = (x - 800.0f) / 150.0f, dy4 = (y - 525.0f) / 105.0f;
-            float h4 = 1.25f * expf(-(dx4 * dx4 + dy4 * dy4));
-            world_set_height(w, cx, cy, h1 + h2 + h3 + h4);
-        }
-    }
+    static const HillBlob shukai_hills[] = {
+        {  420.0f, 210.0f, 185.0f, 115.0f, 2.95f },
+        { 1180.0f, 210.0f, 185.0f, 115.0f, 2.95f },
+        {  800.0f, 835.0f, 300.0f, 135.0f, 2.15f },
+        {  800.0f, 525.0f, 150.0f, 105.0f, 1.25f }
+    };
+    paint_gaussian_hills(w, shukai_hills, (int)ARRAY_COUNT(shukai_hills), 0.0f, 0);
 
     /* Scenic Northern Mirror Lake with a wadeable southern gravel ford */
     paint_lake(w, 800.0f, 185.0f, 138.0f, 88.0f, 1.85f, seed + 101u);
@@ -817,7 +762,7 @@ static void build_war_shukai(World *w, Scenario *sc, uint32_t seed) {
 
     /* RED ARMY (East — exact mirror x=1155..1460) */
     spawn_war_unit(w, 2, UNIT_INFANTRY, inf_center, S, 0xD1495Bu, seed + 31u,
-                   vec2(1170.0f, 500.0f), 3.14159265f, FORM_LINE, 28.0f, 0, 0.78f,
+                   vec2(1170.0f, 500.0f), PI_F, FORM_LINE, 28.0f, 0, 0.78f,
                    DRILL_PUSH, AI_HOLD_COUNTER, vec2(1480.0f, 500.0f), 0);
     spawn_war_unit(w, 2, UNIT_ARCHER, arch_n, S, 0xA83C2Eu, seed + 43u,
                    vec2(1215.0f, 225.0f), 2.99159265f, FORM_SKIRMISH, 18.0f, 4, 0.72f,
@@ -826,10 +771,10 @@ static void build_war_shukai(World *w, Scenario *sc, uint32_t seed) {
                    vec2(1220.0f, 770.0f), -3.06159265f, FORM_WEDGE, 0.0f, 0, 1.05f,
                    DRILL_NONE, AI_NONE, vec2(1480.0f, 770.0f), 1);
     spawn_war_unit(w, 2, UNIT_INFANTRY, flank_n, S, 0xE76F51u, seed + 37u,
-                   vec2(1320.0f, 500.0f), 3.14159265f, FORM_LINE, 18.0f, 0, 0.78f,
+                   vec2(1320.0f, 500.0f), PI_F, FORM_LINE, 18.0f, 0, 0.78f,
                    DRILL_ROTATE_RANKS, AI_RESERVE, vec2(1480.0f, 500.0f), 0);
     spawn_king_and_guard(w, 2, guard_n, S, 0x991B1Bu, 0xD1495Bu,
-                         vec2(1435.0f, 500.0f), 3.14159265f, seed + 61u);
+                         vec2(1435.0f, 500.0f), PI_F, seed + 61u);
 
     finalize_war_agents(w, sc);
 }
@@ -838,15 +783,14 @@ static void build_war_shukai(World *w, Scenario *sc, uint32_t seed) {
  * Scenario 2: war_ridge_assault (F6) — Ironcrest Ridge Siege
  * ============================================================================ */
 static void build_war_ridge_assault(World *w, Scenario *sc, uint32_t seed) {
-    int total_n = env_int("SWARM_N", 2100);
-    if (total_n < 400) total_n = 400;
-    float S = (total_n > 3200) ? 8.0f : 9.5f;
+    int total_n = 0;
+    float S = 9.5f;
+    init_war_scenario(w, 2100, &total_n, &S);
 
     char title[80];
     snprintf(title, sizeof(title), "Ironcrest Ridge Assault (%d Soldiers)", total_n);
     set_copy(sc, title,
              "Blue (2x) climbs wooded foothills to storm Red's 4m fortified eastern ridge & tarn lake flank.");
-    setup_war_physics(w, S);
 
     int fw = world_flow_width();
     int fh = world_flow_height();
@@ -923,10 +867,10 @@ static void build_war_ridge_assault(World *w, Scenario *sc, uint32_t seed) {
 
     /* RED DEFENDER (Eastern 4m Ridge Crest) */
     spawn_war_unit(w, 2, UNIT_INFANTRY, r_main, S, 0xD1495Bu, seed + 31u,
-                   vec2(1150.0f, 500.0f), 3.14159265f, FORM_LINE, 22.0f, 0, 0.78f,
+                   vec2(1150.0f, 500.0f), PI_F, FORM_LINE, 22.0f, 0, 0.78f,
                    DRILL_BRACE, AI_HOLD_COUNTER, vec2(1440.0f, 500.0f), 0);
     spawn_war_unit(w, 2, UNIT_INFANTRY, r_res, S, 0xE76F51u, seed + 37u,
-                   vec2(1285.0f, 500.0f), 3.14159265f, FORM_LINE, 15.0f, 0, 0.78f,
+                   vec2(1285.0f, 500.0f), PI_F, FORM_LINE, 15.0f, 0, 0.78f,
                    DRILL_ROTATE_RANKS, AI_RESERVE, vec2(1440.0f, 500.0f), 0);
     spawn_war_unit(w, 2, UNIT_ARCHER, r_arc1, S, 0xA83C2Eu, seed + 43u,
                    vec2(1185.0f, 275.0f), 2.95f, FORM_SKIRMISH, 14.0f, 3, 0.72f,
@@ -935,7 +879,7 @@ static void build_war_ridge_assault(World *w, Scenario *sc, uint32_t seed) {
                    vec2(1185.0f, 725.0f), -2.95f, FORM_SKIRMISH, 14.0f, 3, 0.72f,
                    DRILL_SKIRMISH, AI_NONE, vec2(1440.0f, 725.0f), 0);
     spawn_king_and_guard(w, 2, r_guard, S, 0x991B1Bu, 0xD1495Bu,
-                         vec2(1430.0f, 500.0f), 3.14159265f, seed + 53u);
+                         vec2(1430.0f, 500.0f), PI_F, seed + 53u);
 
     finalize_war_agents(w, sc);
 }
@@ -944,46 +888,31 @@ static void build_war_ridge_assault(World *w, Scenario *sc, uint32_t seed) {
  * Scenario 3: war_choke_pass (F7) — Gorge & Lake Defile
  * ============================================================================ */
 static void build_war_choke_pass(World *w, Scenario *sc, uint32_t seed) {
-    int total_n = env_int("SWARM_N", 2000);
-    if (total_n < 400) total_n = 400;
-    float S = (total_n > 3200) ? 8.0f : 9.5f;
+    int total_n = 0;
+    float S = 9.5f;
+    init_war_scenario(w, 2000, &total_n, &S);
 
     char title[80];
     snprintf(title, sizeof(title), "Gorge & Lake Defile (%d Soldiers)", total_n);
     set_copy(sc, title,
              "Canyon monoliths & deep alpine lake form a central pass, wooded north trail & southern ford.");
-    setup_war_physics(w, S);
 
     /* Monumental natural rock gorge bastions forming central pass (y=385..615) & North trail (y=24..185) */
-    add_wall_box(w, 765.0f, 185.0f, 835.0f, 385.0f); /* North central gorge cliff */
-    add_wall_box(w, 765.0f, 615.0f, 835.0f, 765.0f); /* South central gorge cliff */
+    world_add_wall_box(w, 765.0f, 185.0f, 835.0f, 385.0f); /* North central gorge cliff */
+    world_add_wall_box(w, 765.0f, 615.0f, 835.0f, 765.0f); /* South central gorge cliff */
 
     /* Deep alpine lake anchoring the southern canyon mouth with a narrow wadeable lakeside ford at very bottom */
     paint_lake(w, 800.0f, 855.0f, 175.0f, 100.0f, 2.0f, seed + 301u);
     carve_ford_band(w, 620.0f, 948.0f, 980.0f, 948.0f, 30.0f, 0.40f, 0);
 
     /* Flanking high-ground shoulders East of the pass + command rise */
-    int fw = world_flow_width();
-    int fh = world_flow_height();
-    for (int cy = 0; cy < fh; ++cy) {
-        for (int cx = 0; cx < fw; ++cx) {
-            float x = ((float)cx + 0.5f) * 8.0f;
-            float y = ((float)cy + 0.5f) * 8.0f;
-            float dx1 = (x - 1030.0f) / 145.0f, dy1 = (y - 300.0f) / 115.0f;
-            float h1 = 2.95f * expf(-(dx1 * dx1 + dy1 * dy1));
-            float dx2 = (x - 1030.0f) / 145.0f, dy2 = (y - 690.0f) / 115.0f;
-            float h2 = 2.95f * expf(-(dx2 * dx2 + dy2 * dy2));
-            float dx3 = (x - 1290.0f) / 195.0f, dy3 = (y - 500.0f) / 210.0f;
-            float h3 = 1.65f * expf(-(dx3 * dx3 + dy3 * dy3));
-            float dx4 = (x - 490.0f) / 180.0f, dy4 = (y - 740.0f) / 130.0f;
-            float h4 = 1.35f * expf(-(dx4 * dx4 + dy4 * dy4));
-            float cur = 0.0f;
-            world_sample_terrain(w, x, y, &cur, NULL, NULL);
-            if (world_water_depth_cell(w, cx, cy) < 0.05f) {
-                world_set_height(w, cx, cy, fmaxf(cur, h1 + h2 + h3 + h4));
-            }
-        }
-    }
+    static const HillBlob choke_hills[] = {
+        { 1030.0f, 300.0f, 145.0f, 115.0f, 2.95f },
+        { 1030.0f, 690.0f, 145.0f, 115.0f, 2.95f },
+        { 1290.0f, 500.0f, 195.0f, 210.0f, 1.65f },
+        {  490.0f, 740.0f, 180.0f, 130.0f, 1.35f }
+    };
+    paint_gaussian_hills(w, choke_hills, (int)ARRAY_COUNT(choke_hills), 0.0f, 1);
 
     paint_road(w, 40.0f, 1560.0f, 500.0f, 18.0f, 0.004f, 0.0f, 22.0f);
 
@@ -1031,13 +960,13 @@ static void build_war_choke_pass(World *w, Scenario *sc, uint32_t seed) {
 
     /* RED DEFENDER (Pass Cork + High Ground Archers) */
     spawn_war_unit(w, 2, UNIT_INFANTRY, r_cork, S, 0xD1495Bu, seed + 31u,
-                   vec2(1130.0f, 500.0f), 3.14159265f, FORM_SQUARE, 0.0f, 3, 0.72f,
+                   vec2(1130.0f, 500.0f), PI_F, FORM_SQUARE, 0.0f, 3, 0.72f,
                    DRILL_BRACE, AI_HOLD_COUNTER, vec2(1440.0f, 500.0f), 0);
     spawn_war_unit(w, 2, UNIT_INFANTRY, r_north, S, 0xE76F51u, seed + 37u,
-                   vec2(1145.0f, 145.0f), 3.14159265f, FORM_LINE, 12.0f, 4, 0.78f,
+                   vec2(1145.0f, 145.0f), PI_F, FORM_LINE, 12.0f, 4, 0.78f,
                    DRILL_BRACE, AI_HOLD_COUNTER, vec2(1440.0f, 150.0f), 0);
     spawn_war_unit(w, 2, UNIT_INFANTRY, r_res, S, 0xEA580Cu, seed + 41u,
-                   vec2(1300.0f, 500.0f), 3.14159265f, FORM_LINE, 15.0f, 0, 0.78f,
+                   vec2(1300.0f, 500.0f), PI_F, FORM_LINE, 15.0f, 0, 0.78f,
                    DRILL_ROTATE_RANKS, AI_RESERVE, vec2(1440.0f, 500.0f), 0);
     spawn_war_unit(w, 2, UNIT_ARCHER, r_arc1, S, 0xA83C2Eu, seed + 43u,
                    vec2(1180.0f, 310.0f), 2.85f, FORM_SKIRMISH, 14.0f, 3, 0.72f,
@@ -1046,7 +975,7 @@ static void build_war_choke_pass(World *w, Scenario *sc, uint32_t seed) {
                    vec2(1180.0f, 695.0f), -2.85f, FORM_SKIRMISH, 14.0f, 3, 0.72f,
                    DRILL_SKIRMISH, AI_NONE, vec2(1440.0f, 695.0f), 0);
     spawn_king_and_guard(w, 2, r_guard, S, 0x991B1Bu, 0xD1495Bu,
-                         vec2(1440.0f, 500.0f), 3.14159265f, seed + 53u);
+                         vec2(1440.0f, 500.0f), PI_F, seed + 53u);
 
     finalize_war_agents(w, sc);
 }
@@ -1055,31 +984,21 @@ static void build_war_choke_pass(World *w, Scenario *sc, uint32_t seed) {
  * Scenario 4: war_hammer_anvil (F8) — Emerald Steppe & Groves
  * ============================================================================ */
 static void build_war_hammer_anvil(World *w, Scenario *sc, uint32_t seed) {
-    int total_n = env_int("SWARM_N", 2000);
-    if (total_n < 400) total_n = 400;
-    float S = (total_n > 3200) ? 8.0f : 9.5f;
+    int total_n = 0;
+    float S = 9.5f;
+    init_war_scenario(w, 2000, &total_n, &S);
 
     char title[80];
     snprintf(title, sizeof(title), "Emerald Steppe — Hammer & Anvil (%d Soldiers)", total_n);
     set_copy(sc, title,
              "Sweeping cavalry steppe broken by oak copses (cavalry traps!), ambush hedgerows & steppe lake.");
-    setup_war_physics(w, S);
 
-    int fw = world_flow_width();
-    int fh = world_flow_height();
-    for (int cy = 0; cy < fh; ++cy) {
-        for (int cx = 0; cx < fw; ++cx) {
-            float x = ((float)cx + 0.5f) * 8.0f;
-            float y = ((float)cy + 0.5f) * 8.0f;
-            float dx1 = (x - 815.0f) / 290.0f, dy1 = (y - 500.0f) / 230.0f;
-            float h1 = 1.45f * expf(-(dx1 * dx1 + dy1 * dy1));
-            float dx2 = (x - 450.0f) / 220.0f, dy2 = (y - 230.0f) / 150.0f;
-            float h2 = 1.65f * expf(-(dx2 * dx2 + dy2 * dy2));
-            float dx3 = (x - 1150.0f) / 220.0f, dy3 = (y - 770.0f) / 150.0f;
-            float h3 = 1.65f * expf(-(dx3 * dx3 + dy3 * dy3));
-            world_set_height(w, cx, cy, h1 + h2 + h3);
-        }
-    }
+    static const HillBlob ha_hills[] = {
+        {  815.0f, 500.0f, 290.0f, 230.0f, 1.45f },
+        {  450.0f, 230.0f, 220.0f, 150.0f, 1.65f },
+        { 1150.0f, 770.0f, 220.0f, 150.0f, 1.65f }
+    };
+    paint_gaussian_hills(w, ha_hills, (int)ARRAY_COUNT(ha_hills), 0.0f, 0);
 
     /* Scenic marshy steppe pond on the northern border + scattered infantry sanctuary oak copses */
     paint_lake(w, 825.0f, 145.0f, 140.0f, 75.0f, 1.55f, seed + 401u);
@@ -1129,19 +1048,19 @@ static void build_war_hammer_anvil(World *w, Scenario *sc, uint32_t seed) {
 
     /* RED (Infantry-Heavy Braced Phalanx + Anti-Cav Square + Archer Core) */
     spawn_war_unit(w, 2, UNIT_INFANTRY, r_main, S, 0xD1495Bu, seed + 31u,
-                   vec2(1175.0f, 500.0f), 3.14159265f, FORM_LINE, 20.0f, 0, 0.78f,
+                   vec2(1175.0f, 500.0f), PI_F, FORM_LINE, 20.0f, 0, 0.78f,
                    DRILL_BRACE, AI_HOLD_COUNTER, vec2(1450.0f, 500.0f), 0);
     spawn_war_unit(w, 2, UNIT_INFANTRY, r_sq, S, 0xB91C1Cu, seed + 37u,
-                   vec2(1245.0f, 760.0f), 3.14159265f, FORM_SQUARE, 0.0f, 3, 0.72f,
+                   vec2(1245.0f, 760.0f), PI_F, FORM_SQUARE, 0.0f, 3, 0.72f,
                    DRILL_BRACE, AI_HOLD_COUNTER, vec2(1450.0f, 760.0f), 0);
     spawn_war_unit(w, 2, UNIT_INFANTRY, r_res, S, 0xE76F51u, seed + 41u,
-                   vec2(1255.0f, 240.0f), 3.14159265f, FORM_LINE, 15.0f, 0, 0.78f,
+                   vec2(1255.0f, 240.0f), PI_F, FORM_LINE, 15.0f, 0, 0.78f,
                    DRILL_ROTATE_RANKS, AI_RESERVE, vec2(1450.0f, 240.0f), 0);
     spawn_war_unit(w, 2, UNIT_ARCHER, r_arc, S, 0xA83C2Eu, seed + 47u,
-                   vec2(1335.0f, 500.0f), 3.14159265f, FORM_SKIRMISH, 16.0f, 4, 0.72f,
+                   vec2(1335.0f, 500.0f), PI_F, FORM_SKIRMISH, 16.0f, 4, 0.72f,
                    DRILL_SKIRMISH, AI_NONE, vec2(1450.0f, 500.0f), 0);
     spawn_king_and_guard(w, 2, r_guard, S, 0x991B1Bu, 0xD1495Bu,
-                         vec2(1450.0f, 500.0f), 3.14159265f, seed + 53u);
+                         vec2(1450.0f, 500.0f), PI_F, seed + 53u);
 
     finalize_war_agents(w, sc);
 }
@@ -1150,28 +1069,20 @@ static void build_war_hammer_anvil(World *w, Scenario *sc, uint32_t seed) {
  * Scenario 5: war_castle_siege (F9) — Citadel of Highwatch (Full Castle Siege!)
  * ============================================================================ */
 static void build_war_castle_siege(World *w, Scenario *sc, uint32_t seed) {
-    int total_n = env_int("SWARM_N", 2200);
-    if (total_n < 400) total_n = 400;
-    float S = (total_n > 3200) ? 8.0f : 9.5f;
+    int total_n = 0;
+    float S = 9.5f;
+    init_war_scenario(w, 2200, &total_n, &S);
 
     char title[80];
     snprintf(title, sizeof(title), "Citadel of Highwatch — Castle Siege (%d Soldiers)", total_n);
     set_copy(sc, title,
              "Storm the stone fortress: central gatehouse, northern wall breach, moat lake & elevated keep terraces!");
-    setup_war_physics(w, S);
 
     /* Gently undulating western siege meadow rising toward the eastern fortress plateau */
-    int fw = world_flow_width();
-    int fh = world_flow_height();
-    for (int cy = 0; cy < fh; ++cy) {
-        for (int cx = 0; cx < fw; ++cx) {
-            float x = ((float)cx + 0.5f) * 8.0f;
-            float y = ((float)cy + 0.5f) * 8.0f;
-            float dxw = (x - 360.0f) / 220.0f, dyw = (y - 310.0f) / 190.0f;
-            float h_west = 1.15f * expf(-(dxw * dxw + dyw * dyw));
-            world_set_height(w, cx, cy, h_west);
-        }
-    }
+    static const HillBlob siege_hills[] = {
+        { 360.0f, 310.0f, 220.0f, 190.0f, 1.15f }
+    };
+    paint_gaussian_hills(w, siege_hills, (int)ARRAY_COUNT(siege_hills), 0.0f, 0);
 
     /* Flanking southern moat lake outside the castle curtain wall */
     paint_lake(w, 855.0f, 835.0f, 175.0f, 96.0f, 1.95f, seed + 501u);
@@ -1232,13 +1143,13 @@ static void build_war_castle_siege(World *w, Scenario *sc, uint32_t seed) {
 
     /* RED GARRISON (Inside Highwatch Castle) */
     spawn_war_unit(w, 2, UNIT_INFANTRY, r_gate, S, 0xD1495Bu, seed + 31u,
-                   vec2(1145.0f, 500.0f), 3.14159265f, FORM_SQUARE, 0.0f, 3, 0.74f,
+                   vec2(1145.0f, 500.0f), PI_F, FORM_SQUARE, 0.0f, 3, 0.74f,
                    DRILL_BRACE, AI_HOLD_COUNTER, vec2(1380.0f, 500.0f), 0);
     spawn_war_unit(w, 2, UNIT_INFANTRY, r_brch, S, 0xE76F51u, seed + 37u,
-                   vec2(1145.0f, 250.0f), 3.14159265f, FORM_LINE, 11.0f, 4, 0.78f,
+                   vec2(1145.0f, 250.0f), PI_F, FORM_LINE, 11.0f, 4, 0.78f,
                    DRILL_BRACE, AI_HOLD_COUNTER, vec2(1380.0f, 260.0f), 0);
     spawn_war_unit(w, 2, UNIT_INFANTRY, r_res, S, 0xEA580Cu, seed + 41u,
-                   vec2(1280.0f, 500.0f), 3.14159265f, FORM_LINE, 14.0f, 0, 0.78f,
+                   vec2(1280.0f, 500.0f), PI_F, FORM_LINE, 14.0f, 0, 0.78f,
                    DRILL_ROTATE_RANKS, AI_RESERVE, vec2(1380.0f, 500.0f), 0);
     spawn_war_unit(w, 2, UNIT_ARCHER, r_arc1, S, 0xA83C2Eu, seed + 43u,
                    vec2(1205.0f, 365.0f), 2.90f, FORM_SKIRMISH, 12.0f, 3, 0.72f,
@@ -1247,7 +1158,7 @@ static void build_war_castle_siege(World *w, Scenario *sc, uint32_t seed) {
                    vec2(1205.0f, 675.0f), -2.85f, FORM_SKIRMISH, 12.0f, 3, 0.72f,
                    DRILL_SKIRMISH, AI_NONE, vec2(1380.0f, 675.0f), 0);
     spawn_king_and_guard(w, 2, r_guard, S, 0x991B1Bu, 0xD1495Bu,
-                         vec2(1415.0f, 500.0f), 3.14159265f, seed + 53u);
+                         vec2(1415.0f, 500.0f), PI_F, seed + 53u);
 
     finalize_war_agents(w, sc);
 }
@@ -1259,13 +1170,11 @@ static void build_war_castle_siege(World *w, Scenario *sc, uint32_t seed) {
  *   with hills, castles, lakes, woods, bushes, roads & guaranteed connectivity!
  * ============================================================================ */
 static void build_war_random(World *w, Scenario *sc, uint32_t seed) {
-    int total_n = env_int("SWARM_N", 2200);
-    if (total_n < 400) total_n = 400;
-    float S = (total_n > 3200) ? 8.0f : 9.5f;
+    int total_n = 0;
+    float S = 9.5f;
+    init_war_scenario(w, 2200, &total_n, &S);
     uint32_t rng = (seed ? seed : 1u) * 2654435761u + 0x9E3779B9u;
     int archetype = (int)(xorshift32_u32(&rng) % 5u);
-
-    setup_war_physics(w, S);
 
     /* Configure asymmetric vs symmetric metadata per procedural archetype */
     int asymmetric = (archetype == 0 || archetype == 3);
@@ -1276,43 +1185,20 @@ static void build_war_random(World *w, Scenario *sc, uint32_t seed) {
         sc->meta.timeout_winner  = 2;
         sc->meta.deploy_rect[0]  = (DeployRect){   64.0f, 70.0f,  475.0f, 930.0f };
         sc->meta.deploy_rect[1]  = (DeployRect){ 1070.0f, 90.0f, 1525.0f, 910.0f };
-    } else {
-        sc->meta.expected_strength_ratio = 1.0f;
-        sc->meta.faction_role[0] = ROLE_SYMMETRIC;
-        sc->meta.faction_role[1] = ROLE_SYMMETRIC;
-        sc->meta.timeout_winner  = 0;
-        sc->meta.deploy_rect[0]  = (DeployRect){   64.0f, 70.0f,  485.0f, 930.0f };
-        sc->meta.deploy_rect[1]  = (DeployRect){ 1115.0f, 70.0f, 1536.0f, 930.0f };
+        apply_scenario_meta(w, &sc->meta);
     }
-    apply_scenario_meta(w, &sc->meta);
 
     /* 1. Procedural multi-hill rolling topography */
-    typedef struct { float x, y, rx, ry, h; } HillBlob;
     HillBlob hills[10];
     int nhills = 5 + (int)(xorshift32_u32(&rng) % 4u);
     for (int i = 0; i < nhills; ++i) {
-        hills[i].x  = rng_range(&rng, 220.0f, 1380.0f);
-        hills[i].y  = rng_range(&rng, 140.0f, 860.0f);
-        hills[i].rx = rng_range(&rng, 130.0f, 260.0f);
-        hills[i].ry = rng_range(&rng, 100.0f, 220.0f);
-        hills[i].h  = rng_range(&rng, 1.15f, (archetype == 2) ? 3.20f : 2.35f);
+        hills[i].x  = xorshift32_range(&rng, 220.0f, 1380.0f);
+        hills[i].y  = xorshift32_range(&rng, 140.0f, 860.0f);
+        hills[i].rx = xorshift32_range(&rng, 130.0f, 260.0f);
+        hills[i].ry = xorshift32_range(&rng, 100.0f, 220.0f);
+        hills[i].h  = xorshift32_range(&rng, 1.15f, (archetype == 2) ? 3.20f : 2.35f);
     }
-    int fw = world_flow_width();
-    int fh = world_flow_height();
-    for (int cy = 0; cy < fh; ++cy) {
-        float y = ((float)cy + 0.5f) * 8.0f;
-        for (int cx = 0; cx < fw; ++cx) {
-            float x = ((float)cx + 0.5f) * 8.0f;
-            float z = 0.0f;
-            for (int i = 0; i < nhills; ++i) {
-                float dx = (x - hills[i].x) / hills[i].rx;
-                float dy = (y - hills[i].y) / hills[i].ry;
-                z += hills[i].h * expf(-(dx * dx + dy * dy));
-            }
-            if (z > 4.2f) z = 4.2f;
-            world_set_height(w, cx, cy, z);
-        }
-    }
+    paint_gaussian_hills(w, hills, nhills, 4.2f, 0);
 
     const char *arch_name = "Grand Valley";
     char caption[180];
@@ -1322,36 +1208,36 @@ static void build_war_random(World *w, Scenario *sc, uint32_t seed) {
     if (archetype == 0) {
         /* Lakeside Fortress */
         arch_name = "Lakeside Fortress";
-        float cy0 = rng_range(&rng, 125.0f, 175.0f);
-        float cy1 = rng_range(&rng, 825.0f, 875.0f);
-        float gate_y = rng_range(&rng, 440.0f, 560.0f);
+        float cy0 = xorshift32_range(&rng, 125.0f, 175.0f);
+        float cy1 = xorshift32_range(&rng, 825.0f, 875.0f);
+        float gate_y = xorshift32_range(&rng, 440.0f, 560.0f);
         int nbr = (xorshift32_u32(&rng) & 1u) != 0;
         int sbr = !nbr || ((xorshift32_u32(&rng) & 3u) == 0);
-        float lake_y = (xorshift32_u32(&rng) & 1u) ? rng_range(&rng, 165.0f, 240.0f)
-                                                   : rng_range(&rng, 760.0f, 840.0f);
-        paint_lake(w, rng_range(&rng, 740.0f, 880.0f), lake_y,
-                   rng_range(&rng, 130.0f, 185.0f), rng_range(&rng, 78.0f, 110.0f), 1.95f, xorshift32_u32(&rng));
+        float lake_y = (xorshift32_u32(&rng) & 1u) ? xorshift32_range(&rng, 165.0f, 240.0f)
+                                                   : xorshift32_range(&rng, 760.0f, 840.0f);
+        paint_lake(w, xorshift32_range(&rng, 740.0f, 880.0f), lake_y,
+                   xorshift32_range(&rng, 130.0f, 185.0f), xorshift32_range(&rng, 78.0f, 110.0f), 1.95f, xorshift32_u32(&rng));
         build_castle_fortress(w, 1045.0f, cy0, 1530.0f, cy1, gate_y, 68.0f, nbr, sbr, 2);
-        paint_road(w, 40.0f, 1055.0f, gate_y, rng_range(&rng, 15.0f, 38.0f), 0.005f, rng_range(&rng, 0.0f, 6.28f), 20.0f);
+        paint_road(w, 40.0f, 1055.0f, gate_y, xorshift32_range(&rng, 15.0f, 38.0f), 0.005f, xorshift32_range(&rng, 0.0f, 6.28f), 20.0f);
         snprintf(caption, sizeof(caption),
                  "Random Seed #%u: Fortified eastern castle with gatehouse, wall breach, moat lake & woodland approaches.",
                  seed);
     } else if (archetype == 1) {
         /* Twin Lakes & Fords */
         arch_name = "Twin Lakes & Fords";
-        float ly1 = rng_range(&rng, 210.0f, 320.0f);
-        float ly2 = rng_range(&rng, 680.0f, 790.0f);
-        float lx1 = rng_range(&rng, 720.0f, 880.0f);
-        float lx2 = rng_range(&rng, 720.0f, 880.0f);
-        paint_lake(w, lx1, ly1, rng_range(&rng, 135.0f, 190.0f), rng_range(&rng, 92.0f, 128.0f), 2.0f, xorshift32_u32(&rng));
-        paint_lake(w, lx2, ly2, rng_range(&rng, 135.0f, 190.0f), rng_range(&rng, 92.0f, 128.0f), 2.0f, xorshift32_u32(&rng));
+        float ly1 = xorshift32_range(&rng, 210.0f, 320.0f);
+        float ly2 = xorshift32_range(&rng, 680.0f, 790.0f);
+        float lx1 = xorshift32_range(&rng, 720.0f, 880.0f);
+        float lx2 = xorshift32_range(&rng, 720.0f, 880.0f);
+        paint_lake(w, lx1, ly1, xorshift32_range(&rng, 135.0f, 190.0f), xorshift32_range(&rng, 92.0f, 128.0f), 2.0f, xorshift32_u32(&rng));
+        paint_lake(w, lx2, ly2, xorshift32_range(&rng, 135.0f, 190.0f), xorshift32_range(&rng, 92.0f, 128.0f), 2.0f, xorshift32_u32(&rng));
         /* Optional shallow ford cutting across one lake + dry central causeway road */
         carve_ford_band(w, lx1 - 160.0f, ly1 + 55.0f, lx1 + 160.0f, ly1 + 55.0f, 28.0f, 0.36f, 0);
         carve_ford_band(w, 560.0f, 500.0f, 1040.0f, 500.0f, 44.0f, 0.0f, 1);
-        paint_road(w, 40.0f, 1560.0f, 500.0f, 28.0f, 0.0045f, rng_range(&rng, 0.0f, 6.28f), 20.0f);
+        paint_road(w, 40.0f, 1560.0f, 500.0f, 28.0f, 0.0045f, xorshift32_range(&rng, 0.0f, 6.28f), 20.0f);
         /* Ruined bridgehead watchtower near the causeway */
         if (xorshift32_u32(&rng) & 1u) {
-            world_add_castle_tower(w, 800.0f, rng_range(&rng, 425.0f, 455.0f), 19.0f, 3.8f, 0, 0);
+            world_add_castle_tower(w, 800.0f, xorshift32_range(&rng, 425.0f, 455.0f), 19.0f, 3.8f, 0, 0);
         }
         snprintf(caption, sizeof(caption),
                  "Random Seed #%u: Twin deep lakes, central causeway, shallow gravel ford & lakeside groves.",
@@ -1360,16 +1246,16 @@ static void build_war_random(World *w, Scenario *sc, uint32_t seed) {
         /* Highland Pine Woods */
         arch_name = "Highland Timberlands";
         tree_biome = 1; /* pine dominant */
-        paint_lake(w, rng_range(&rng, 680.0f, 920.0f),
-                   (xorshift32_u32(&rng) & 1u) ? rng_range(&rng, 150.0f, 230.0f) : rng_range(&rng, 770.0f, 850.0f),
-                   rng_range(&rng, 110.0f, 160.0f), rng_range(&rng, 68.0f, 96.0f), 1.8f, xorshift32_u32(&rng));
-        paint_road(w, 40.0f, 1560.0f, rng_range(&rng, 440.0f, 560.0f),
-                   rng_range(&rng, 30.0f, 65.0f), 0.0052f, rng_range(&rng, 0.0f, 6.28f), 20.0f);
+        paint_lake(w, xorshift32_range(&rng, 680.0f, 920.0f),
+                   (xorshift32_u32(&rng) & 1u) ? xorshift32_range(&rng, 150.0f, 230.0f) : xorshift32_range(&rng, 770.0f, 850.0f),
+                   xorshift32_range(&rng, 110.0f, 160.0f), xorshift32_range(&rng, 68.0f, 96.0f), 1.8f, xorshift32_u32(&rng));
+        paint_road(w, 40.0f, 1560.0f, xorshift32_range(&rng, 440.0f, 560.0f),
+                   xorshift32_range(&rng, 30.0f, 65.0f), 0.0052f, xorshift32_range(&rng, 0.0f, 6.28f), 20.0f);
         /* Extra deep woodland belts */
         for (int gi = 0; gi < 4; ++gi) {
-            float gx = rng_range(&rng, 560.0f, 1040.0f);
-            float gy = rng_range(&rng, 175.0f, 825.0f);
-            plant_forest_grove(w, gx, gy, rng_range(&rng, 85.0f, 125.0f), rng_range(&rng, 70.0f, 105.0f),
+            float gx = xorshift32_range(&rng, 560.0f, 1040.0f);
+            float gy = xorshift32_range(&rng, 175.0f, 825.0f);
+            plant_forest_grove(w, gx, gy, xorshift32_range(&rng, 85.0f, 125.0f), xorshift32_range(&rng, 70.0f, 105.0f),
                                22, tree_biome, &rng);
         }
         snprintf(caption, sizeof(caption),
@@ -1378,10 +1264,10 @@ static void build_war_random(World *w, Scenario *sc, uint32_t seed) {
     } else if (archetype == 3) {
         /* Canyon Watchtower Pass */
         arch_name = "Watchtower Defile";
-        float pass_y = rng_range(&rng, 420.0f, 580.0f);
-        float gx = rng_range(&rng, 760.0f, 860.0f);
-        add_wall_box(w, gx - 32.0f, 175.0f, gx + 32.0f, pass_y - 105.0f);
-        add_wall_box(w, gx - 32.0f, pass_y + 105.0f, gx + 32.0f, 815.0f);
+        float pass_y = xorshift32_range(&rng, 420.0f, 580.0f);
+        float gx = xorshift32_range(&rng, 760.0f, 860.0f);
+        world_add_wall_box(w, gx - 32.0f, 175.0f, gx + 32.0f, pass_y - 105.0f);
+        world_add_wall_box(w, gx - 32.0f, pass_y + 105.0f, gx + 32.0f, 815.0f);
         /* Fortified stone watchtowers guarding the eastern mouth of the pass */
         world_add_castle_tower(w, gx + 105.0f, pass_y - 110.0f, 21.0f, 4.4f, 0, 2);
         world_add_castle_tower(w, gx + 105.0f, pass_y + 110.0f, 21.0f, 4.4f, 0, 2);
@@ -1393,11 +1279,11 @@ static void build_war_random(World *w, Scenario *sc, uint32_t seed) {
     } else {
         /* Grand River Valley / Central Redoubt */
         arch_name = "Emerald River Valley";
-        float ly = rng_range(&rng, 390.0f, 610.0f);
-        paint_lake(w, 800.0f, ly, rng_range(&rng, 105.0f, 145.0f), rng_range(&rng, 155.0f, 210.0f), 1.90f, xorshift32_u32(&rng));
+        float ly = xorshift32_range(&rng, 390.0f, 610.0f);
+        paint_lake(w, 800.0f, ly, xorshift32_range(&rng, 105.0f, 145.0f), xorshift32_range(&rng, 155.0f, 210.0f), 1.90f, xorshift32_u32(&rng));
         carve_ford_band(w, 640.0f, ly, 960.0f, ly, 34.0f, 0.34f, 0);
         /* Small stone outpost fort / redoubt on a flanking hill */
-        float fx = rng_range(&rng, 720.0f, 880.0f);
+        float fx = xorshift32_range(&rng, 720.0f, 880.0f);
         float fy = (ly > 500.0f) ? 185.0f : 815.0f;
         world_add_castle_wall(w, fx - 55.0f, fy - 12.0f, fx + 55.0f, fy + 12.0f, 0);
         world_add_castle_tower(w, fx - 55.0f, fy, 18.0f, 3.8f, 0, 0);
@@ -1411,16 +1297,16 @@ static void build_war_random(World *w, Scenario *sc, uint32_t seed) {
     /* 3. Scatter organic woodland groves & ambush bushes across contested middle & flanks */
     int n_groves = 4 + (int)(xorshift32_u32(&rng) % 3u);
     for (int gi = 0; gi < n_groves; ++gi) {
-        float gx = rng_range(&rng, 520.0f, 1060.0f);
-        float gy = rng_range(&rng, 120.0f, 880.0f);
-        plant_forest_grove(w, gx, gy, rng_range(&rng, 68.0f, 105.0f), rng_range(&rng, 52.0f, 86.0f),
+        float gx = xorshift32_range(&rng, 520.0f, 1060.0f);
+        float gy = xorshift32_range(&rng, 120.0f, 880.0f);
+        plant_forest_grove(w, gx, gy, xorshift32_range(&rng, 68.0f, 105.0f), xorshift32_range(&rng, 52.0f, 86.0f),
                            14 + (int)(xorshift32_u32(&rng) % 10u), tree_biome, &rng);
     }
     int n_bushes = 4 + (int)(xorshift32_u32(&rng) % 4u);
     for (int bi = 0; bi < n_bushes; ++bi) {
-        float bx = rng_range(&rng, 540.0f, 1060.0f);
-        float by = rng_range(&rng, 130.0f, 870.0f);
-        plant_bush_cluster(w, bx, by, rng_range(&rng, 52.0f, 92.0f), rng_range(&rng, 34.0f, 58.0f),
+        float bx = xorshift32_range(&rng, 540.0f, 1060.0f);
+        float by = xorshift32_range(&rng, 130.0f, 870.0f);
+        plant_bush_cluster(w, bx, by, xorshift32_range(&rng, 52.0f, 92.0f), xorshift32_range(&rng, 34.0f, 58.0f),
                            8 + (int)(xorshift32_u32(&rng) % 7u), &rng);
     }
 
@@ -1471,10 +1357,10 @@ static void build_war_random(World *w, Scenario *sc, uint32_t seed) {
 
     /* Red East Army */
     spawn_war_unit(w, 2, UNIT_INFANTRY, r_main, S, 0xD1495Bu, seed + 41u,
-                   vec2(1175.0f, 500.0f), 3.14159265f, asymmetric ? FORM_SQUARE : FORM_LINE, 24.0f, 0, 0.78f,
+                   vec2(1175.0f, 500.0f), PI_F, asymmetric ? FORM_SQUARE : FORM_LINE, 24.0f, 0, 0.78f,
                    asymmetric ? DRILL_BRACE : DRILL_PUSH, AI_HOLD_COUNTER, vec2(1455.0f, 500.0f), 0);
     spawn_war_unit(w, 2, UNIT_INFANTRY, r_res, S, 0xE76F51u, seed + 47u,
-                   vec2(1325.0f, 500.0f), 3.14159265f, FORM_LINE, 16.0f, 0, 0.78f,
+                   vec2(1325.0f, 500.0f), PI_F, FORM_LINE, 16.0f, 0, 0.78f,
                    DRILL_ROTATE_RANKS, AI_RESERVE, vec2(1455.0f, 500.0f), 0);
     if (r_cav > 0) {
         spawn_war_unit(w, 2, UNIT_CAVALRY, r_cav, S, 0xB91C1Cu, seed + 53u,
@@ -1486,7 +1372,7 @@ static void build_war_random(World *w, Scenario *sc, uint32_t seed) {
                    FORM_SKIRMISH, 18.0f, 4, 0.72f,
                    DRILL_SKIRMISH, AI_NONE, vec2(1455.0f, 220.0f), 0);
     spawn_king_and_guard(w, 2, r_guard, S, 0x991B1Bu, 0xD1495Bu,
-                         vec2(1445.0f, 500.0f), 3.14159265f, seed + 67u);
+                         vec2(1445.0f, 500.0f), PI_F, seed + 67u);
 
     finalize_war_agents(w, sc);
 }

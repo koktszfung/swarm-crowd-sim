@@ -2,6 +2,7 @@
 #define SDL_MAIN_HANDLED
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +24,22 @@
 int frame_write_ppm(const char *path, World *world, const Scenario *scenario, int step);
 int frame_fill(uint8_t *dst, int dw, int dh, World *world, const Scenario *scenario, int step, int moblist);
 
+static void make_dir_if_needed(const char *path) {
+    if (!path || !path[0]) return;
+#ifdef _WIN32
+    _mkdir(path);
+#else
+    mkdir(path, 0755);
+#endif
+}
+
+static SDL_Renderer *create_sdl_renderer(SDL_Window *win) {
+    if (!win) return NULL;
+    SDL_Renderer *ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED);
+    if (!ren) ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
+    return ren;
+}
+
 static TTF_Font *open_ui_font(int size) {
     const char *paths[] = {
         "C:\\Windows\\Fonts\\ARIAL.TTF",
@@ -35,47 +52,6 @@ static TTF_Font *open_ui_font(int size) {
         if (font) return font;
     }
     return NULL;
-}
-
-static float screen_to_world_x(const Camera *cam, float sx) {
-    return (sx - (float)cam->view_w * 0.5f) / cam->scale + cam->x;
-}
-
-static float screen_to_world_y(const Camera *cam, float sy) {
-    return (sy - (float)cam->view_h * 0.5f) / cam->scale + cam->y;
-}
-
-static float world_to_screen_x(const Camera *cam, float wx) {
-    return (wx - cam->x) * cam->scale + (float)cam->view_w * 0.5f;
-}
-
-static float world_to_screen_y(const Camera *cam, float wy) {
-    return (wy - cam->y) * cam->scale + (float)cam->view_h * 0.5f;
-}
-
-static void camera_clamp(Camera *cam) {
-    if (!cam) return;
-    if (cam->target_scale < 0.35f) cam->target_scale = 0.35f;
-    if (cam->target_scale > 6.0f)  cam->target_scale = 6.0f;
-    if (cam->target_x < -120.0f) cam->target_x = -120.0f;
-    if (cam->target_x > (float)WORLD_WIDTH + 120.0f) cam->target_x = (float)WORLD_WIDTH + 120.0f;
-    if (cam->target_y < -120.0f) cam->target_y = -120.0f;
-    if (cam->target_y > (float)WORLD_HEIGHT + 120.0f) cam->target_y = (float)WORLD_HEIGHT + 120.0f;
-    if (cam->scale < 0.35f) cam->scale = 0.35f;
-    if (cam->scale > 6.0f)  cam->scale = 6.0f;
-}
-
-static void camera_zoom_at(Camera *cam, float sx, float sy, float factor) {
-    if (!cam || factor <= 0.0f) return;
-    float wx = (sx - (float)cam->view_w * 0.5f) / cam->target_scale + cam->target_x;
-    float wy = (sy - (float)cam->view_h * 0.5f) / cam->target_scale + cam->target_y;
-    float next_scale = cam->target_scale * factor;
-    if (next_scale < 0.35f) next_scale = 0.35f;
-    if (next_scale > 6.0f)  next_scale = 6.0f;
-    cam->target_scale = next_scale;
-    cam->target_x = wx - (sx - (float)cam->view_w * 0.5f) / cam->target_scale;
-    cam->target_y = wy - (sy - (float)cam->view_h * 0.5f) / cam->target_scale;
-    camera_clamp(cam);
 }
 
 static void usage(void) {
@@ -224,36 +200,27 @@ static int parse_cli(int argc, char **argv, Cli *cli) {
             const char *nm = argv[++i];
             if (!ai_general_parse_style(nm, &cli->blue_gen.style)) {
                 fprintf(stderr, "Unknown --blue-general style: %s\n", nm);
-                usage();
-                return 0;
+                usage(); return 0;
             }
             cli->blue_gen.use_custom = 0;
         } else if (strcmp(argv[i], "--red-general") == 0 && i + 1 < argc) {
             const char *nm = argv[++i];
             if (!ai_general_parse_style(nm, &cli->red_gen.style)) {
                 fprintf(stderr, "Unknown --red-general style: %s\n", nm);
-                usage();
-                return 0;
+                usage(); return 0;
             }
             cli->red_gen.use_custom = 0;
-        } else if (strcmp(argv[i], "--blue-genome") == 0 && i + 1 < argc) {
+        } else if ((strcmp(argv[i], "--blue-genome") == 0 || strcmp(argv[i], "--red-genome") == 0) && i + 1 < argc) {
+            const char *flag = argv[i];
+            GeneralSlot *slot = (flag[2] == 'b') ? &cli->blue_gen : &cli->red_gen;
             const char *path = argv[++i];
-            if (!ai_general_load_genome(path, &cli->blue_gen.custom)) {
-                fprintf(stderr, "Failed to load --blue-genome file: %s\n", path);
+            if (!ai_general_load_genome(path, &slot->custom)) {
+                fprintf(stderr, "Failed to load %s file: %s\n", flag, path);
                 return 0;
             }
-            cli->blue_gen.has_custom = 1;
-            cli->blue_gen.use_custom = 1;
-            extract_genome_label(path, cli->blue_gen.label, sizeof(cli->blue_gen.label));
-        } else if (strcmp(argv[i], "--red-genome") == 0 && i + 1 < argc) {
-            const char *path = argv[++i];
-            if (!ai_general_load_genome(path, &cli->red_gen.custom)) {
-                fprintf(stderr, "Failed to load --red-genome file: %s\n", path);
-                return 0;
-            }
-            cli->red_gen.has_custom = 1;
-            cli->red_gen.use_custom = 1;
-            extract_genome_label(path, cli->red_gen.label, sizeof(cli->red_gen.label));
+            slot->has_custom = 1;
+            slot->use_custom = 1;
+            extract_genome_label(path, slot->label, sizeof(slot->label));
         } else if (strcmp(argv[i], "--random-map") == 0) {
             cli->scenario = "war_random";
         } else if (strcmp(argv[i], "--help") == 0) {
@@ -279,9 +246,16 @@ static int parse_cli(int argc, char **argv, Cli *cli) {
     return 1;
 }
 
-static const char *default_scenario(const Cli *cli) {
-    if (cli->scenario && cli->scenario[0]) return cli->scenario;
-    return "war_shukai";
+static GeneralGenome general_slot_genome(const GeneralSlot *slot) {
+    return (slot && slot->use_custom && slot->has_custom) ? slot->custom : ai_general_preset(slot ? slot->style : GEN_TACTICIAN);
+}
+
+static void wego_ai_run_turn(World *world, int turn, const GeneralSlot *b_gen, const GeneralSlot *r_gen,
+                             int *out_steps_left) {
+    GeneralGenome bg = general_slot_genome(b_gen);
+    GeneralGenome rg = general_slot_genome(r_gen);
+    world_wego_plan_turn_genomes(world, turn, WEGO_TURN_STEPS, &bg, -1.0f, &rg, -1.0f);
+    if (out_steps_left) *out_steps_left = WEGO_TURN_STEPS;
 }
 
 static int run_headless(const Cli *cli) {
@@ -304,28 +278,15 @@ static int run_headless(const Cli *cli) {
         }
         scenario_csv_header(scenario, csv);
     }
-    if (cli->frames && cli->frames[0]) {
-#ifdef _WIN32
-        _mkdir(cli->frames);
-#else
-        mkdir(cli->frames, 0755);
-#endif
-    }
+    make_dir_if_needed(cli->frames);
     if (cli->wego) {
         world_wego_set_phase(world, WEGO_DEPLOY, 0, 0);
         general_slot_deploy(world, 1, &cli->blue_gen);
         general_slot_deploy(world, 2, &cli->red_gen);
     }
     for (int step = 0; step < cli->steps; ++step) {
-        if (cli->wego && (step % 400) == 0) {
-            int turn = step / 400 + 1;
-            world_wego_clear_orders(world, 0);
-            world_wego_set_phase(world, WEGO_PLAN_BLUE, turn, 0);
-            general_slot_plan(world, 1, &cli->blue_gen);
-            world_wego_set_phase(world, WEGO_PLAN_RED, turn, 0);
-            general_slot_plan(world, 2, &cli->red_gen);
-            world_wego_commit(world);
-            world_wego_set_phase(world, WEGO_RESOLVE, turn, 400);
+        if (cli->wego && (step % WEGO_TURN_STEPS) == 0) {
+            wego_ai_run_turn(world, step / WEGO_TURN_STEPS + 1, &cli->blue_gen, &cli->red_gen, NULL);
         }
         world_step(world);
         scenario_after_step(scenario, world, step);
@@ -337,7 +298,7 @@ static int run_headless(const Cli *cli) {
         }
         if (cli->wego) {
             int outcome = OUTCOME_ONGOING;
-            int winner = scenario_battle_winner(scenario, world, 0, &outcome);
+            int winner = world_battle_winner(world, 0, &outcome);
             if (winner != 0) {
                 if (outcome == OUTCOME_KING_CAPTURE) {
                     fprintf(stdout, "KING_CAPTURED step=%d t=%.2fs winner=%d blue_kcap=%.2f red_kcap=%.2f\n",
@@ -372,11 +333,7 @@ static double bench_now_ms(void) {
 }
 
 static int run_bench(void) {
-#ifdef _WIN32
-    _mkdir("data");
-#else
-    mkdir("data", 0755);
-#endif
+    make_dir_if_needed("data");
     FILE *fp = fopen("data/bench.csv", "w");
     if (!fp) return 1;
     fprintf(fp, "n,steps,physics_ms,us_per_step,physics_fps,render_ms,e2e_ms,e2e_fps\n");
@@ -384,8 +341,7 @@ static int run_bench(void) {
     SDL_Init(SDL_INIT_VIDEO);
     SDL_Window *win = SDL_CreateWindow("bench", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
                                        WIN_WIDTH, WIN_HEIGHT, SDL_WINDOW_HIDDEN);
-    SDL_Renderer *ren = win ? SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED) : NULL;
-    if (win && !ren) ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
+    SDL_Renderer *ren = create_sdl_renderer(win);
     StudioRenderer *sr = ren ? studio_renderer_create(ren) : NULL;
     Camera cam;
     memset(&cam, 0, sizeof(cam));
@@ -523,7 +479,7 @@ static int run_shot(const Cli *cli) {
     World *world = world_create(4096, 1024);
     if (!world) return 1;
     world_seed(world, cli->seed);
-    Scenario *scenario = scenario_begin(world, cli->scenario ? cli->scenario : "war_shukai", cli->seed);
+    Scenario *scenario = scenario_begin(world, cli->scenario, cli->seed);
     if (!scenario) {
         world_destroy(world);
         return 1;
@@ -536,37 +492,21 @@ static int run_shot(const Cli *cli) {
     }
     int final_step = 0;
     for (int step = 0; step < nsteps; ++step) {
-        if (cli->wego && (step % 400) == 0) {
-            int turn = step / 400 + 1;
-            world_wego_clear_orders(world, 0);
-            world_wego_set_phase(world, WEGO_PLAN_BLUE, turn, 0);
-            general_slot_plan(world, 1, &cli->blue_gen);
-            world_wego_set_phase(world, WEGO_PLAN_RED, turn, 0);
-            general_slot_plan(world, 2, &cli->red_gen);
-            world_wego_commit(world);
-            world_wego_set_phase(world, WEGO_RESOLVE, turn, 400);
+        if (cli->wego && (step % WEGO_TURN_STEPS) == 0) {
+            wego_ai_run_turn(world, step / WEGO_TURN_STEPS + 1, &cli->blue_gen, &cli->red_gen, NULL);
         }
         world_step(world);
         scenario_after_step(scenario, world, step);
         final_step = step + 1;
         if (cli->wego) {
             int outcome = OUTCOME_ONGOING;
-            int winner = scenario_battle_winner(scenario, world, 0, &outcome);
-            if (winner != 0) break;
+            if (world_battle_winner(world, 0, &outcome) != 0) break;
         }
     }
     const int dw = 1280, dh = 800;
     uint8_t *buf = malloc((size_t)dw * (size_t)dh * 3u);
-    int ok = buf && frame_fill(buf, dw, dh, world, scenario, final_step, 1);
-    if (ok) {
-        FILE *fp = fopen(out, "wb");
-        if (!fp) ok = 0;
-        else {
-            fprintf(fp, "P6\n%d %d\n255\n", dw, dh);
-            ok = fwrite(buf, 1, (size_t)dw * (size_t)dh * 3u, fp) == (size_t)dw * (size_t)dh * 3u;
-            fclose(fp);
-        }
-    }
+    int ok = buf && frame_fill(buf, dw, dh, world, scenario, final_step, 1) &&
+             write_ppm_rgb24(out, buf, dw, dh);
     free(buf);
     scenario_free(scenario);
     world_destroy(world);
@@ -577,12 +517,8 @@ static int run_shot(const Cli *cli) {
 #define UI_BOT_H     92
 #define UI_MAX_CARDS 10
 
-static int ui_in_rect(int mx, int my, int x, int y, int w, int h) {
-    return w > 0 && h > 0 && mx >= x && mx < x + w && my >= y && my < y + h;
-}
-
 static int ui_in_sdl_rect(int mx, int my, SDL_Rect rc) {
-    return ui_in_rect(mx, my, rc.x, rc.y, rc.w, rc.h);
+    return rc.w > 0 && rc.h > 0 && mx >= rc.x && mx < rc.x + rc.w && my >= rc.y && my < rc.y + rc.h;
 }
 
 static void ui_truncate_text(const GlyphAtlas *atlas, const char *src, int max_w,
@@ -657,8 +593,6 @@ typedef struct {
     SDL_Rect btn_n, btn_ai_j, btn_ai_k;
     SDL_Rect btn_mode, btn_aivai, btn_commit;
     SDL_Rect btn_pause, btn_sp05, btn_sp10, btn_sp20;
-    SDL_Rect hint_rc;
-    int show_hint;
 } UiLayout;
 
 static void ui_compute_layout(int win_w, int win_h, int wego_mode, int wego_ai_vs_ai,
@@ -743,7 +677,6 @@ static void ui_compute_layout(int win_w, int win_h, int wego_mode, int wego_ai_v
         int cx = 14 + i * (card_w + gap);
         L->cards[i] = (SDL_Rect){cx, ry1, card_w, 70};
     }
-    L->show_hint = 0;
 }
 
 typedef struct {
@@ -934,8 +867,8 @@ static MobId pick_mob_at(World *w, const Camera *cam, int sx, int sy, uint8_t re
     for (int b = 0; b < bn; ++b) {
         if (banners[b].mob_id == MOB_NONE) continue;
         if (req_faction != 0 && banners[b].faction != req_faction) continue;
-        float bsx = world_to_screen_x(cam, banners[b].bx);
-        float bsy = world_to_screen_y(cam, banners[b].by);
+        float bsx = camera_world_to_screen_x(cam, banners[b].bx);
+        float bsy = camera_world_to_screen_y(cam, banners[b].by);
         float dx = (float)sx - bsx;
         float dy = (float)sy - bsy;
         float d2 = dx * dx + dy * dy;
@@ -946,8 +879,8 @@ static MobId pick_mob_at(World *w, const Camera *cam, int sx, int sy, uint8_t re
     }
     if (best_banner != MOB_NONE) return best_banner;
 
-    float wx = screen_to_world_x(cam, (float)sx);
-    float wy = screen_to_world_y(cam, (float)sy);
+    float wx = camera_screen_to_world_x(cam, (float)sx);
+    float wy = camera_screen_to_world_y(cam, (float)sy);
     const Swarm *sw = world_swarm(w);
     if (!sw) return MOB_NONE;
     MobId best_mob = MOB_NONE;
@@ -978,99 +911,70 @@ static float estimate_order_eta_turns(float dist, float reach_px, float v_eff, f
     return eta;
 }
 
+typedef struct {
+    SDL_Renderer *r;
+    const Camera *cam;
+} SdlOverlayCtx;
+
+static void sdl_ov_line_a(void *v, float x0, float y0, float x1, float y1,
+                          float thick, uint8_t R, uint8_t G, uint8_t B, uint8_t A) {
+    SdlOverlayCtx *c = (SdlOverlayCtx *)v;
+    render_thick_line_sdl(c->r, c->cam, x0, y0, x1, y1, thick, R, G, B, A);
+}
+
+static void sdl_ov_ring_a(void *v, float x, float y, float rad, float frac,
+                          float thick, uint8_t R, uint8_t G, uint8_t B, uint8_t A) {
+    UNUSED(frac); UNUSED(A);
+    SdlOverlayCtx *c = (SdlOverlayCtx *)v;
+    render_ring_sdl(c->r, c->cam, x, y, rad, thick, R, G, B);
+}
+
 static void draw_ghost_formation_sdl(SDL_Renderer *r, Camera *cam,
                                      float ox, float oy, Vec2 anchor, float facing_rad,
                                      int shape, float frontage_m, int target_ranks, float S,
                                      float reach_px,
                                      uint8_t cr, uint8_t cg, uint8_t cb) {
-    /* 1-turn reach movement arrow: solid/bright up to reach_px (with tick/ring), dashed/faded beyond */
-    float dx = anchor.x - ox;
-    float dy = anchor.y - oy;
-    float dist = sqrtf(dx * dx + dy * dy);
-    if (dist > 6.0f) {
-        float ux = dx / dist, uy = dy / dist;
-        float px = -uy, py = ux;
-        float solid_end = (reach_px > 0.0f && reach_px < dist) ? reach_px : dist;
-        SDL_SetRenderDrawColor(r, cr, cg, cb, 235);
-        if (solid_end > 2.0f) {
-            render_segment(r, cam, ox, oy, ox + ux * solid_end, oy + uy * solid_end);
-        }
-        if (reach_px > 0.0f && dist > reach_px + 4.0f) {
-            float mx = ox + ux * reach_px;
-            float my = oy + uy * reach_px;
-            render_ring_sdl(r, cam, mx, my, 4.8f, 1.6f, cr, cg, cb);
-            SDL_SetRenderDrawColor(r, 255, 224, 90, 245);
-            render_segment(r, cam, mx - px * 6.5f, my - py * 6.5f,
-                           mx + px * 6.5f, my + py * 6.5f);
-            SDL_SetRenderDrawColor(r, cr, cg, cb, 115);
-            float seg = 9.0f;
-            for (float t = reach_px + 4.0f; t < dist - 6.0f; t += seg * 1.85f) {
-                float t1 = t + seg;
-                if (t1 > dist - 4.0f) t1 = dist - 4.0f;
-                render_segment(r, cam, ox + ux * t, oy + uy * t, ox + ux * t1, oy + uy * t1);
-            }
-        }
+    SdlOverlayCtx octx = { r, cam };
+    DrawOps oops = { &octx, NULL, NULL, NULL, sdl_ov_line_a, sdl_ov_ring_a, NULL };
+    if (reach_px > 0.0f) {
+        scene_draw_reach_arrow(&oops, ox, oy, anchor.x, anchor.y, reach_px, 1.8f, cr, cg, cb, 235, 115, 2);
+    } else {
+        scene_draw_reach_arrow(&oops, ox, oy, anchor.x, anchor.y, 1e6f, 1.8f, cr, cg, cb, 235, 115, 0);
     }
-    SDL_SetRenderDrawColor(r, cr, cg, cb, 220);
-    /* Formation footprint */
+    float frontage_px = (frontage_m > 1.0f ? frontage_m : 9.0f) * S;
+    float depth_px = (target_ranks > 0 ? (float)target_ranks * 0.65f : 2.4f) * S;
+    scene_draw_formation_footprint(&oops, anchor.x, anchor.y, facing_rad, shape,
+                                   frontage_px, depth_px, 1.8f, cr, cg, cb, 220);
+    /* Crisp gold facing arrow */
     float fx = cosf(facing_rad), fy = sinf(facing_rad);
     float rx = -fy, ry = fx;
-    float hw = (frontage_m > 1.0f ? 0.5f * frontage_m : 4.5f) * S;
-    float hd = (target_ranks > 0 ? (float)target_ranks * 0.65f : 2.4f) * S;
-    if (shape == FORM_WEDGE) {
-        float tipx = anchor.x + fx * 6.0f, tipy = anchor.y + fy * 6.0f;
-        float lx = anchor.x - fx * hd - rx * hw * 0.7f, ly = anchor.y - fy * hd - ry * hw * 0.7f;
-        float rpx = anchor.x - fx * hd + rx * hw * 0.7f, rpy = anchor.y - fy * hd + ry * hw * 0.7f;
-        render_segment(r, cam, tipx, tipy, lx, ly);
-        render_segment(r, cam, tipx, tipy, rpx, rpy);
-        render_segment(r, cam, lx, ly, rpx, rpy);
-    } else if (shape == FORM_RING) {
-        render_ring_sdl(r, cam, anchor.x, anchor.y, fmaxf(16.0f, hw * 0.6f), 2.0f, cr, cg, cb);
-    } else if (shape == FORM_SQUARE) {
-        float sr = fmaxf(16.0f, hw * 0.55f);
-        float c0x = anchor.x + fx * sr - rx * sr, c0y = anchor.y + fy * sr - ry * sr;
-        float c1x = anchor.x + fx * sr + rx * sr, c1y = anchor.y + fy * sr + ry * sr;
-        float c2x = anchor.x - fx * sr + rx * sr, c2y = anchor.y - fy * sr + ry * sr;
-        float c3x = anchor.x - fx * sr - rx * sr, c3y = anchor.y - fy * sr - ry * sr;
-        render_segment(r, cam, c0x, c0y, c1x, c1y);
-        render_segment(r, cam, c1x, c1y, c2x, c2y);
-        render_segment(r, cam, c2x, c2y, c3x, c3y);
-        render_segment(r, cam, c3x, c3y, c0x, c0y);
-    } else {
-        float lx = anchor.x - rx * hw, ly = anchor.y - ry * hw;
-        float rpx = anchor.x + rx * hw, rpy = anchor.y + ry * hw;
-        float blx = lx - fx * hd, bly = ly - fy * hd;
-        float brx = rpx - fx * hd, bry = rpy - fy * hd;
-        render_segment(r, cam, lx, ly, rpx, rpy);
-        render_segment(r, cam, lx, ly, blx, bly);
-        render_segment(r, cam, rpx, rpy, brx, bry);
-        render_segment(r, cam, blx, bly, brx, bry);
-    }
-    /* Crisp gold facing arrow */
     float ax = anchor.x + fx * 16.0f, ay = anchor.y + fy * 16.0f;
-    SDL_SetRenderDrawColor(r, 255, 224, 90, 255);
-    render_segment(r, cam, anchor.x, anchor.y, ax, ay);
-    render_segment(r, cam, ax, ay, ax - fx * 6.0f + rx * 4.5f, ay - fy * 6.0f + ry * 4.5f);
-    render_segment(r, cam, ax, ay, ax - fx * 6.0f - rx * 4.5f, ay - fy * 6.0f - ry * 4.5f);
+    render_thick_line_sdl(r, cam, anchor.x, anchor.y, ax, ay, 1.8f, 255, 224, 90, 255);
+    render_thick_line_sdl(r, cam, ax, ay, ax - fx * 6.0f + rx * 4.5f, ay - fy * 6.0f + ry * 4.5f, 1.6f, 255, 224, 90, 255);
+    render_thick_line_sdl(r, cam, ax, ay, ax - fx * 6.0f - rx * 4.5f, ay - fy * 6.0f - ry * 4.5f, 1.6f, 255, 224, 90, 255);
 }
 
 static Vec2 clamp_to_deploy_zone(const World *w, uint8_t fac, float x, float y) {
     Region z;
     world_deploy_zone(w, fac, &z);
     float pad = 14.0f;
-    float x0 = z.x + pad, x1 = z.x + z.w - pad;
-    float y0 = z.y + pad, y1 = z.y + z.h - pad;
-    if (x < x0) x = x0;
-    if (x > x1) x = x1;
-    if (y < y0) y = y0;
-    if (y > y1) y = y1;
-    return vec2(x, y);
+    return vec2(clampf(x, z.x + pad, z.x + z.w - pad),
+                clampf(y, z.y + pad, z.y + z.h - pad));
+}
+
+static void apply_deploy_formation(World *w, uint8_t fac, MobId mid, Vec2 anchor,
+                                   float facing, int shape, float frontage_m, int ranks, int drill) {
+    float sp = (shape == FORM_WEDGE) ? 1.00f : 0.80f;
+    mob_set_doctrine(w, mid, drill);
+    mob_set_formation_flex(w, mid, (drill == DRILL_ELASTIC_HOLD) ? 5.0f : 0.0f);
+    anchor = world_clamp_formation_in_zone(w, fac, mid, anchor, facing, shape, frontage_m, ranks, sp, 2.5f, 1.5f);
+    mob_deploy_formation(w, mid, anchor, facing, shape, frontage_m, ranks, sp);
 }
 
 static void deploy_reslot_selected(World *w, const MobSel *sel, uint8_t fac,
                                    int shape, int ranks, int drill) {
     if (!w || !sel || sel->count <= 0) return;
-    float def_face = (fac == 1) ? 0.0f : 3.14159265f;
+    float def_face = (fac == 1) ? 0.0f : PI_F;
     for (int si = 0; si < sel->count; ++si) {
         MobId mid = sel->ids[si];
         Vec2 anchor = vec2(0.0f, 0.0f);
@@ -1083,72 +987,66 @@ static void deploy_reslot_selected(World *w, const MobSel *sel, uint8_t fac,
             if (mob_centroid_info(w, mid, &cx, &cy, NULL, NULL) <= 0) continue;
             anchor = vec2(cx, cy);
         }
-        float sp = (shape == FORM_WEDGE) ? 1.00f : 0.80f;
-        mob_set_doctrine(w, mid, drill);
-        mob_set_formation_flex(w, mid, (drill == DRILL_ELASTIC_HOLD) ? 5.0f : 0.0f);
-        anchor = world_clamp_formation_in_zone(w, fac, mid, anchor, facing, shape, frontage_m, ranks, sp, 2.5f, 1.5f);
-        mob_deploy_formation(w, mid, anchor, facing, shape, frontage_m, ranks, sp);
+        apply_deploy_formation(w, fac, mid, anchor, facing, shape, frontage_m, ranks, drill);
     }
+}
+
+static const char *unit_type_code(uint8_t ut) {
+    return (ut == UNIT_CAVALRY) ? "CAV" : (ut == UNIT_ARCHER ? "ARC" : "INF");
+}
+
+static void set_toast(char *toast_text, size_t toast_cap, int *toast_kind, float *toast_timer,
+                      int kind, float dur, const char *fmt, ...) {
+    if (toast_text && toast_cap > 0) {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(toast_text, toast_cap, fmt, ap);
+        va_end(ap);
+    }
+    if (toast_kind) *toast_kind = kind;
+    if (toast_timer) *toast_timer = dur;
 }
 
 static void player_try_split_selected(World *w, MobSel *sel, int mode,
                                       char *toast_text, size_t toast_cap,
                                       int *toast_kind, float *toast_timer) {
     if (!w || !sel || sel->count != 1) {
-        if (toast_text) snprintf(toast_text, toast_cap, "Select 1 friendly unit to Split [U]");
-        if (toast_kind) *toast_kind = 0;
-        if (toast_timer) *toast_timer = 2.5f;
+        set_toast(toast_text, toast_cap, toast_kind, toast_timer, 0, 2.5f, "Select 1 friendly unit to Split [U]");
         return;
     }
     MobId mid = sel->ids[0];
     int cd = mob_reorg_cooldown_turns(w, mid);
     if (cd > 0) {
-        if (toast_text) snprintf(toast_text, toast_cap, "Unit #%d on reorganize cooldown (%dt left)", (int)mid, cd);
-        if (toast_kind) *toast_kind = 0;
-        if (toast_timer) *toast_timer = 2.8f;
+        set_toast(toast_text, toast_cap, toast_kind, toast_timer, 0, 2.8f, "Unit #%d on reorganize cooldown (%dt left)", (int)mid, cd);
         return;
     }
     int act = 0, is_king = 0;
     uint8_t ut = UNIT_INFANTRY;
     mob_detailed_stats(w, mid, &act, NULL, NULL, NULL, NULL, NULL, &ut, &is_king);
     if (is_king || mob_formation_shape(w, mid) == FORM_RING) {
-        if (toast_text) snprintf(toast_text, toast_cap, "Cannot split Royal King or Royal Guard");
-        if (toast_kind) *toast_kind = 0;
-        if (toast_timer) *toast_timer = 2.8f;
+        set_toast(toast_text, toast_cap, toast_kind, toast_timer, 0, 2.8f, "Cannot split Royal King or Royal Guard");
         return;
     }
     if (act < MOB_SPLIT_MIN_ACTIVE) {
-        if (toast_text) snprintf(toast_text, toast_cap, "Need at least %d active soldiers to split (%d)",
-                                 MOB_SPLIT_MIN_ACTIVE, act);
-        if (toast_kind) *toast_kind = 0;
-        if (toast_timer) *toast_timer = 2.8f;
+        set_toast(toast_text, toast_cap, toast_kind, toast_timer, 0, 2.8f, "Need at least %d active soldiers to split (%d)", MOB_SPLIT_MIN_ACTIVE, act);
         return;
     }
     MobId nid = mob_split_half(w, mid, mode);
     if (nid == MOB_NONE) {
-        if (toast_text) snprintf(toast_text, toast_cap, "Unable to split unit #%d", (int)mid);
-        if (toast_kind) *toast_kind = 0;
-        if (toast_timer) *toast_timer = 2.5f;
+        set_toast(toast_text, toast_cap, toast_kind, toast_timer, 0, 2.5f, "Unable to split unit #%d", (int)mid);
         return;
     }
     mobsel_add(sel, nid);
-    const char *ut_str = (ut == UNIT_CAVALRY) ? "CAV" : (ut == UNIT_ARCHER ? "ARC" : "INF");
-    if (toast_text) {
-        snprintf(toast_text, toast_cap, "Split %s #%d -> #%d & #%d (%s)",
-                 ut_str, (int)mid, (int)mid, (int)nid,
-                 mode == MOB_SPLIT_MODE_ECHELON ? "Echelon" : "Wings");
-    }
-    if (toast_kind) *toast_kind = 0;
-    if (toast_timer) *toast_timer = 3.2f;
+    set_toast(toast_text, toast_cap, toast_kind, toast_timer, 0, 3.2f, "Split %s #%d -> #%d & #%d (%s)",
+              unit_type_code(ut), (int)mid, (int)mid, (int)nid,
+              mode == MOB_SPLIT_MODE_ECHELON ? "Echelon" : "Wings");
 }
 
 static void player_try_merge_selected(World *w, MobSel *sel,
                                       char *toast_text, size_t toast_cap,
                                       int *toast_kind, float *toast_timer) {
     if (!w || !sel || sel->count != 2) {
-        if (toast_text) snprintf(toast_text, toast_cap, "Select 2 adjacent same-type units to Merge [M]");
-        if (toast_kind) *toast_kind = 0;
-        if (toast_timer) *toast_timer = 2.5f;
+        set_toast(toast_text, toast_cap, toast_kind, toast_timer, 0, 2.5f, "Select 2 adjacent same-type units to Merge [M]");
         return;
     }
     MobId a = sel->ids[0], b = sel->ids[1];
@@ -1161,40 +1059,27 @@ static void player_try_merge_selected(World *w, MobSel *sel,
     float max_dist_m = (world_wego_phase(w) == WEGO_DEPLOY) ? 0.0f : 22.0f;
 
     if (ut_a != ut_b) {
-        if (toast_text) snprintf(toast_text, toast_cap, "Cannot merge: units must share the same unit type");
-        if (toast_kind) *toast_kind = 0;
-        if (toast_timer) *toast_timer = 2.8f;
+        set_toast(toast_text, toast_cap, toast_kind, toast_timer, 0, 2.8f, "Cannot merge: units must share the same unit type");
         return;
     }
     int cd = mob_reorg_cooldown_turns(w, dst);
     int cd2 = mob_reorg_cooldown_turns(w, src);
     if (cd2 > cd) cd = cd2;
     if (cd > 0) {
-        if (toast_text) snprintf(toast_text, toast_cap, "Cannot merge: reorganize cooldown (%dt left)", cd);
-        if (toast_kind) *toast_kind = 0;
-        if (toast_timer) *toast_timer = 2.8f;
+        set_toast(toast_text, toast_cap, toast_kind, toast_timer, 0, 2.8f, "Cannot merge: reorganize cooldown (%dt left)", cd);
         return;
     }
     if (!mob_can_merge(w, dst, src, max_dist_m)) {
-        if (toast_text) snprintf(toast_text, toast_cap, "Cannot merge: units must be adjacent (<=22m) & non-Royal");
-        if (toast_kind) *toast_kind = 0;
-        if (toast_timer) *toast_timer = 2.8f;
+        set_toast(toast_text, toast_cap, toast_kind, toast_timer, 0, 2.8f, "Cannot merge: units must be adjacent (<=22m) & non-Royal");
         return;
     }
     if (mob_merge_tactical(w, dst, src, max_dist_m) == MOB_NONE) {
-        if (toast_text) snprintf(toast_text, toast_cap, "Unable to merge units #%d & #%d", (int)dst, (int)src);
-        if (toast_kind) *toast_kind = 0;
-        if (toast_timer) *toast_timer = 2.5f;
+        set_toast(toast_text, toast_cap, toast_kind, toast_timer, 0, 2.5f, "Unable to merge units #%d & #%d", (int)dst, (int)src);
         return;
     }
     mobsel_set_one(sel, dst);
-    const char *ut_str = (ut_a == UNIT_CAVALRY) ? "CAV" : (ut_a == UNIT_ARCHER ? "ARC" : "INF");
-    if (toast_text) {
-        snprintf(toast_text, toast_cap, "Merged %s #%d into #%d (%d active)",
-                 ut_str, (int)src, (int)dst, act_a + act_b);
-    }
-    if (toast_kind) *toast_kind = 0;
-    if (toast_timer) *toast_timer = 3.2f;
+    set_toast(toast_text, toast_cap, toast_kind, toast_timer, 0, 3.2f, "Merged %s #%d into #%d (%d active)",
+              unit_type_code(ut_a), (int)src, (int)dst, act_a + act_b);
 }
 
 static void enter_wego_deploy(World *w, int *paused, int *wego_turn, int *wego_steps_left,
@@ -1223,36 +1108,19 @@ static void handle_wego_commit_action(World *w, MobSel *sel,
         if (world_cmd_faction_count(w, 1) == 0) general_slot_build_hierarchy(w, 1, b_gen);
         if (world_cmd_faction_count(w, 2) == 0) general_slot_build_hierarchy(w, 2, r_gen);
         *wego_turn = 1;
-        if (wego_ai_vs_ai) {
-            int a1, r1, a2, r2;
-            world_faction_stats(w, 1, &a1, &r1, turn_start_bd);
-            world_faction_stats(w, 2, &a2, &r2, turn_start_rd);
-            world_wego_clear_orders(w, 0);
-            general_slot_plan(w, 1, b_gen);
-            general_slot_plan(w, 2, r_gen);
-            world_wego_commit(w);
-            *wego_steps_left = 400;
-            world_wego_set_phase(w, WEGO_RESOLVE, *wego_turn, *wego_steps_left);
-            *paused = 0;
-            *accumulator = 0.0f;
-        } else {
+        if (!wego_ai_vs_ai) {
             world_wego_clear_orders(w, 0);
             world_wego_set_phase(w, WEGO_PLAN_BLUE, *wego_turn, 0);
             *paused = 1;
             *accumulator = 0.0f;
+            return;
         }
-        return;
     }
-    if (wego_ai_vs_ai && (wph == WEGO_PLAN_BLUE || wph == WEGO_PLAN_RED)) {
+    if (wego_ai_vs_ai && (wph == WEGO_DEPLOY || wph == WEGO_PLAN_BLUE || wph == WEGO_PLAN_RED)) {
         int a1, r1, a2, r2;
         world_faction_stats(w, 1, &a1, &r1, turn_start_bd);
         world_faction_stats(w, 2, &a2, &r2, turn_start_rd);
-        world_wego_clear_orders(w, 0);
-        general_slot_plan(w, 1, b_gen);
-        general_slot_plan(w, 2, r_gen);
-        world_wego_commit(w);
-        *wego_steps_left = 400;
-        world_wego_set_phase(w, WEGO_RESOLVE, *wego_turn, *wego_steps_left);
+        wego_ai_run_turn(w, *wego_turn, b_gen, r_gen, wego_steps_left);
         *paused = 0;
         *accumulator = 0.0f;
     } else if (wph == WEGO_PLAN_BLUE && wego_hotseat) {
@@ -1267,7 +1135,7 @@ static void handle_wego_commit_action(World *w, MobSel *sel,
             general_slot_plan(w, 2, r_gen);
         }
         world_wego_commit(w);
-        *wego_steps_left = 400;
+        *wego_steps_left = WEGO_TURN_STEPS;
         world_wego_set_phase(w, WEGO_RESOLVE, *wego_turn, *wego_steps_left);
         *paused = 0;
         *accumulator = 0.0f;
@@ -1343,7 +1211,7 @@ int main(int argc, char **argv) {
     float toast_timer = 0.0f;
     int toast_kind = 0; /* 0 = neutral turn summary, 1 = blue victory, 2 = red victory */
 
-    snprintf(scenario_name, sizeof(scenario_name), "%s", default_scenario(&cli));
+    snprintf(scenario_name, sizeof(scenario_name), "%s", (cli.scenario && cli.scenario[0] ? cli.scenario : "war_shukai"));
 
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         SDL_Log("SDL_Init failed: %s", SDL_GetError());
@@ -1513,7 +1381,7 @@ int main(int argc, char **argv) {
                     SDL_GetMouseState(&mx, &my);
                     if (my >= UI_TOP_H && my < win_h - UI_BOT_H && event.wheel.y != 0) {
                         float factor = (event.wheel.y > 0) ? 1.15f : (1.0f / 1.15f);
-                        camera_zoom_at(world_camera, (float)mx, (float)my, factor);
+                        camera_zoom_at(world_camera, factor, (float)mx, (float)my);
                     }
                     break;
                 }
@@ -1712,10 +1580,10 @@ int main(int argc, char **argv) {
                         float sdx = rdrag_x1 - rdrag_x0;
                         float sdy = rdrag_y1 - rdrag_y0;
                         float sdist = sqrtf(sdx * sdx + sdy * sdy);
-                        float x0 = screen_to_world_x(world_camera, rdrag_x0);
-                        float y0 = screen_to_world_y(world_camera, rdrag_y0);
-                        float x1 = screen_to_world_x(world_camera, rdrag_x1);
-                        float y1 = screen_to_world_y(world_camera, rdrag_y1);
+                        float x0 = camera_screen_to_world_x(world_camera, rdrag_x0);
+                        float y0 = camera_screen_to_world_y(world_camera, rdrag_y0);
+                        float x1 = camera_screen_to_world_x(world_camera, rdrag_x1);
+                        float y1 = camera_screen_to_world_y(world_camera, rdrag_y1);
                         float S = world_px_per_meter(world);
                         if (S < 1.0f) S = 11.0f;
 
@@ -1922,10 +1790,10 @@ int main(int argc, char **argv) {
                             }
                         } else {
                             /* Box-select all friendly mobs inside the dragged rectangle */
-                            float x0 = screen_to_world_x(world_camera, drag_x0);
-                            float y0 = screen_to_world_y(world_camera, drag_y0);
-                            float x1 = screen_to_world_x(world_camera, drag_x1);
-                            float y1 = screen_to_world_y(world_camera, drag_y1);
+                            float x0 = camera_screen_to_world_x(world_camera, drag_x0);
+                            float y0 = camera_screen_to_world_y(world_camera, drag_y0);
+                            float x1 = camera_screen_to_world_x(world_camera, drag_x1);
+                            float y1 = camera_screen_to_world_y(world_camera, drag_y1);
                             float rx0 = x0 < x1 ? x0 : x1, rx1 = x0 > x1 ? x0 : x1;
                             float ry0 = y0 < y1 ? y0 : y1, ry1 = y0 > y1 ? y0 : y1;
                             if (!shift_held) mobsel_clear(&sel);
@@ -1963,14 +1831,12 @@ int main(int argc, char **argv) {
         /* F5-F9 switch battlefields; F10 generates a brand-new random grand landscape! */
         {
             int do_reload = 0;
-            const char *map_keys[6] = {
-                "war_shukai", "war_ridge_assault", "war_choke_pass",
-                "war_hammer_anvil", "war_castle_siege", "war_random"
-            };
-            for (int mi = 0; mi < 6; ++mi) {
+            int n_maps = scenario_count();
+            if (n_maps > 6) n_maps = 6;
+            for (int mi = 0; mi < n_maps; ++mi) {
                 SDL_Scancode sc_k = (SDL_Scancode)(SDL_SCANCODE_F5 + mi);
                 if (curr_keys[sc_k] && !prev_keys[sc_k]) {
-                    snprintf(scenario_name, sizeof(scenario_name), "%s", map_keys[mi]);
+                    snprintf(scenario_name, sizeof(scenario_name), "%s", scenario_name_at(mi));
                     if (mi == 5) {
                         /* Roll a fresh seed on every F10 press for endless random maps */
                         if (cli.seed == 0u) cli.seed = (uint32_t)time(NULL) | 1u;
@@ -2204,10 +2070,10 @@ int main(int argc, char **argv) {
             camera_clamp(world_camera);
         }
         if (curr_keys[SDL_SCANCODE_EQUALS] && !prev_keys[SDL_SCANCODE_EQUALS]) {
-            camera_zoom_at(world_camera, (float)win_w * 0.5f, (float)win_h * 0.5f, 1.25f);
+            camera_zoom_at(world_camera, 1.25f, (float)win_w * 0.5f, (float)win_h * 0.5f);
         }
         if (curr_keys[SDL_SCANCODE_MINUS] && !prev_keys[SDL_SCANCODE_MINUS]) {
-            camera_zoom_at(world_camera, (float)win_w * 0.5f, (float)win_h * 0.5f, 1.0f / 1.25f);
+            camera_zoom_at(world_camera, 1.0f / 1.25f, (float)win_w * 0.5f, (float)win_h * 0.5f);
         }
         if ((curr_keys[SDL_SCANCODE_R] && !prev_keys[SDL_SCANCODE_R]) ||
             (curr_keys[SDL_SCANCODE_HOME] && !prev_keys[SDL_SCANCODE_HOME])) {
@@ -2229,7 +2095,7 @@ int main(int argc, char **argv) {
             int max_reached = (cli.steps > 0 && sim_step >= cli.steps);
             if (!wego_mode && max_reached) {
                 int outcome = OUTCOME_ONGOING;
-                int winner = scenario_battle_winner(scenario, world, 1, &outcome);
+                int winner = world_battle_winner(world, 1, &outcome);
                 if (outcome == OUTCOME_KING_CAPTURE) {
                     snprintf(toast_text, sizeof(toast_text), "%s VICTORY — KING CAPTURED!",
                              winner == 1 ? "BLUE" : "RED");
@@ -2262,7 +2128,7 @@ int main(int argc, char **argv) {
                     if (b_lost < 0) b_lost = 0;
                     if (r_lost < 0) r_lost = 0;
                     int outcome = OUTCOME_ONGOING;
-                    int winner = scenario_battle_winner(scenario, world, max_reached, &outcome);
+                    int winner = world_battle_winner(world, max_reached, &outcome);
                     if (outcome == OUTCOME_KING_CAPTURE) {
                         snprintf(toast_text, sizeof(toast_text),
                                  "TURN %d: %s KING CAPTURED!  (Blue -%d  |  Red -%d)",
@@ -2416,8 +2282,8 @@ int main(int argc, char **argv) {
                 const BannerLayout *bl = &banners[bi];
                 MobId m = bl->mob_id;
                 if (m == MOB_NONE) continue;
-                int bsx = (int)world_to_screen_x(world_camera, bl->bx);
-                int bsy = (int)world_to_screen_y(world_camera, bl->by);
+                int bsx = (int)camera_world_to_screen_x(world_camera, bl->bx);
+                int bsy = (int)camera_world_to_screen_y(world_camera, bl->by);
                 if (bsx < 16 || bsx > win_w - 24 || bsy < UI_TOP_H + 14 || bsy > win_h - UI_BOT_H - 18) continue;
                 int is_sel = mobsel_has(&sel, m);
                 int has_ord = wego_mode && (bl->faction == active_fac) && mob_has_wego_order(world, m);
@@ -2472,8 +2338,8 @@ int main(int argc, char **argv) {
                     float ux = dx / dist, uy = dy / dist;
                     float lbl_wx = (dist > reach + 4.0f) ? (ox + ux * reach) : (ox + dx * 0.55f);
                     float lbl_wy = (dist > reach + 4.0f) ? (oy + uy * reach) : (oy + dy * 0.55f);
-                    int esx = (int)world_to_screen_x(world_camera, lbl_wx) + 6;
-                    int esy = (int)world_to_screen_y(world_camera, lbl_wy) - 10;
+                    int esx = (int)camera_world_to_screen_x(world_camera, lbl_wx) + 6;
+                    int esy = (int)camera_world_to_screen_y(world_camera, lbl_wy) - 10;
                     if (esx < 6 || esx > win_w - 42 || esy < UI_TOP_H + 4 || esy > win_h - UI_BOT_H - 14) continue;
                     char eta_s[16];
                     snprintf(eta_s, sizeof(eta_s), "%.1ft", eta_t);
@@ -2499,10 +2365,10 @@ int main(int argc, char **argv) {
             int is_deploy_drag = (wego_mode && wph_rd == WEGO_DEPLOY);
             float sdx = rdrag_x1 - rdrag_x0, sdy = rdrag_y1 - rdrag_y0;
             float sdist = sqrtf(sdx * sdx + sdy * sdy);
-            float x0 = screen_to_world_x(world_camera, rdrag_x0);
-            float y0 = screen_to_world_y(world_camera, rdrag_y0);
-            float x1 = screen_to_world_x(world_camera, rdrag_x1);
-            float y1 = screen_to_world_y(world_camera, rdrag_y1);
+            float x0 = camera_screen_to_world_x(world_camera, rdrag_x0);
+            float y0 = camera_screen_to_world_y(world_camera, rdrag_y0);
+            float x1 = camera_screen_to_world_x(world_camera, rdrag_x1);
+            float y1 = camera_screen_to_world_y(world_camera, rdrag_y1);
             if (is_deploy_drag) {
                 Vec2 c0 = clamp_to_deploy_zone(world, active_fac, x0, y0);
                 Vec2 c1 = clamp_to_deploy_zone(world, active_fac, x1, y1);

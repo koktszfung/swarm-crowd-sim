@@ -13,9 +13,7 @@
 #include "mob.h"
 #include "ai_general.h"
 
-#define PI_F 3.14159265f
 #define WEGO_TURN_S 4.0f
-#define WEGO_TURN_STEPS 400
 #define MAX_SEEDS 64
 
 typedef struct {
@@ -45,56 +43,18 @@ static float median_of(float *vals, int n) {
     return 0.5f * (vals[n / 2 - 1] + vals[n / 2]);
 }
 
-static float clampf_b(float v, float lo, float hi) {
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return v;
-}
-
 static Vec2 clamp_arena(float x, float y) {
-    return vec2(clampf_b(x, 42.0f, (float)WIN_WIDTH - 42.0f),
-                clampf_b(y, 42.0f, (float)WIN_HEIGHT - 42.0f));
+    return vec2(clampf(x, 42.0f, (float)WIN_WIDTH - 42.0f),
+                clampf(y, 42.0f, (float)WIN_HEIGHT - 42.0f));
 }
 
 static MobParams bench_params(float v0, float tau, float r, float S, uint32_t col) {
-    MobParams p;
+    MobParams p = mob_params_unit(UNIT_INFANTRY, S, col);
     p.v0 = v0;
     p.tau = tau;
     p.r_min = r;
     p.r_max = r;
-    p.A = 2.0f * S;
-    p.B = 0.06f * S;
-    p.panic = 0.0f;
-    p.aggression = 1.0f;
-    p.cohesion = 0.0f;
-    p.colour = col;
     return p;
-}
-
-static int mob_centroid_alive(World *w, MobId id, float *cx, float *cy) {
-    Swarm *s = world_swarm(w);
-    float sx = 0.0f, sy = 0.0f;
-    int n = 0;
-    for (size_t a = 0; a < s->count; ++a) {
-        if (s->state[a] == AGENT_ACTIVE && world_agent_mob(w, a) == id) {
-            sx += s->x[a];
-            sy += s->y[a];
-            n++;
-        }
-    }
-    if (n > 0) {
-        *cx = sx / (float)n;
-        *cy = sy / (float)n;
-    }
-    return n;
-}
-
-static int first_agent_of(World *w, MobId id) {
-    Swarm *s = world_swarm(w);
-    for (size_t a = 0; a < s->count; ++a) {
-        if (world_agent_mob(w, a) == id) return (int)a;
-    }
-    return -1;
 }
 
 static World *create_arena_world(uint32_t seed, float S) {
@@ -159,10 +119,10 @@ static void issue_doctrine_turn_orders(World *w, float S,
                                        int ranks, uint8_t fac) {
     float ix = 0, iy = 0, ax = 0, ay = 0;
     float eix = 0, eiy = 0, eax = 0, eay = 0;
-    int ni = mob_centroid_alive(w, my_inf, &ix, &iy);
-    int na = mob_centroid_alive(w, my_arch, &ax, &ay);
-    int nei = mob_centroid_alive(w, en_inf, &eix, &eiy);
-    int nea = mob_centroid_alive(w, en_arch, &eax, &eay);
+    int ni = mob_centroid(w, my_inf, &ix, &iy);
+    int na = mob_centroid(w, my_arch, &ax, &ay);
+    int nei = mob_centroid(w, en_inf, &eix, &eiy);
+    int nea = mob_centroid(w, en_arch, &eax, &eay);
     if (nei == 0 && nea == 0) return;
 
     float tx = nei > 0 ? eix : eax;
@@ -182,7 +142,7 @@ static void issue_doctrine_turn_orders(World *w, float S,
         if (my_drill == DRILL_SKIRMISH) {
             /* Skirmish doctrine screens at ~9m standoff, falling back if pressed */
             float want_m = 9.0f;
-            float shift_m = clampf_b(d_m - want_m, -6.5f, 5.5f);
+            float shift_m = clampf(d_m - want_m, -6.5f, 5.5f);
             anc = clamp_arena(ix + ux * shift_m * S, iy + uy * shift_m * S);
         } else if (my_drill == DRILL_PUSH) {
             /* Push aggressively drives through enemy front */
@@ -288,8 +248,8 @@ static BattleResult run_duel(int b_drill, int b_shape, int r_drill, int r_shape,
     mob_set_faction(w, r_arch, 2); mob_set_unit_type(w, r_arch, UNIT_ARCHER);
 
     /* One unit officer per side */
-    int b_ldr = first_agent_of(w, b_inf);
-    int r_ldr = first_agent_of(w, r_inf);
+    int b_ldr = mob_first_agent(w, b_inf);
+    int r_ldr = mob_first_agent(w, r_inf);
     if (b_ldr >= 0) world_set_agent_role(w, (size_t)b_ldr, ROLE_LEADER, 280.0f, 100.0f, 0.25f * S);
     if (r_ldr >= 0) world_set_agent_role(w, (size_t)r_ldr, ROLE_LEADER, 280.0f, 100.0f, 0.25f * S);
 
@@ -304,7 +264,7 @@ static BattleResult run_duel(int b_drill, int b_shape, int r_drill, int r_shape,
     }
 
     float start_bx = 295.0f, start_by = 300.0f;
-    mob_centroid_alive(w, b_inf, &start_bx, &start_by);
+    mob_centroid(w, b_inf, &start_bx, &start_by);
 
     int max_steps = (int)(max_time_s / PHYSICS_DT);
     int samples = 0;
@@ -353,7 +313,7 @@ static BattleResult run_duel(int b_drill, int b_shape, int r_drill, int r_shape,
 done:
     {
         float end_bx = start_bx, end_by = start_by;
-        mob_centroid_alive(w, b_inf, &end_bx, &end_by);
+        mob_centroid(w, b_inf, &end_bx, &end_by);
         res.blue_ground_m = (end_bx - start_bx) / S;
     }
     res.avg_idle_s = idle_acc_s;
@@ -544,7 +504,7 @@ static BattleResult run_counter_scenario(int cid, uint32_t seed, float max_time_
     for (size_t a = 0; a < sw->count; ++a) sw->theta[a] = (sw->faction[a] == 1) ? 0.0f : PI_F;
 
     float start_bx = 310.0f, start_by = 300.0f;
-    if (b1 != MOB_NONE) mob_centroid_alive(w, b1, &start_bx, &start_by);
+    if (b1 != MOB_NONE) mob_centroid(w, b1, &start_bx, &start_by);
 
     int max_steps = (int)(max_time_s / PHYSICS_DT);
     int samples = 0;
@@ -554,10 +514,10 @@ static BattleResult run_counter_scenario(int cid, uint32_t seed, float max_time_
         if ((step % WEGO_TURN_STEPS) == 0) {
             int turn = step / WEGO_TURN_STEPS;
             float b1x = 300, b1y = 300, b2x = 250, b2y = 300, r1x = 500, r1y = 300, r2x = 560, r2y = 300;
-            int nb1 = (b1 != MOB_NONE) ? mob_centroid_alive(w, b1, &b1x, &b1y) : 0;
-            int nb2 = (b2 != MOB_NONE) ? mob_centroid_alive(w, b2, &b2x, &b2y) : 0;
-            int nr1 = (r1 != MOB_NONE) ? mob_centroid_alive(w, r1, &r1x, &r1y) : 0;
-            int nr2 = (r2 != MOB_NONE) ? mob_centroid_alive(w, r2, &r2x, &r2y) : 0;
+            int nb1 = (b1 != MOB_NONE) ? mob_centroid(w, b1, &b1x, &b1y) : 0;
+            int nb2 = (b2 != MOB_NONE) ? mob_centroid(w, b2, &b2x, &b2y) : 0;
+            int nr1 = (r1 != MOB_NONE) ? mob_centroid(w, r1, &r1x, &r1y) : 0;
+            int nr2 = (r2 != MOB_NONE) ? mob_centroid(w, r2, &r2x, &r2y) : 0;
 
             if (cid == CTR_PUSH_VS_THIN_ROTATE) {
                 mob_set_formation_auto(w, b1, vec2(r1x + 15.0f, r1y), 0.0f, FORM_LINE, 0.0f, 4, 0.78f);
@@ -618,7 +578,7 @@ static BattleResult run_counter_scenario(int cid, uint32_t seed, float max_time_
             } else if (cid == CTR_SKIRMISH_VS_BRACE) {
                 if (nb1 > 0) {
                     float d_m = hypotf(r1x - b1x, r1y - b1y) / S;
-                    float shift = clampf_b(d_m - 9.0f, -6.5f, 4.0f);
+                    float shift = clampf(d_m - 9.0f, -6.5f, 4.0f);
                     Vec2 sdst = clamp_arena(b1x + shift * S, 300.0f);
                     mob_set_formation_auto(w, b1, sdst, 0.0f, FORM_SKIRMISH, 0.0f, 2, 0.80f);
                     mob_set_doctrine(w, b1, DRILL_SKIRMISH);
@@ -743,7 +703,7 @@ static BattleResult run_counter_scenario(int cid, uint32_t seed, float max_time_
 done_ctr:
     if (b1 != MOB_NONE) {
         float ex = start_bx, ey = start_by;
-        mob_centroid_alive(w, b1, &ex, &ey);
+        mob_centroid(w, b1, &ex, &ey);
         res.blue_ground_m = (ex - start_bx) / S;
         res.blue_rots = mob_rotation_count(w, b1);
     }
@@ -801,8 +761,8 @@ static BattleResult run_ai_wego_battle(GeneralStyle b_style, GeneralStyle r_styl
         mob_set_retreat(w, b_mobs[k], vec2(30.0f, 300.0f));
         mob_set_retreat(w, r_mobs[k], vec2(770.0f, 300.0f));
     }
-    int b_ldr = first_agent_of(w, b_ctr);
-    int r_ldr = first_agent_of(w, r_ctr);
+    int b_ldr = mob_first_agent(w, b_ctr);
+    int r_ldr = mob_first_agent(w, r_ctr);
     if (b_ldr >= 0) world_set_agent_role(w, (size_t)b_ldr, ROLE_LEADER, 320.0f, 100.0f, 0.25f * S);
     if (r_ldr >= 0) world_set_agent_role(w, (size_t)r_ldr, ROLE_LEADER, 320.0f, 100.0f, 0.25f * S);
 

@@ -43,3 +43,11 @@ void   wall_block_tunnel(Swarm* swarm, size_t a, const Walls* walls, float x0, f
 
 /* Returns true if the line of sight between (x0,y0) and (x1,y1) is not blocked by any wall. */
 bool   walls_los_clear(const Walls* walls, float x0, float y0, float x1, float y1);
+
+typedef struct {
+    float x0, y0, x1, y1;
+} WallBox;
+
+/* Detect closed axis-aligned rectangular wall bastions (groups of 4 consecutive segments). */
+int    walls_extract_boxes(const Walls* walls, WallBox* out, int max_out);
+bool   walls_point_in_box(const Walls* walls, float x, float y, float pad);

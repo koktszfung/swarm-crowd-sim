@@ -5,12 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-static inline float vfx_rand01(VfxSystem *vfx) {
-    return xorshift32_unit(&vfx->rng);
-}
-
 static inline float vfx_rand_range(VfxSystem *vfx, float a, float b) {
-    return a + (b - a) * vfx_rand01(vfx);
+    return xorshift32_range(&vfx->rng, a, b);
 }
 
 static void vfx_spawn_particle(VfxSystem *vfx, const VfxParticle *p) {
@@ -46,7 +42,7 @@ static void vfx_init_motes(VfxSystem *vfx) {
         vfx->motes[i].vx = vfx_rand_range(vfx, 4.0f, 13.0f);
         vfx->motes[i].vy = vfx_rand_range(vfx, -3.5f, 4.5f);
         vfx->motes[i].size = vfx_rand_range(vfx, 1.4f, 3.6f);
-        vfx->motes[i].phase = vfx_rand_range(vfx, 0.0f, 6.2831853f);
+        vfx->motes[i].phase = vfx_rand_range(vfx, 0.0f, TWO_PI_F);
         vfx->motes[i].alpha = vfx_rand_range(vfx, 0.14f, 0.36f);
     }
     vfx->motes_init = 1;
@@ -83,16 +79,14 @@ void vfx_destroy(VfxSystem *vfx) {
     memset(vfx, 0, sizeof(*vfx));
 }
 
-void vfx_add_trauma(VfxSystem *vfx, float amount) {
+static void vfx_add_trauma(VfxSystem *vfx, float amount) {
     if (!vfx || amount <= 0.0f) return;
-    vfx->shake_trauma += amount;
-    if (vfx->shake_trauma > 1.0f) vfx->shake_trauma = 1.0f;
+    vfx->shake_trauma = clamp01(vfx->shake_trauma + amount);
 }
 
 void vfx_update(VfxSystem *vfx, World *world, float dt, int sim_running) {
     if (!vfx) return;
-    if (dt < 0.0f) dt = 0.0f;
-    if (dt > 0.05f) dt = 0.05f;
+    dt = clampf(dt, 0.0f, 0.05f);
     vfx->time_s += dt;
 
     if (!vfx->motes_init) vfx_init_motes(vfx);
@@ -331,7 +325,7 @@ void vfx_update(VfxSystem *vfx, World *world, float dt, int sim_running) {
         if (st == AGENT_ACTIVE && frame_dust < 32) {
             float spd_ms = sqrtf(sw->vx[i] * sw->vx[i] + sw->vy[i] * sw->vy[i]) * inv_S;
             if (sw->unit_type[i] == UNIT_CAVALRY && spd_ms > 2.4f) {
-                if (vfx_rand01(vfx) < dt * 11.0f) {
+                if (xorshift32_unit(&vfx->rng) < dt * 11.0f) {
                     float dir = sw->render_facing[i];
                     VfxParticle dp = {
                         .x = x - cosf(dir) * rad * 1.6f + vfx_rand_range(vfx, -2.0f, 2.0f),
@@ -350,7 +344,7 @@ void vfx_update(VfxSystem *vfx, World *world, float dt, int sim_running) {
                     vfx_spawn_particle(vfx, &dp);
                     frame_dust++;
                 }
-            } else if (spd_ms > 1.05f && vfx_rand01(vfx) < dt * 0.45f) {
+            } else if (spd_ms > 1.05f && xorshift32_unit(&vfx->rng) < dt * 0.45f) {
                 VfxParticle dp = {
                     .x = x + vfx_rand_range(vfx, -2.0f, 2.0f),
                     .y = y + vfx_rand_range(vfx, -2.0f, 2.0f),
@@ -381,7 +375,7 @@ void vfx_update(VfxSystem *vfx, World *world, float dt, int sim_running) {
         float x0, y0, x1, y1, prog = 0.0f;
         uint8_t fac = 0;
         if (world_arrow_info(world, a, &x0, &y0, &x1, &y1, &prog, &fac) && prog > 0.94f) {
-            if (vfx_rand01(vfx) < 0.35f) {
+            if (xorshift32_unit(&vfx->rng) < 0.35f) {
                 float ang = atan2f(y1 - y0, x1 - x0);
                 vfx_spawn_decal(vfx, x1, y1, ang, 4.5f, 0.65f, 1, fac);
             }

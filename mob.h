@@ -71,6 +71,7 @@ float  world_randf(World *world);
 float  world_randf_range(World *world, float a, float b);
 void   world_set_gravity(World *world, float gravity);
 void   world_add_wall(World *world, float x1, float y1, float x2, float y2);
+void   world_add_wall_box(World *world, float x0, float y0, float x1, float y1);
 void   world_bump_walls(World *world);
 void   world_add_agent(World *world, float r, float x, float y, float vx, float vy);
 /* Place one agent of a mob at an exact point. Returns 1 if it was added. */
@@ -103,8 +104,11 @@ MobId  world_agent_mob(const World *world, size_t agent);
 int    world_mob_slots(void);
 bool   mob_alive(const World *world, MobId id);
 MobParams mob_params(const World *world, MobId id);
+MobParams mob_params_unit(uint8_t unit_type, float S, uint32_t colour);
 bool   mob_goal_point(const World *world, MobId id, Vec2 *out);
 void   mob_rgb(const World *world, MobId id, uint8_t *r, uint8_t *g, uint8_t *b);
+int    mob_first_agent(const World *world, MobId id);
+int    mob_centroid(const World *world, MobId id, float *cx, float *cy);
 
 void   agentset_free(AgentSet *set);
 
@@ -345,6 +349,9 @@ int      world_king_pinned(const World *world, uint8_t faction);
 int      world_king_abandoned(const World *world, uint8_t faction);
 int      world_leaders_alive(const World *world, uint8_t faction);
 void     world_faction_stats(const World *world, uint8_t faction, int *active, int *routing, int *dead);
+void     world_faction_combat_count(const World *world, uint8_t faction, int *out_active, int *out_total);
+const char *mob_shape_name(int shape);
+const char *mob_doctrine_name(int doctrine);
 int      world_arrow_count(const World *world);
 int      world_arrow_info(const World *world, int idx, float *x0, float *y0, float *x1, float *y1,
                           float *progress, uint8_t *faction);
@@ -420,6 +427,29 @@ typedef struct {
     int has_target_mob; /* 1 = explicit pursuit/focus-fire target (including routing units) */
     MobId target_mob;
 } WegoOrder;
+
+static inline WegoOrder wego_order_make(uint8_t faction, int cmd_node, MobId mob_id,
+                                        Vec2 anchor, float facing_rad,
+                                        int shape, float frontage_m, int target_ranks,
+                                        float spacing_m, int doctrine, float delay_s) {
+    WegoOrder o;
+    o.active = 1;
+    o.faction = faction;
+    o.cmd_node = cmd_node;
+    o.mob_id = mob_id;
+    o.anchor = anchor;
+    o.facing_rad = facing_rad;
+    o.shape = shape;
+    o.frontage_m = frontage_m;
+    o.target_ranks = target_ranks;
+    o.spacing_m = spacing_m;
+    o.doctrine = doctrine;
+    o.delay_s = delay_s;
+    o.persisted = 0;
+    o.has_target_mob = 0;
+    o.target_mob = MOB_NONE;
+    return o;
+}
 
 void  world_wego_set_phase(World *world, int phase, int turn_number, int steps_left);
 int   world_wego_phase(const World *world);

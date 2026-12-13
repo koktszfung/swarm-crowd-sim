@@ -1,3 +1,4 @@
+#include "common.h"
 #include "scenario.h"
 #include "scene_draw.h"
 #include "portrait_draw.h"
@@ -26,7 +27,6 @@ static void style_init(void) {
         "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
         "C:\\Windows\\Fonts\\times.ttf",
-        "C:\\Windows\\Fonts\\times.ttf",
     };
     const char *sans[] = {
         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
@@ -41,11 +41,6 @@ static void style_init(void) {
         tiny_font = TTF_OpenFont(sans[i], 11);
 }
 
-static inline void blend(uint8_t *rgb, int w, int h, int x, int y,
-                         uint8_t r, uint8_t g, uint8_t b, float a) {
-    scene_rgb_blend(rgb, w, h, x, y, r, g, b, a);
-}
-
 static void fill(uint8_t *rgb, int w, int h, uint8_t r, uint8_t g, uint8_t b) {
     for (int i = 0; i < w * h; ++i) {
         rgb[(size_t)i * 3u] = r;
@@ -54,35 +49,7 @@ static void fill(uint8_t *rgb, int w, int h, uint8_t r, uint8_t g, uint8_t b) {
     }
 }
 
-static void disk_a(uint8_t *rgb, int w, int h, float cx, float cy, float radius,
-                   uint8_t r, uint8_t g, uint8_t b, float alpha) {
-    if (alpha <= 0.0f || radius <= 0.05f) return;
-    int x0 = (int)floorf(cx - radius - 1.0f);
-    int x1 = (int)ceilf(cx + radius + 1.0f);
-    int y0 = (int)floorf(cy - radius - 1.0f);
-    int y1 = (int)ceilf(cy + radius + 1.0f);
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 >= w) x1 = w - 1;
-    if (y1 >= h) y1 = h - 1;
-    for (int y = y0; y <= y1; ++y) {
-        for (int x = x0; x <= x1; ++x) {
-            float dx = (float)x + 0.5f - cx;
-            float dy = (float)y + 0.5f - cy;
-            float d = sqrtf(dx * dx + dy * dy);
-            float a = radius + 0.6f - d;
-            if (a > 1.0f) a = 1.0f;
-            if (a > 0.0f) blend(rgb, w, h, x, y, r, g, b, a * alpha);
-        }
-    }
-}
-
-static void disk(uint8_t *rgb, int w, int h, float cx, float cy, float radius,
-                 uint8_t r, uint8_t g, uint8_t b) {
-    disk_a(rgb, w, h, cx, cy, radius, r, g, b, 1.0f);
-}
-
-static void thick_line_a(uint8_t *rgb, int w, int h, float x0, float y0, float x1, float y1,
+static void thick_line_a(const SoftCanvas *c, float x0, float y0, float x1, float y1,
                          float width, uint8_t r, uint8_t g, uint8_t b, float alpha) {
     if (alpha <= 0.0f) return;
     float dx = x1 - x0;
@@ -94,7 +61,7 @@ static void thick_line_a(uint8_t *rgb, int w, int h, float x0, float y0, float x
         float rad = width * 0.5f;
         for (int i = 0; i <= steps; ++i) {
             float t = (float)i / (float)steps;
-            disk_a(rgb, w, h, x0 + dx * t, y0 + dy * t, rad, r, g, b, 1.0f);
+            soft_canvas_fill_circle(c, x0 + dx * t, y0 + dy * t, rad, r, g, b, 255);
         }
         return;
     }
@@ -106,35 +73,23 @@ static void thick_line_a(uint8_t *rgb, int w, int h, float x0, float y0, float x
     int by1 = (int)ceilf((y0 > y1 ? y0 : y1) + rad + 1.0f);
     if (bx0 < 0) bx0 = 0;
     if (by0 < 0) by0 = 0;
-    if (bx1 >= w) bx1 = w - 1;
-    if (by1 >= h) by1 = h - 1;
-    float len2 = dx * dx + dy * dy;
+    if (bx1 >= c->w) bx1 = c->w - 1;
+    if (by1 >= c->h) by1 = c->h - 1;
     for (int y = by0; y <= by1; ++y) {
         float py = (float)y + 0.5f;
         for (int x = bx0; x <= bx1; ++x) {
             float px = (float)x + 0.5f;
-            float t = (len2 > 1e-6f) ? (((px - x0) * dx + (py - y0) * dy) / len2) : 0.0f;
-            if (t < 0.0f) t = 0.0f;
-            else if (t > 1.0f) t = 1.0f;
-            float cx = x0 + dx * t;
-            float cy = y0 + dy * t;
-            float d = sqrtf((px - cx) * (px - cx) + (py - cy) * (py - cy));
-            float cov = rad + 0.55f - d;
-            if (cov > 1.0f) cov = 1.0f;
-            if (cov > 0.0f) blend(rgb, w, h, x, y, r, g, b, cov * alpha);
+            float d = sqrtf(point_seg_dist_sq(px, py, x0, y0, x1, y1, NULL, NULL));
+            float cov = clamp01(rad + 0.55f - d);
+            if (cov > 0.0f) scene_rgb_blend(c->buf, c->w, c->h, x, y, r, g, b, cov * alpha);
         }
     }
 }
 
-static void thick_line(uint8_t *rgb, int w, int h, float x0, float y0, float x1, float y1,
-                       float width, uint8_t r, uint8_t g, uint8_t b) {
-    thick_line_a(rgb, w, h, x0, y0, x1, y1, width, r, g, b, 1.0f);
-}
-
-static void ring_arc_a(uint8_t *rgb, int w, int h, float cx, float cy, float radius, float frac,
+static void ring_arc_a(const SoftCanvas *c, float cx, float cy, float radius, float frac,
                        float thick, uint8_t r, uint8_t g, uint8_t b, float alpha) {
     if (frac <= 0.0f || alpha <= 0.0f) return;
-    if (frac > 1.0f) frac = 1.0f;
+    frac = clamp01(frac);
     int segs = (int)(36.0f * frac);
     if (segs < 4) segs = 4;
     float a0 = -1.5707963f; /* 12 o'clock */
@@ -142,70 +97,11 @@ static void ring_arc_a(uint8_t *rgb, int w, int h, float cx, float cy, float rad
     for (int s = 0; s < segs; ++s) {
         float t0 = a0 + span * ((float)s / (float)segs);
         float t1 = a0 + span * ((float)(s + 1) / (float)segs);
-        thick_line_a(rgb, w, h,
+        thick_line_a(c,
                      cx + cosf(t0) * radius, cy + sinf(t0) * radius,
                      cx + cosf(t1) * radius, cy + sinf(t1) * radius,
                      thick, r, g, b, alpha);
     }
-}
-
-static void ring_arc(uint8_t *rgb, int w, int h, float cx, float cy, float radius, float frac,
-                     float thick, uint8_t r, uint8_t g, uint8_t b) {
-    ring_arc_a(rgb, w, h, cx, cy, radius, frac, thick, r, g, b, 1.0f);
-}
-
-static int point_in_poly(float sx, float sy, const float *xs, const float *ys, int n) {
-    int inside = 0;
-    for (int i = 0, j = n - 1; i < n; j = i++) {
-        float yi = ys[i], yj = ys[j];
-        if ((yi > sy) != (yj > sy)) {
-            float xint = xs[i] + (sy - yi) * (xs[j] - xs[i]) / (yj - yi);
-            if (sx < xint) inside = !inside;
-        }
-    }
-    return inside;
-}
-
-static void poly_a(uint8_t *rgb, int w, int h, const float *xs, const float *ys, int n,
-                   uint8_t r, uint8_t g, uint8_t b, float alpha) {
-    if (!xs || !ys || n < 3 || alpha <= 0.0f) return;
-    float min_x = xs[0], max_x = xs[0], min_y = ys[0], max_y = ys[0];
-    for (int i = 1; i < n; ++i) {
-        if (xs[i] < min_x) min_x = xs[i];
-        if (xs[i] > max_x) max_x = xs[i];
-        if (ys[i] < min_y) min_y = ys[i];
-        if (ys[i] > max_y) max_y = ys[i];
-    }
-    int x0 = (int)floorf(min_x);
-    int x1 = (int)ceilf(max_x);
-    int y0 = (int)floorf(min_y);
-    int y1 = (int)ceilf(max_y);
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 >= w) x1 = w - 1;
-    if (y1 >= h) y1 = h - 1;
-    static const float off[2] = { 0.25f, 0.75f };
-    for (int py = y0; py <= y1; ++py) {
-        for (int px = x0; px <= x1; ++px) {
-            int hits = 0;
-            for (int sy = 0; sy < 2; ++sy) {
-                for (int sx = 0; sx < 2; ++sx) {
-                    if (point_in_poly((float)px + off[sx], (float)py + off[sy], xs, ys, n)) hits++;
-                }
-            }
-            if (hits > 0) {
-                blend(rgb, w, h, px, py, r, g, b, (float)hits * 0.25f * alpha);
-            }
-        }
-    }
-}
-
-static void fill_rect_a(uint8_t *rgb, int w, int h, float rx, float ry, float rw, float rh,
-                        uint8_t r, uint8_t g, uint8_t b, float alpha) {
-    if (rw <= 0.0f || rh <= 0.0f || alpha <= 0.0f) return;
-    float xs[4] = { rx, rx + rw, rx + rw, rx };
-    float ys[4] = { ry, ry, ry + rh, ry + rh };
-    poly_a(rgb, w, h, xs, ys, 4, r, g, b, alpha);
 }
 
 static void rounded_fill(uint8_t *rgb, int w, int h, int x, int y, int bw, int bh, int rad,
@@ -222,11 +118,10 @@ static void rounded_fill(uint8_t *rgb, int w, int h, int x, int y, int bw, int b
                 float dx = (float)ix + 0.5f - cx;
                 float dy = (float)iy + 0.5f - cy;
                 float d = sqrtf(dx * dx + dy * dy);
-                float a = (float)rad + 0.4f - d;
-                if (a > 1.0f) a = 1.0f;
-                if (a > 0.0f) blend(rgb, w, h, x + ix, y + iy, r, g, b, a);
+                float a = clamp01((float)rad + 0.4f - d);
+                if (a > 0.0f) scene_rgb_blend(rgb, w, h, x + ix, y + iy, r, g, b, a);
             } else {
-                blend(rgb, w, h, x + ix, y + iy, r, g, b, 1.0f);
+                scene_rgb_blend(rgb, w, h, x + ix, y + iy, r, g, b, 1.0f);
             }
         }
     }
@@ -246,14 +141,14 @@ static void blit_text(uint8_t *rgb, int w, int h, TTF_Font *font, const char *te
             memcpy(&pix, row + (size_t)ix * (size_t)bpp, (size_t)bpp);
             uint8_t pr, pg, pb, pa;
             SDL_GetRGBA(pix, surf->format, &pr, &pg, &pb, &pa);
-            if (pa) blend(rgb, w, h, x + ix, y + iy, pr, pg, pb, pa / 255.0f);
+            if (pa) scene_rgb_blend(rgb, w, h, x + ix, y + iy, pr, pg, pb, pa / 255.0f);
         }
     }
     SDL_UnlockSurface(surf);
     SDL_FreeSurface(surf);
 }
 
-static void sparkline(uint8_t *rgb, int w, int h, int x, int y, int bw, int bh,
+static void sparkline(const SoftCanvas *c, int x, int y, int bw, int bh,
                       const float *v, int n) {
     if (n < 2) return;
     float lo = v[0], hi = v[0];
@@ -268,95 +163,40 @@ static void sparkline(uint8_t *rgb, int w, int h, int x, int y, int bw, int bh,
         float x1 = (float)x + (float)i / (float)(n - 1) * (float)bw;
         float y0 = (float)(y + bh) - (v[i - 1] - lo) / span * (float)bh;
         float y1 = (float)(y + bh) - (v[i] - lo) / span * (float)bh;
-        thick_line(rgb, w, h, x0, y0, x1, y1, 1.6f, 43, 58, 103);
+        thick_line_a(c, x0, y0, x1, y1, 1.6f, 43, 58, 103, 1.0f);
     }
 }
 
-typedef struct {
-    uint8_t *rgb;
-    int w, h;
-} PpmCtx;
-
 static void ppm_fill_bg(void *v, uint8_t r, uint8_t g, uint8_t b) {
-    PpmCtx *c = (PpmCtx *)v;
-    fill(c->rgb, c->w, c->h, r, g, b);
+    SoftCanvas *c = (SoftCanvas *)v;
+    fill(c->buf, c->w, c->h, r, g, b);
 }
 
 static void ppm_blit_rgb(void *v, const uint8_t *src, int w, int h) {
-    PpmCtx *c = (PpmCtx *)v;
+    SoftCanvas *c = (SoftCanvas *)v;
     if (src && w == c->w && h == c->h) {
-        memcpy(c->rgb, src, (size_t)w * (size_t)h * 3u);
+        memcpy(c->buf, src, (size_t)w * (size_t)h * 3u);
     }
-}
-
-static void ppm_disk(void *v, float x, float y, float r, uint8_t R, uint8_t G, uint8_t B) {
-    PpmCtx *c = (PpmCtx *)v;
-    disk(c->rgb, c->w, c->h, x, y, r, R, G, B);
-}
-
-static void ppm_thick_line(void *v, float x0, float y0, float x1, float y1, float thick,
-                           uint8_t R, uint8_t G, uint8_t B) {
-    PpmCtx *c = (PpmCtx *)v;
-    thick_line(c->rgb, c->w, c->h, x0, y0, x1, y1, thick, R, G, B);
-}
-
-static void ppm_ring_arc(void *v, float x, float y, float rad, float frac, float thick,
-                         uint8_t R, uint8_t G, uint8_t B) {
-    PpmCtx *c = (PpmCtx *)v;
-    ring_arc(c->rgb, c->w, c->h, x, y, rad, frac, thick, R, G, B);
 }
 
 static void ppm_disk_a(void *v, float x, float y, float r,
                        uint8_t R, uint8_t G, uint8_t B, uint8_t A) {
-    PpmCtx *c = (PpmCtx *)v;
-    disk_a(c->rgb, c->w, c->h, x, y, r, R, G, B, (float)A * (1.0f / 255.0f));
+    soft_canvas_fill_circle((const SoftCanvas *)v, x, y, r, R, G, B, A);
 }
 
 static void ppm_thick_line_a(void *v, float x0, float y0, float x1, float y1, float thick,
                              uint8_t R, uint8_t G, uint8_t B, uint8_t A) {
-    PpmCtx *c = (PpmCtx *)v;
-    thick_line_a(c->rgb, c->w, c->h, x0, y0, x1, y1, thick, R, G, B, (float)A * (1.0f / 255.0f));
+    thick_line_a((const SoftCanvas *)v, x0, y0, x1, y1, thick, R, G, B, (float)A * (1.0f / 255.0f));
 }
 
 static void ppm_ring_arc_a(void *v, float x, float y, float rad, float frac, float thick,
                            uint8_t R, uint8_t G, uint8_t B, uint8_t A) {
-    PpmCtx *c = (PpmCtx *)v;
-    ring_arc_a(c->rgb, c->w, c->h, x, y, rad, frac, thick, R, G, B, (float)A * (1.0f / 255.0f));
+    ring_arc_a((const SoftCanvas *)v, x, y, rad, frac, thick, R, G, B, (float)A * (1.0f / 255.0f));
 }
 
 static void ppm_poly_a(void *v, const float *xs, const float *ys, int n,
                        uint8_t R, uint8_t G, uint8_t B, uint8_t A) {
-    PpmCtx *c = (PpmCtx *)v;
-    poly_a(c->rgb, c->w, c->h, xs, ys, n, R, G, B, (float)A * (1.0f / 255.0f));
-}
-
-/* Phase V4: Software PPM PortraitDrawOps adapter */
-static void ppm_pt_fill_poly(void *v, const float *xs, const float *ys, int n,
-                             uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-    PpmCtx *c = (PpmCtx *)v;
-    poly_a(c->rgb, c->w, c->h, xs, ys, n, r, g, b, (float)a * (1.0f / 255.0f));
-}
-
-static void ppm_pt_fill_rect(void *v, float x, float y, float w, float h,
-                             uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-    PpmCtx *c = (PpmCtx *)v;
-    fill_rect_a(c->rgb, c->w, c->h, x, y, w, h, r, g, b, (float)a * (1.0f / 255.0f));
-}
-
-static void ppm_pt_stroke_rect(void *v, float x, float y, float w, float h, float thick,
-                               uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-    if (w <= 0.0f || h <= 0.0f || thick <= 0.0f || a == 0) return;
-    float t = thick;
-    ppm_pt_fill_rect(v, x, y, w, t, r, g, b, a);
-    ppm_pt_fill_rect(v, x, y + h - t, w, t, r, g, b, a);
-    ppm_pt_fill_rect(v, x, y + t, t, fmaxf(0.0f, h - 2.0f * t), r, g, b, a);
-    ppm_pt_fill_rect(v, x + w - t, y + t, t, fmaxf(0.0f, h - 2.0f * t), r, g, b, a);
-}
-
-static void ppm_pt_fill_circle(void *v, float cx, float cy, float rad,
-                               uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-    PpmCtx *c = (PpmCtx *)v;
-    disk_a(c->rgb, c->w, c->h, cx, cy, rad, r, g, b, (float)a * (1.0f / 255.0f));
+    soft_canvas_fill_poly((const SoftCanvas *)v, xs, ys, n, R, G, B, A);
 }
 
 static const char *portrait_mood_tag(PortraitMood m) {
@@ -367,14 +207,11 @@ static const char *portrait_mood_tag(PortraitMood m) {
 
 static int frame_render_rgb(uint8_t *rgb, int w, int h, World *world, const Scenario *scenario, int step) {
     style_init();
-    PpmCtx ctx = { rgb, w, h };
+    SoftCanvas ctx = { rgb, w, h, 3 };
     DrawOps ops = {
         &ctx,
         ppm_fill_bg,
         ppm_blit_rgb,
-        ppm_disk,
-        ppm_thick_line,
-        ppm_ring_arc,
         ppm_disk_a,
         ppm_thick_line_a,
         ppm_ring_arc_a,
@@ -383,8 +220,8 @@ static int frame_render_rgb(uint8_t *rgb, int w, int h, World *world, const Scen
     scene_draw_world(&ops, world, scenario, 0);
 
     /* Sleek dark obsidian & antique-gold top war-room banner */
-    fill_rect_a(rgb, w, h, 0.0f, 0.0f, (float)w, 50.0f, 12, 15, 22, 0.88f);
-    fill_rect_a(rgb, w, h, 0.0f, 49.0f, (float)w, 1.5f, 186, 154, 92, 0.85f);
+    soft_canvas_fill_rect(&ctx, 0.0f, 0.0f, (float)w, 50.0f, 12, 15, 22, clamp255(0.88f * 255.0f));
+    soft_canvas_fill_rect(&ctx, 0.0f, 49.0f, (float)w, 1.5f, 186, 154, 92, clamp255(0.85f * 255.0f));
 
     int is_combat = world_combat_enabled(world);
     SceneHud hud;
@@ -392,7 +229,7 @@ static int frame_render_rgb(uint8_t *rgb, int w, int h, World *world, const Scen
 
     if (serif_font) {
         SDL_Color gold_ivory = {244, 238, 224, 255};
-        fill_rect_a(rgb, w, h, 14.0f, 10.0f, 3.0f, 22.0f, 224, 186, 106, 0.95f);
+        soft_canvas_fill_rect(&ctx, 14.0f, 10.0f, 3.0f, 22.0f, 224, 186, 106, clamp255(0.95f * 255.0f));
         blit_text(rgb, w, h, serif_font, hud.title, 24, 6, gold_ivory);
     }
 
@@ -428,15 +265,13 @@ static int frame_render_rgb(uint8_t *rgb, int w, int h, World *world, const Scen
         int tot = ba + br + ra + rr;
         if (tot > 0) {
             float fw = (float)w * (float)(ba + br) / (float)tot;
-            fill_rect_a(rgb, w, h, 0.0f, 46.0f, fw, 3.0f, 74, 154, 248, 0.96f);
-            fill_rect_a(rgb, w, h, fw, 46.0f, (float)w - fw, 3.0f, 224, 72, 68, 0.96f);
-            fill_rect_a(rgb, w, h, (float)w * 0.5f - 1.0f, 44.0f, 2.0f, 6.0f, 248, 218, 134, 0.95f);
+            soft_canvas_fill_rect(&ctx, 0.0f, 46.0f, fw, 3.0f, 74, 154, 248, clamp255(0.96f * 255.0f));
+            soft_canvas_fill_rect(&ctx, fw, 46.0f, (float)w - fw, 3.0f, 224, 72, 68, clamp255(0.96f * 255.0f));
+            soft_canvas_fill_rect(&ctx, (float)w * 0.5f - 1.0f, 44.0f, 2.0f, 6.0f, 248, 218, 134, clamp255(0.95f * 255.0f));
         }
 
         /* Studio Painted Chiaroscuro General Portraits */
-        PortraitDrawOps pops = {
-            &ctx, ppm_pt_fill_poly, ppm_pt_fill_rect, ppm_pt_stroke_rect, ppm_pt_fill_circle
-        };
+        PortraitDrawOps pops = soft_canvas_portrait_ops(&ctx);
         float psize = 76.0f;
         float py = 60.0f;
         float bx = 14.0f;
@@ -446,8 +281,8 @@ static int frame_render_rgb(uint8_t *rgb, int w, int h, World *world, const Scen
         portrait_draw_general(&pops, bx, py, psize, psize, 1, PORTRAIT_ARCH_STRATEGIST, b_mood, 0.0f);
         portrait_draw_general(&pops, rx, py, psize, psize, 2, PORTRAIT_ARCH_WARLORD,    r_mood, 0.0f);
 
-        fill_rect_a(rgb, w, h, bx, py + psize + 2.0f, psize, 16.0f, 14, 18, 28, 0.92f);
-        fill_rect_a(rgb, w, h, rx, py + psize + 2.0f, psize, 16.0f, 26, 14, 18, 0.92f);
+        soft_canvas_fill_rect(&ctx, bx, py + psize + 2.0f, psize, 16.0f, 14, 18, 28, clamp255(0.92f * 255.0f));
+        soft_canvas_fill_rect(&ctx, rx, py + psize + 2.0f, psize, 16.0f, 26, 14, 18, clamp255(0.92f * 255.0f));
         if (tiny_font) {
             const char *bm = portrait_mood_tag(b_mood);
             const char *rm = portrait_mood_tag(r_mood);
@@ -467,7 +302,7 @@ static int frame_render_rgb(uint8_t *rgb, int w, int h, World *world, const Scen
         }
     } else if (sans_font) {
         rounded_fill(rgb, w, h, w - 210, 58, 192, 68, 8, 18, 22, 32);
-        sparkline(rgb, w, h, w - 196, 94, 160, 24, hud.spark, hud.spark_n);
+        sparkline(&ctx, w - 196, 94, 160, 24, hud.spark, hud.spark_n);
     }
 
     /* Sleek auto-sized obsidian caption ribbon at bottom (never overflows!) */
@@ -478,8 +313,8 @@ static int frame_render_rgb(uint8_t *rgb, int w, int h, World *world, const Scen
         if (cap_w > w - 32) cap_w = w - 32;
         int cap_x = (w - cap_w) / 2;
         int cap_y = h - 32;
-        fill_rect_a(rgb, w, h, (float)cap_x, (float)cap_y, (float)cap_w, 22.0f, 12, 15, 22, 0.86f);
-        fill_rect_a(rgb, w, h, (float)cap_x, (float)cap_y, (float)cap_w, 1.0f, 178, 148, 88, 0.72f);
+        soft_canvas_fill_rect(&ctx, (float)cap_x, (float)cap_y, (float)cap_w, 22.0f, 12, 15, 22, clamp255(0.86f * 255.0f));
+        soft_canvas_fill_rect(&ctx, (float)cap_x, (float)cap_y, (float)cap_w, 1.0f, 178, 148, 88, clamp255(0.72f * 255.0f));
         SDL_Color ivory = {224, 218, 204, 255};
         blit_text(rgb, w, h, tiny_font ? tiny_font : sans_font, hud.caption,
                   cap_x + (cap_w - cap_tw) / 2, cap_y + (22 - cap_th) / 2, ivory);
@@ -494,17 +329,9 @@ int frame_write_ppm(const char *path, World *world, const Scenario *scenario, in
     uint8_t *rgb = malloc((size_t)w * (size_t)h * 3u);
     if (!rgb) return 0;
     frame_render_rgb(rgb, w, h, world, scenario, step);
-    FILE *fp = fopen(path, "wb");
-    if (!fp) {
-        free(rgb);
-        return 0;
-    }
-    fprintf(fp, "P6\n%d %d\n255\n", w, h);
-    size_t n = (size_t)w * (size_t)h * 3u;
-    size_t wrote = fwrite(rgb, 1, n, fp);
-    fclose(fp);
+    int ok = write_ppm_rgb24(path, rgb, w, h) ? 1 : 0;
     free(rgb);
-    return wrote == n;
+    return ok;
 }
 
 int frame_fill(uint8_t *dst, int dw, int dh, World *world, const Scenario *scenario, int step, int moblist) {

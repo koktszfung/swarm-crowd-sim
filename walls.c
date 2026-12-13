@@ -1,11 +1,5 @@
 #include "walls.h"
-
-static bool grow_float_array(float **ptr, size_t count) {
-    float *grown = realloc(*ptr, sizeof(*grown) * count);
-    if (!grown) return false;
-    *ptr = grown;
-    return true;
-}
+#include <string.h>
 
 Walls* walls_create(size_t initial_capacity) {
     if (initial_capacity == 0) {
@@ -40,10 +34,10 @@ bool walls_reserve(Walls *walls, size_t extra_capacity) {
     size_t new_capacity = walls->capacity + extra_capacity;
     if (new_capacity < walls->capacity * 2) new_capacity = walls->capacity * 2;  // exponential growth
 
-    if (!grow_float_array(&walls->x1, new_capacity) ||
-        !grow_float_array(&walls->y1, new_capacity) ||
-        !grow_float_array(&walls->x2, new_capacity) ||
-        !grow_float_array(&walls->y2, new_capacity)) {
+    if (!GROW_ARRAY(walls->x1, new_capacity) ||
+        !GROW_ARRAY(walls->y1, new_capacity) ||
+        !GROW_ARRAY(walls->x2, new_capacity) ||
+        !GROW_ARRAY(walls->y2, new_capacity)) {
         fprintf(stderr, "Failed to grow Walls\n");
         return false;
     }
@@ -79,10 +73,22 @@ void walls_destroy(Walls *walls) {
     free(walls);
 }
 
-static int clamp_int(int v, int lo, int hi) {
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return v;
+static inline void walls_bbox_cells(const Walls *walls,
+                                    float minx, float maxx, float miny, float maxy,
+                                    int *cx0, int *cx1, int *cy0, int *cy1) {
+    float inv = 1.0f / walls->grid_cell;
+    *cx0 = clampi((int)floorf((minx - walls->grid_x0) * inv), 0, walls->grid_w - 1);
+    *cx1 = clampi((int)floorf((maxx - walls->grid_x0) * inv), 0, walls->grid_w - 1);
+    *cy0 = clampi((int)floorf((miny - walls->grid_y0) * inv), 0, walls->grid_h - 1);
+    *cy1 = clampi((int)floorf((maxy - walls->grid_y0) * inv), 0, walls->grid_h - 1);
+}
+
+static inline void wall_seg_cells(const Walls *walls, size_t i,
+                                  int *cx0, int *cx1, int *cy0, int *cy1) {
+    walls_bbox_cells(walls,
+                     fminf(walls->x1[i], walls->x2[i]), fmaxf(walls->x1[i], walls->x2[i]),
+                     fminf(walls->y1[i], walls->y2[i]), fmaxf(walls->y1[i], walls->y2[i]),
+                     cx0, cx1, cy0, cy1);
 }
 
 void walls_build_grid(Walls *walls, float cell_size) {
@@ -97,25 +103,17 @@ void walls_build_grid(Walls *walls, float cell_size) {
     float minx = walls->x1[0], maxx = walls->x1[0];
     float miny = walls->y1[0], maxy = walls->y1[0];
     for (size_t i = 0; i < walls->count; ++i) {
-        if (walls->x1[i] < minx) minx = walls->x1[i];
-        if (walls->x1[i] > maxx) maxx = walls->x1[i];
-        if (walls->x2[i] < minx) minx = walls->x2[i];
-        if (walls->x2[i] > maxx) maxx = walls->x2[i];
-        if (walls->y1[i] < miny) miny = walls->y1[i];
-        if (walls->y1[i] > maxy) maxy = walls->y1[i];
-        if (walls->y2[i] < miny) miny = walls->y2[i];
-        if (walls->y2[i] > maxy) maxy = walls->y2[i];
+        minx = fminf(minx, fminf(walls->x1[i], walls->x2[i]));
+        maxx = fmaxf(maxx, fmaxf(walls->x1[i], walls->x2[i]));
+        miny = fminf(miny, fminf(walls->y1[i], walls->y2[i]));
+        maxy = fmaxf(maxy, fmaxf(walls->y1[i], walls->y2[i]));
     }
     float pad = cell_size;
     walls->grid_cell = cell_size;
     walls->grid_x0 = minx - pad;
     walls->grid_y0 = miny - pad;
-    int gw = (int)ceilf((maxx - minx + 2.0f * pad) / cell_size);
-    int gh = (int)ceilf((maxy - miny + 2.0f * pad) / cell_size);
-    if (gw < 1) gw = 1;
-    if (gh < 1) gh = 1;
-    if (gw > 512) gw = 512;
-    if (gh > 512) gh = 512;
+    int gw = clampi((int)ceilf((maxx - minx + 2.0f * pad) / cell_size), 1, 512);
+    int gh = clampi((int)ceilf((maxy - miny + 2.0f * pad) / cell_size), 1, 512);
     walls->grid_w = gw;
     walls->grid_h = gh;
 
@@ -129,14 +127,8 @@ void walls_build_grid(Walls *walls, float cell_size) {
     }
 
     for (size_t i = 0; i < walls->count; ++i) {
-        float sx0 = fminf(walls->x1[i], walls->x2[i]);
-        float sx1 = fmaxf(walls->x1[i], walls->x2[i]);
-        float sy0 = fminf(walls->y1[i], walls->y2[i]);
-        float sy1 = fmaxf(walls->y1[i], walls->y2[i]);
-        int cx0 = clamp_int((int)floorf((sx0 - walls->grid_x0) / cell_size), 0, gw - 1);
-        int cx1 = clamp_int((int)floorf((sx1 - walls->grid_x0) / cell_size), 0, gw - 1);
-        int cy0 = clamp_int((int)floorf((sy0 - walls->grid_y0) / cell_size), 0, gh - 1);
-        int cy1 = clamp_int((int)floorf((sy1 - walls->grid_y0) / cell_size), 0, gh - 1);
+        int cx0, cx1, cy0, cy1;
+        wall_seg_cells(walls, i, &cx0, &cx1, &cy0, &cy1);
         for (int cy = cy0; cy <= cy1; ++cy) {
             for (int cx = cx0; cx <= cx1; ++cx) {
                 counts[(size_t)cy * (size_t)gw + (size_t)cx]++;
@@ -155,14 +147,8 @@ void walls_build_grid(Walls *walls, float cell_size) {
     }
 
     for (size_t i = 0; i < walls->count; ++i) {
-        float sx0 = fminf(walls->x1[i], walls->x2[i]);
-        float sx1 = fmaxf(walls->x1[i], walls->x2[i]);
-        float sy0 = fminf(walls->y1[i], walls->y2[i]);
-        float sy1 = fmaxf(walls->y1[i], walls->y2[i]);
-        int cx0 = clamp_int((int)floorf((sx0 - walls->grid_x0) / cell_size), 0, gw - 1);
-        int cx1 = clamp_int((int)floorf((sx1 - walls->grid_x0) / cell_size), 0, gw - 1);
-        int cy0 = clamp_int((int)floorf((sy0 - walls->grid_y0) / cell_size), 0, gh - 1);
-        int cy1 = clamp_int((int)floorf((sy1 - walls->grid_y0) / cell_size), 0, gh - 1);
+        int cx0, cx1, cy0, cy1;
+        wall_seg_cells(walls, i, &cx0, &cx1, &cy0, &cy1);
         for (int cy = cy0; cy <= cy1; ++cy) {
             for (int cx = cx0; cx <= cx1; ++cx) {
                 size_t c = (size_t)cy * (size_t)gw + (size_t)cx;
@@ -179,7 +165,7 @@ void walls_build_grid(Walls *walls, float cell_size) {
     walls->grid_valid = 1;
 }
 
-static float cross2(float ax, float ay, float bx, float by) {
+static inline float cross2(float ax, float ay, float bx, float by) {
     return ax * by - ay * bx;
 }
 
@@ -286,37 +272,30 @@ static bool sweep_circle_segment(float px, float py, float mx, float my, float r
 
 float repel_wall_helbing(Swarm *swarm, size_t a, float x1, float y1, float x2, float y2,
                          float k, float c, float mu, float kappa, float A_w, float B_w, float dt) {
-    float sx = x2 - x1;
-    float sy = y2 - y1;
-    float len2 = sx * sx + sy * sy;
-    float t = 0.0f;
-    if (len2 > 1e-12f) {
-        t = ((swarm->x[a] - x1) * sx + (swarm->y[a] - y1) * sy) / len2;
-        if (t < 0.0f) t = 0.0f;
-        else if (t > 1.0f) t = 1.0f;
-    }
-
-    float closest_x = x1 + t * sx;
-    float closest_y = y1 + t * sy;
-    float dx = closest_x - swarm->x[a];
-    float dy = closest_y - swarm->y[a];
-    float d2 = dx * dx + dy * dy;
+    float closest_x = 0.0f, closest_y = 0.0f;
+    float d2 = point_seg_dist_sq(swarm->x[a], swarm->y[a], x1, y1, x2, y2, &closest_x, &closest_y);
     float radius = swarm->r[a];
     float soc_reach = (A_w > 0.0f && B_w >= 0.05f) ? (radius + 6.0f * B_w) : radius;
     if (d2 >= soc_reach * soc_reach) return 0.0f;
 
+    float dx = closest_x - swarm->x[a];
+    float dy = closest_y - swarm->y[a];
     float d = sqrtf(d2);
     float nx, ny; /* unit vector from agent toward wall */
     if (d > 1e-6f) {
         nx = dx / d;
         ny = dy / d;
-    } else if (len2 > 1e-12f) {
-        float len = sqrtf(len2);
-        nx = -sy / len;
-        ny = sx / len;
     } else {
-        nx = 1.0f;
-        ny = 0.0f;
+        float sx = x2 - x1, sy = y2 - y1;
+        float len2 = sx * sx + sy * sy;
+        if (len2 > 1e-12f) {
+            float len = sqrtf(len2);
+            nx = -sy / len;
+            ny = sx / len;
+        } else {
+            nx = 1.0f;
+            ny = 0.0f;
+        }
     }
 
     float m = swarm->mass[a] > 1e-3f ? swarm->mass[a] : 1.0f;
@@ -376,10 +355,9 @@ float repel_walls_helbing(Swarm *swarm, size_t a, const Walls *walls,
         return total_fn;
     }
     float reach = swarm->r[a] + ((A_w > 0.0f && B_w >= 0.05f) ? 6.0f * B_w : 0.0f);
-    int cx0 = clamp_int((int)floorf((swarm->x[a] - reach - walls->grid_x0) / walls->grid_cell), 0, walls->grid_w - 1);
-    int cx1 = clamp_int((int)floorf((swarm->x[a] + reach - walls->grid_x0) / walls->grid_cell), 0, walls->grid_w - 1);
-    int cy0 = clamp_int((int)floorf((swarm->y[a] - reach - walls->grid_y0) / walls->grid_cell), 0, walls->grid_h - 1);
-    int cy1 = clamp_int((int)floorf((swarm->y[a] + reach - walls->grid_y0) / walls->grid_cell), 0, walls->grid_h - 1);
+    int cx0, cx1, cy0, cy1;
+    walls_bbox_cells(walls, swarm->x[a] - reach, swarm->x[a] + reach,
+                     swarm->y[a] - reach, swarm->y[a] + reach, &cx0, &cx1, &cy0, &cy1);
     size_t seen[64];
     int seen_n = 0;
     for (int cy = cy0; cy <= cy1; ++cy) {
@@ -401,55 +379,48 @@ float repel_walls_helbing(Swarm *swarm, size_t a, const Walls *walls,
     return total_fn;
 }
 
+static inline void sweep_wall_update(const Walls *walls, size_t w,
+                                     float x0, float y0, float mx, float my, float r,
+                                     bool *hit, float *best_t, float *nx, float *ny) {
+    float t, hx, hy;
+    if (sweep_circle_segment(x0, y0, mx, my, r,
+                             walls->x1[w], walls->y1[w], walls->x2[w], walls->y2[w],
+                             &t, &hx, &hy)) {
+        if (!*hit || t < *best_t) {
+            *best_t = t;
+            *nx = hx;
+            *ny = hy;
+            *hit = true;
+        }
+    }
+}
+
 void wall_block_tunnel(Swarm *swarm, size_t a, const Walls *walls, float x0, float y0) {
     float mx = swarm->x[a] - x0;
     float my = swarm->y[a] - y0;
     if (mx * mx + my * my < 1e-12f) return;
 
+    float r = swarm->r[a];
     float best_t = 2.0f;
     float nx = 0.0f;
     float ny = 0.0f;
     bool hit = false;
     if (walls->grid_valid && walls->count > 16) {
-        float r = swarm->r[a];
-        float minx = fminf(x0, swarm->x[a]) - r;
-        float maxx = fmaxf(x0, swarm->x[a]) + r;
-        float miny = fminf(y0, swarm->y[a]) - r;
-        float maxy = fmaxf(y0, swarm->y[a]) + r;
-        int cx0 = clamp_int((int)floorf((minx - walls->grid_x0) / walls->grid_cell), 0, walls->grid_w - 1);
-        int cx1 = clamp_int((int)floorf((maxx - walls->grid_x0) / walls->grid_cell), 0, walls->grid_w - 1);
-        int cy0 = clamp_int((int)floorf((miny - walls->grid_y0) / walls->grid_cell), 0, walls->grid_h - 1);
-        int cy1 = clamp_int((int)floorf((maxy - walls->grid_y0) / walls->grid_cell), 0, walls->grid_h - 1);
+        int cx0, cx1, cy0, cy1;
+        walls_bbox_cells(walls, fminf(x0, swarm->x[a]) - r, fmaxf(x0, swarm->x[a]) + r,
+                         fminf(y0, swarm->y[a]) - r, fmaxf(y0, swarm->y[a]) + r,
+                         &cx0, &cx1, &cy0, &cy1);
         for (int cy = cy0; cy <= cy1; ++cy) {
             for (int cx = cx0; cx <= cx1; ++cx) {
                 size_t cell = (size_t)cy * (size_t)walls->grid_w + (size_t)cx;
                 for (int p = walls->grid_off[cell]; p < walls->grid_off[cell + 1]; ++p) {
-                    size_t w = walls->grid_idx[p];
-                    float t, hx, hy;
-                    if (!sweep_circle_segment(x0, y0, mx, my, r,
-                                              walls->x1[w], walls->y1[w], walls->x2[w], walls->y2[w],
-                                              &t, &hx, &hy)) continue;
-                    if (!hit || t < best_t) {
-                        best_t = t;
-                        nx = hx;
-                        ny = hy;
-                        hit = true;
-                    }
+                    sweep_wall_update(walls, walls->grid_idx[p], x0, y0, mx, my, r, &hit, &best_t, &nx, &ny);
                 }
             }
         }
     } else {
         for (size_t w = 0; w < walls->count; ++w) {
-            float t, hx, hy;
-            if (!sweep_circle_segment(x0, y0, mx, my, swarm->r[a],
-                                      walls->x1[w], walls->y1[w], walls->x2[w], walls->y2[w],
-                                      &t, &hx, &hy)) continue;
-            if (!hit || t < best_t) {
-                best_t = t;
-                nx = hx;
-                ny = hy;
-                hit = true;
-            }
+            sweep_wall_update(walls, w, x0, y0, mx, my, r, &hit, &best_t, &nx, &ny);
         }
     }
     if (!hit) return;
@@ -464,46 +435,82 @@ void wall_block_tunnel(Swarm *swarm, size_t a, const Walls *walls, float x0, flo
     }
 }
 
-static bool seg_hit(float ax, float ay, float bx, float by, float cx, float cy, float dx, float dy) {
-    float rx = bx - ax;
-    float ry = by - ay;
-    float sx = dx - cx;
-    float sy = dy - cy;
-    float den = rx * sy - ry * sx;
-    if (fabsf(den) < 1e-8f) return false;
-    float t = ((cx - ax) * sy - (cy - ay) * sx) / den;
-    float u = ((cx - ax) * ry - (cy - ay) * rx) / den;
-    return t > 1e-4f && t < 1.0f - 1e-4f && u >= 0.0f && u <= 1.0f;
-}
-
 bool walls_los_clear(const Walls *walls, float x0, float y0, float x1, float y1) {
     if (!walls || walls->count == 0) return true;
     if (!walls->grid_valid || walls->count <= 16) {
         for (size_t w = 0; w < walls->count; ++w) {
-            if (seg_hit(x0, y0, x1, y1, walls->x1[w], walls->y1[w], walls->x2[w], walls->y2[w])) {
+            if (seg_intersect_2d(x0, y0, x1, y1, walls->x1[w], walls->y1[w], walls->x2[w], walls->y2[w], 0.0f)) {
                 return false;
             }
         }
         return true;
     }
-    float minx = fminf(x0, x1);
-    float maxx = fmaxf(x0, x1);
-    float miny = fminf(y0, y1);
-    float maxy = fmaxf(y0, y1);
-    int cx0 = clamp_int((int)floorf((minx - walls->grid_x0) / walls->grid_cell), 0, walls->grid_w - 1);
-    int cx1 = clamp_int((int)floorf((maxx - walls->grid_x0) / walls->grid_cell), 0, walls->grid_w - 1);
-    int cy0 = clamp_int((int)floorf((miny - walls->grid_y0) / walls->grid_cell), 0, walls->grid_h - 1);
-    int cy1 = clamp_int((int)floorf((maxy - walls->grid_y0) / walls->grid_cell), 0, walls->grid_h - 1);
+    int cx0, cx1, cy0, cy1;
+    walls_bbox_cells(walls, fminf(x0, x1), fmaxf(x0, x1), fminf(y0, y1), fmaxf(y0, y1),
+                     &cx0, &cx1, &cy0, &cy1);
     for (int cy = cy0; cy <= cy1; ++cy) {
         for (int cx = cx0; cx <= cx1; ++cx) {
             size_t cell = (size_t)cy * (size_t)walls->grid_w + (size_t)cx;
             for (int p = walls->grid_off[cell]; p < walls->grid_off[cell + 1]; ++p) {
                 size_t w = walls->grid_idx[p];
-                if (seg_hit(x0, y0, x1, y1, walls->x1[w], walls->y1[w], walls->x2[w], walls->y2[w])) {
+                if (seg_intersect_2d(x0, y0, x1, y1, walls->x1[w], walls->y1[w], walls->x2[w], walls->y2[w], 0.0f)) {
                     return false;
                 }
             }
         }
     }
     return true;
+}
+
+int walls_extract_boxes(const Walls *walls, WallBox *out, int max_out) {
+    if (!walls || walls->count < 4 || !out || max_out <= 0) return 0;
+    int n = 0;
+    uint8_t used[256];
+    size_t wc = walls->count < 256 ? walls->count : 256;
+    memset(used, 0, sizeof(used));
+    for (size_t i = 0; i + 3 < wc && n < max_out; ++i) {
+        if (used[i]) continue;
+        float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+        int ok = 1;
+        for (size_t k = 0; k < 4; ++k) {
+            float x1 = walls->x1[i + k], y1 = walls->y1[i + k];
+            float x2 = walls->x2[i + k], y2 = walls->y2[i + k];
+            int horiz = fabsf(y1 - y2) < 1.5f;
+            int vert  = fabsf(x1 - x2) < 1.5f;
+            if (!horiz && !vert) { ok = 0; break; }
+            minx = fminf(minx, fminf(x1, x2));
+            maxx = fmaxf(maxx, fmaxf(x1, x2));
+            miny = fminf(miny, fminf(y1, y2));
+            maxy = fmaxf(maxy, fmaxf(y1, y2));
+        }
+        if (ok && (maxx - minx) >= 6.0f && (maxy - miny) >= 6.0f) {
+            for (size_t k = 0; k < 4; ++k) {
+                float x1 = walls->x1[i + k], y1 = walls->y1[i + k];
+                float x2 = walls->x2[i + k], y2 = walls->y2[i + k];
+                int on_top = (fabsf(y1 - miny) < 1.5f && fabsf(y2 - miny) < 1.5f);
+                int on_bot = (fabsf(y1 - maxy) < 1.5f && fabsf(y2 - maxy) < 1.5f);
+                int on_lft = (fabsf(x1 - minx) < 1.5f && fabsf(x2 - minx) < 1.5f);
+                int on_rgt = (fabsf(x1 - maxx) < 1.5f && fabsf(x2 - maxx) < 1.5f);
+                if (!(on_top || on_bot || on_lft || on_rgt)) { ok = 0; break; }
+            }
+            if (ok) {
+                out[n++] = (WallBox){ minx, miny, maxx, maxy };
+                used[i] = used[i + 1] = used[i + 2] = used[i + 3] = 1;
+                i += 3;
+            }
+        }
+    }
+    return n;
+}
+
+bool walls_point_in_box(const Walls *walls, float x, float y, float pad) {
+    WallBox boxes[64];
+    int n = walls_extract_boxes(walls, boxes, 64);
+    for (int i = 0; i < n; ++i) {
+        if (x >= boxes[i].x0 - pad && x <= boxes[i].x1 + pad &&
+            y >= boxes[i].y0 - pad && y <= boxes[i].y1 + pad) {
+            return true;
+        }
+    }
+    return false;
 }

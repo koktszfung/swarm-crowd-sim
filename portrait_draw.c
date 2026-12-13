@@ -1,4 +1,5 @@
 #include "portrait_draw.h"
+#include "common.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -8,51 +9,39 @@ typedef struct {
 } Rgb;
 
 typedef struct {
-    Rgb bg;
     Rgb frame;
     Rgb banner;
     Rgb banner_hi;
     Rgb armor_lit;
     Rgb armor_dark;
-    Rgb accent;
     Rgb skin_lit;
     Rgb skin_dark;
-    Rgb shadow;
     Rgb helm_lit;
     Rgb helm_dark;
-    Rgb gold;
 } PortraitPalette;
 
 static const PortraitPalette PAL_BLUE = {
-    .bg         = { 0x10, 0x17, 0x22 },
     .frame      = { 0x4b, 0x6c, 0x94 },
     .banner     = { 0x27, 0x67, 0xc8 },
     .banner_hi  = { 0x6b, 0xb2, 0xf8 },
     .armor_lit  = { 0x5c, 0x6d, 0x82 },
     .armor_dark = { 0x22, 0x2d, 0x3f },
-    .accent     = { 0x9c, 0xb0, 0xc6 },
     .skin_lit   = { 0xdc, 0xc3, 0xa5 },
     .skin_dark  = { 0x9e, 0x80, 0x63 },
-    .shadow     = { 0x0e, 0x14, 0x1e },
     .helm_lit   = { 0x74, 0x86, 0x9c },
-    .helm_dark  = { 0x33, 0x41, 0x55 },
-    .gold       = { 0xd4, 0x9f, 0x42 }
+    .helm_dark  = { 0x33, 0x41, 0x55 }
 };
 
 static const PortraitPalette PAL_RED = {
-    .bg         = { 0x1e, 0x10, 0x14 },
     .frame      = { 0x88, 0x28, 0x28 },
     .banner     = { 0xc8, 0x2e, 0x2c },
     .banner_hi  = { 0xf4, 0x76, 0x6c },
     .armor_lit  = { 0x64, 0x5b, 0x56 },
     .armor_dark = { 0x2a, 0x24, 0x23 },
-    .accent     = { 0xb9, 0x28, 0x24 },
     .skin_lit   = { 0xd8, 0xb6, 0x9a },
     .skin_dark  = { 0x96, 0x70, 0x58 },
-    .shadow     = { 0x18, 0x0e, 0x10 },
     .helm_lit   = { 0x7e, 0x73, 0x6d },
-    .helm_dark  = { 0x3f, 0x39, 0x36 },
-    .gold       = { 0xda, 0x96, 0x38 }
+    .helm_dark  = { 0x3f, 0x39, 0x36 }
 };
 
 typedef struct {
@@ -67,18 +56,15 @@ static void pf_poly(const PortraitFrame *f, const float *pts_xy, int n, Rgb col,
         xs[i] = f->fx + pts_xy[i * 2] * f->fw;
         ys[i] = f->fy + (1.0f - pts_xy[i * 2 + 1]) * f->fh;
     }
-    uint8_t a = (uint8_t)(fmaxf(0.0f, fminf(1.0f, alpha)) * 255.0f + 0.5f);
-    f->ops->fill_poly(f->ops->ctx, xs, ys, n, col.r, col.g, col.b, a);
+    f->ops->fill_poly(f->ops->ctx, xs, ys, n, col.r, col.g, col.b, clamp255(alpha * 255.0f));
 }
 
 static void pf_rect(const PortraitFrame *f, float rx, float ry, float rw, float rh, Rgb col, float alpha) {
     if (!f->ops->fill_rect) return;
     float sx = f->fx + rx * f->fw;
     float sy = f->fy + (1.0f - (ry + rh)) * f->fh;
-    float sw = rw * f->fw;
-    float sh = rh * f->fh;
-    uint8_t a = (uint8_t)(fmaxf(0.0f, fminf(1.0f, alpha)) * 255.0f + 0.5f);
-    f->ops->fill_rect(f->ops->ctx, sx, sy, sw, sh, col.r, col.g, col.b, a);
+    f->ops->fill_rect(f->ops->ctx, sx, sy, rw * f->fw, rh * f->fh,
+                      col.r, col.g, col.b, clamp255(alpha * 255.0f));
 }
 
 static void pf_stroke_rect(const PortraitFrame *f, float rx, float ry, float rw, float rh,
@@ -86,10 +72,8 @@ static void pf_stroke_rect(const PortraitFrame *f, float rx, float ry, float rw,
     if (!f->ops->stroke_rect) return;
     float sx = f->fx + rx * f->fw;
     float sy = f->fy + (1.0f - (ry + rh)) * f->fh;
-    float sw = rw * f->fw;
-    float sh = rh * f->fh;
-    uint8_t a = (uint8_t)(fmaxf(0.0f, fminf(1.0f, alpha)) * 255.0f + 0.5f);
-    f->ops->stroke_rect(f->ops->ctx, sx, sy, sw, sh, thick, col.r, col.g, col.b, a);
+    f->ops->stroke_rect(f->ops->ctx, sx, sy, rw * f->fw, rh * f->fh,
+                        thick, col.r, col.g, col.b, clamp255(alpha * 255.0f));
 }
 
 static void pf_circle(const PortraitFrame *f, float cx, float cy, float cr, Rgb col, float alpha) {
@@ -97,17 +81,15 @@ static void pf_circle(const PortraitFrame *f, float cx, float cy, float cr, Rgb 
     float sx = f->fx + cx * f->fw;
     float sy = f->fy + (1.0f - cy) * f->fh;
     float srad = cr * (f->fw < f->fh ? f->fw : f->fh);
-    uint8_t a = (uint8_t)(fmaxf(0.0f, fminf(1.0f, alpha)) * 255.0f + 0.5f);
-    f->ops->fill_circle(f->ops->ctx, sx, sy, srad, col.r, col.g, col.b, a);
+    f->ops->fill_circle(f->ops->ctx, sx, sy, srad, col.r, col.g, col.b, clamp255(alpha * 255.0f));
 }
 
 static inline Rgb rgb_mix(Rgb a, Rgb b, float t) {
-    if (t < 0.0f) t = 0.0f;
-    if (t > 1.0f) t = 1.0f;
+    t = clamp01(t);
     return (Rgb){
-        (uint8_t)((float)a.r + ((float)b.r - (float)a.r) * t),
-        (uint8_t)((float)a.g + ((float)b.g - (float)a.g) * t),
-        (uint8_t)((float)a.b + ((float)b.b - (float)a.b) * t)
+        (uint8_t)lerpf((float)a.r, (float)b.r, t),
+        (uint8_t)lerpf((float)a.g, (float)b.g, t),
+        (uint8_t)lerpf((float)a.b, (float)b.b, t)
     };
 }
 

@@ -32,7 +32,6 @@ const ScenarioMeta *scenario_meta(const Scenario *scenario);
 int       scenario_meta_for_name(const char *name, ScenarioMeta *out);
 int       scenario_count(void);
 const char *scenario_name_at(int index);
-int       scenario_battle_winner(const Scenario *scenario, const World *world, int timed_out, int *out_outcome);
 const char *scenario_outcome_name(int outcome);
 void      scenario_after_step(Scenario *scenario, World *world, int step);
 void      scenario_csv_header(const Scenario *scenario, FILE *fp);

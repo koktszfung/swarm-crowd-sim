@@ -39,73 +39,132 @@ static inline float fbm3(float x, float y) {
     return v;
 }
 
-static inline float clamp01(float v) {
-    return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+/* Shared software 2D canvas rasterizer (RGB24 bpp=3 and RGBA32 bpp=4) */
+void soft_canvas_blend(const SoftCanvas *c, int x, int y,
+                       uint8_t r, uint8_t g, uint8_t b, float a) {
+    if (!c || !c->buf || x < 0 || y < 0 || x >= c->w || y >= c->h || a <= 0.0f) return;
+    if (c->bpp == 3) {
+        scene_rgb_blend(c->buf, c->w, c->h, x, y, r, g, b, a);
+        return;
+    }
+    float sa = clamp01(a);
+    uint8_t *p = c->buf + ((size_t)y * (size_t)c->w + (size_t)x) * 4u;
+    float da = (float)p[3] * (1.0f / 255.0f);
+    float out_a = sa + da * (1.0f - sa);
+    if (out_a <= 1e-5f) return;
+    float inv = 1.0f / out_a;
+    p[0] = clamp255(((float)r * sa + (float)p[0] * da * (1.0f - sa)) * inv);
+    p[1] = clamp255(((float)g * sa + (float)p[1] * da * (1.0f - sa)) * inv);
+    p[2] = clamp255(((float)b * sa + (float)p[2] * da * (1.0f - sa)) * inv);
+    p[3] = clamp255(out_a * 255.0f);
 }
 
-static inline float clamp255(float v) {
-    return v < 0.0f ? 0.0f : (v > 255.0f ? 255.0f : v);
-}
-
-typedef struct {
-    float x0, y0, x1, y1;
-} WallBox;
-
-/* Detect closed axis-aligned rectangular wall bastions (e.g. gorge canyon monoliths) */
-static int extract_wall_boxes(const Walls *walls, WallBox *out, int max_out) {
-    if (!walls || walls->count < 4 || !out || max_out <= 0) return 0;
-    int n = 0;
-    uint8_t used[256];
-    size_t wc = walls->count < 256 ? walls->count : 256;
-    memset(used, 0, sizeof(used));
-    for (size_t i = 0; i + 3 < wc && n < max_out; ++i) {
-        if (used[i]) continue;
-        /* Check if 4 consecutive segments form a closed axis-aligned box (add_wall_box pattern) */
-        float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
-        int ok = 1;
-        for (size_t k = 0; k < 4; ++k) {
-            float x1 = walls->x1[i + k], y1 = walls->y1[i + k];
-            float x2 = walls->x2[i + k], y2 = walls->y2[i + k];
-            int horiz = fabsf(y1 - y2) < 1.5f;
-            int vert  = fabsf(x1 - x2) < 1.5f;
-            if (!horiz && !vert) { ok = 0; break; }
-            if (x1 < minx) minx = x1;
-            if (x2 < minx) minx = x2;
-            if (x1 > maxx) maxx = x1;
-            if (x2 > maxx) maxx = x2;
-            if (y1 < miny) miny = y1;
-            if (y2 < miny) miny = y2;
-            if (y1 > maxy) maxy = y1;
-            if (y2 > maxy) maxy = y2;
+int soft_point_in_poly(const float *xs, const float *ys, int n, float px, float py) {
+    int inside = 0;
+    for (int i = 0, j = n - 1; i < n; j = i++) {
+        float yi = ys[i], yj = ys[j];
+        if ((yi > py) != (yj > py)) {
+            float x_int = xs[i] + (py - yi) * (xs[j] - xs[i]) / (yj - yi);
+            if (px < x_int) inside = !inside;
         }
-        if (ok && (maxx - minx) >= 6.0f && (maxy - miny) >= 6.0f) {
-            /* Verify each segment lies on the box perimeter */
-            for (size_t k = 0; k < 4; ++k) {
-                float x1 = walls->x1[i + k], y1 = walls->y1[i + k];
-                float x2 = walls->x2[i + k], y2 = walls->y2[i + k];
-                int on_top = (fabsf(y1 - miny) < 1.5f && fabsf(y2 - miny) < 1.5f);
-                int on_bot = (fabsf(y1 - maxy) < 1.5f && fabsf(y2 - maxy) < 1.5f);
-                int on_lft = (fabsf(x1 - minx) < 1.5f && fabsf(x2 - minx) < 1.5f);
-                int on_rgt = (fabsf(x1 - maxx) < 1.5f && fabsf(x2 - maxx) < 1.5f);
-                if (!(on_top || on_bot || on_lft || on_rgt)) { ok = 0; break; }
+    }
+    return inside;
+}
+
+void soft_canvas_fill_poly(const SoftCanvas *c, const float *xs, const float *ys, int n,
+                           uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    if (!c || !c->buf || !xs || !ys || n < 3 || a == 0) return;
+    float minx = xs[0], maxx = xs[0], miny = ys[0], maxy = ys[0];
+    for (int i = 1; i < n; ++i) {
+        if (xs[i] < minx) minx = xs[i];
+        if (xs[i] > maxx) maxx = xs[i];
+        if (ys[i] < miny) miny = ys[i];
+        if (ys[i] > maxy) maxy = ys[i];
+    }
+    int x0 = clampi((int)floorf(minx) - 1, 0, c->w - 1);
+    int x1 = clampi((int)ceilf(maxx) + 1,  0, c->w - 1);
+    int y0 = clampi((int)floorf(miny) - 1, 0, c->h - 1);
+    int y1 = clampi((int)ceilf(maxy) + 1,  0, c->h - 1);
+    float fa = (float)a * (1.0f / 255.0f);
+    static const float OFF[2] = { 0.25f, 0.75f };
+    for (int y = y0; y <= y1; ++y) {
+        for (int x = x0; x <= x1; ++x) {
+            int hits = 0;
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    hits += soft_point_in_poly(xs, ys, n, (float)x + OFF[sx], (float)y + OFF[sy]);
+                }
             }
-            if (ok) {
-                out[n++] = (WallBox){ minx, miny, maxx, maxy };
-                used[i] = used[i + 1] = used[i + 2] = used[i + 3] = 1;
-                i += 3;
+            if (hits > 0) soft_canvas_blend(c, x, y, r, g, b, fa * ((float)hits * 0.25f));
+        }
+    }
+}
+
+void soft_canvas_fill_rect(const SoftCanvas *c, float x, float y, float rw, float rh,
+                           uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    if (!c || !c->buf || rw <= 0.0f || rh <= 0.0f || a == 0) return;
+    int x0 = clampi((int)floorf(x),      0, c->w);
+    int x1 = clampi((int)ceilf(x + rw),  0, c->w);
+    int y0 = clampi((int)floorf(y),      0, c->h);
+    int y1 = clampi((int)ceilf(y + rh),  0, c->h);
+    float fa = (float)a * (1.0f / 255.0f);
+    for (int py = y0; py < y1; ++py) {
+        for (int px = x0; px < x1; ++px) {
+            soft_canvas_blend(c, px, py, r, g, b, fa);
+        }
+    }
+}
+
+void soft_canvas_stroke_rect(const SoftCanvas *c, float x, float y, float rw, float rh,
+                             float thick, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    if (thick <= 0.0f || a == 0) return;
+    soft_canvas_fill_rect(c, x, y, rw, thick, r, g, b, a);
+    soft_canvas_fill_rect(c, x, y + rh - thick, rw, thick, r, g, b, a);
+    soft_canvas_fill_rect(c, x, y, thick, rh, r, g, b, a);
+    soft_canvas_fill_rect(c, x + rw - thick, y, thick, rh, r, g, b, a);
+}
+
+void soft_canvas_fill_circle(const SoftCanvas *c, float cx, float cy, float rad,
+                             uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    if (!c || !c->buf || rad <= 0.0f || a == 0) return;
+    int x0 = clampi((int)floorf(cx - rad - 1.5f), 0, c->w - 1);
+    int x1 = clampi((int)ceilf(cx + rad + 1.5f),  0, c->w - 1);
+    int y0 = clampi((int)floorf(cy - rad - 1.5f), 0, c->h - 1);
+    int y1 = clampi((int)ceilf(cy + rad + 1.5f),  0, c->h - 1);
+    float fa = (float)a * (1.0f / 255.0f);
+    for (int y = y0; y <= y1; ++y) {
+        float dy = (float)y + 0.5f - cy;
+        for (int x = x0; x <= x1; ++x) {
+            float dx = (float)x + 0.5f - cx;
+            float d = sqrtf(dx * dx + dy * dy);
+            if (d < rad + 0.75f) {
+                float cov = clamp01(rad + 0.75f - d);
+                soft_canvas_blend(c, x, y, r, g, b, fa * cov);
             }
         }
     }
-    return n;
 }
 
-static inline float pt_seg_dist(float px, float py, float x1, float y1, float x2, float y2) {
-    float dx = x2 - x1, dy = y2 - y1;
-    float l2 = dx * dx + dy * dy;
-    float t = (l2 > 1e-6f) ? (((px - x1) * dx + (py - y1) * dy) / l2) : 0.0f;
-    t = clamp01(t);
-    float cx = x1 + t * dx, cy = y1 + t * dy;
-    return sqrtf((px - cx) * (px - cx) + (py - cy) * (py - cy));
+static void sc_pt_poly(void *v, const float *xs, const float *ys, int n,
+                       uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    soft_canvas_fill_poly((const SoftCanvas *)v, xs, ys, n, r, g, b, a);
+}
+static void sc_pt_rect(void *v, float x, float y, float w, float h,
+                       uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    soft_canvas_fill_rect((const SoftCanvas *)v, x, y, w, h, r, g, b, a);
+}
+static void sc_pt_srect(void *v, float x, float y, float w, float h, float t,
+                        uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    soft_canvas_stroke_rect((const SoftCanvas *)v, x, y, w, h, t, r, g, b, a);
+}
+static void sc_pt_circ(void *v, float cx, float cy, float rad,
+                       uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    soft_canvas_fill_circle((const SoftCanvas *)v, cx, cy, rad, r, g, b, a);
+}
+
+PortraitDrawOps soft_canvas_portrait_ops(SoftCanvas *c) {
+    PortraitDrawOps ops = { c, sc_pt_poly, sc_pt_rect, sc_pt_srect, sc_pt_circ };
+    return ops;
 }
 
 /* Visual-only perturbed elevation (meters) so smooth Gaussian hills become organic ridges */
@@ -201,7 +260,7 @@ const uint8_t *scene_get_baked_terrain(World *world, int w, int h, uint64_t *out
         WallBox boxes[64];
         uint8_t box_is_castle[64];
         uint8_t box_is_keep[64];
-        int nboxes = extract_wall_boxes(walls, boxes, 64);
+        int nboxes = walls_extract_boxes(walls, boxes, 64);
         for (int bi = 0; bi < nboxes; ++bi) {
             box_is_keep[bi] = 0;
             box_is_castle[bi] = (uint8_t)box_is_castle_wall(world, &boxes[bi], &box_is_keep[bi]);
@@ -622,14 +681,14 @@ const uint8_t *scene_get_baked_terrain(World *world, int w, int h, uint64_t *out
                 /* Non-box standalone stone ramparts */
                 if (!inside_wall && walls && walls->count > 0 && nboxes == 0) {
                     for (size_t wi = 0; wi < walls->count; ++wi) {
-                        float sd = pt_seg_dist(wx - 7.0f, wy - 7.0f,
-                                               walls->x1[wi], walls->y1[wi], walls->x2[wi], walls->y2[wi]);
+                        float sd = sqrtf(point_seg_dist_sq(wx - 7.0f, wy - 7.0f,
+                                         walls->x1[wi], walls->y1[wi], walls->x2[wi], walls->y2[wi], NULL, NULL));
                         if (sd < 7.0f) {
                             float sk = 0.60f + 0.40f * clamp01(sd / 7.0f);
                             if (sk < shadow) shadow = sk;
                         }
-                        float wd = pt_seg_dist(wx, wy,
-                                               walls->x1[wi], walls->y1[wi], walls->x2[wi], walls->y2[wi]);
+                        float wd = sqrtf(point_seg_dist_sq(wx, wy,
+                                         walls->x1[wi], walls->y1[wi], walls->x2[wi], walls->y2[wi], NULL, NULL));
                         if (wd < 4.2f) {
                             inside_wall = 1;
                             float rn = smooth_vnoise(wx * 0.35f, wy * 0.35f);
@@ -876,10 +935,23 @@ const uint8_t *scene_get_baked_terrain(World *world, int w, int h, uint64_t *out
     return t_cache;
 }
 
-static const uint8_t *baked_terrain_rgb(World *world, int w, int h,
-                                        uint8_t bg_r, uint8_t bg_g, uint8_t bg_b) {
-    UNUSED(bg_r); UNUSED(bg_g); UNUSED(bg_b);
-    return scene_get_baked_terrain(world, w, h, NULL);
+static uint8_t *prep_layer_buf(uint8_t **buf, int *bw, int *bh, int w, int h,
+                               const uint8_t *base_rgb, uint8_t bg_r, uint8_t bg_g, uint8_t bg_b) {
+    if (!*buf || *bw != w || *bh != h) {
+        uint8_t *nb = realloc(*buf, (size_t)w * (size_t)h * 3u);
+        if (!nb) return NULL;
+        *buf = nb; *bw = w; *bh = h;
+    }
+    if (base_rgb) {
+        memcpy(*buf, base_rgb, (size_t)w * (size_t)h * 3u);
+    } else {
+        for (int i = 0; i < w * h; ++i) {
+            (*buf)[(size_t)i * 3u]     = bg_r;
+            (*buf)[(size_t)i * 3u + 1] = bg_g;
+            (*buf)[(size_t)i * 3u + 2] = bg_b;
+        }
+    }
+    return *buf;
 }
 
 static const uint8_t *compose_smoke_rgb(World *world, int w, int h,
@@ -887,20 +959,7 @@ static const uint8_t *compose_smoke_rgb(World *world, int w, int h,
                                         uint8_t bg_r, uint8_t bg_g, uint8_t bg_b) {
     static uint8_t *s_buf = NULL;
     static int s_w = 0, s_h = 0;
-    if (!s_buf || s_w != w || s_h != h) {
-        uint8_t *nb = realloc(s_buf, (size_t)w * (size_t)h * 3u);
-        if (!nb) return base_rgb;
-        s_buf = nb; s_w = w; s_h = h;
-    }
-    if (base_rgb) {
-        memcpy(s_buf, base_rgb, (size_t)w * (size_t)h * 3u);
-    } else {
-        for (int i = 0; i < w * h; ++i) {
-            s_buf[(size_t)i * 3u]     = bg_r;
-            s_buf[(size_t)i * 3u + 1] = bg_g;
-            s_buf[(size_t)i * 3u + 2] = bg_b;
-        }
-    }
+    if (!prep_layer_buf(&s_buf, &s_w, &s_h, w, h, base_rgb, bg_r, bg_g, bg_b)) return base_rgb;
     int fw = world_flow_width();
     int fh = world_flow_height();
     for (int y = 14; y < h - 14; ++y) {
@@ -938,31 +997,14 @@ static const uint8_t *compose_deploy_rgb(World *world, int w, int h,
                                          uint8_t bg_r, uint8_t bg_g, uint8_t bg_b) {
     static uint8_t *d_buf = NULL;
     static int d_w = 0, d_h = 0;
-    if (!d_buf || d_w != w || d_h != h) {
-        uint8_t *nb = realloc(d_buf, (size_t)w * (size_t)h * 3u);
-        if (!nb) return base_rgb;
-        d_buf = nb; d_w = w; d_h = h;
-    }
-    if (base_rgb) {
-        memcpy(d_buf, base_rgb, (size_t)w * (size_t)h * 3u);
-    } else {
-        for (int i = 0; i < w * h; ++i) {
-            d_buf[(size_t)i * 3u]     = bg_r;
-            d_buf[(size_t)i * 3u + 1] = bg_g;
-            d_buf[(size_t)i * 3u + 2] = bg_b;
-        }
-    }
+    if (!prep_layer_buf(&d_buf, &d_w, &d_h, w, h, base_rgb, bg_r, bg_g, bg_b)) return base_rgb;
     for (uint8_t fac = 1; fac <= 2; ++fac) {
         Region z;
         world_deploy_zone(world, fac, &z);
-        int x0 = (int)floorf(z.x);
-        int y0 = (int)floorf(z.y);
-        int x1 = (int)ceilf(z.x + z.w);
-        int y1 = (int)ceilf(z.y + z.h);
-        if (x0 < 0) x0 = 0;
-        if (y0 < 0) y0 = 0;
-        if (x1 > w) x1 = w;
-        if (y1 > h) y1 = h;
+        int x0 = clampi((int)floorf(z.x), 0, w);
+        int y0 = clampi((int)floorf(z.y), 0, h);
+        int x1 = clampi((int)ceilf(z.x + z.w), 0, w);
+        int y1 = clampi((int)ceilf(z.y + z.h), 0, h);
         uint8_t tr = (fac == 1) ? 58  : 220;
         uint8_t tg = (fac == 1) ? 142 : 78;
         uint8_t tb = (fac == 1) ? 245 : 74;
@@ -981,29 +1023,105 @@ static const uint8_t *compose_deploy_rgb(World *world, int w, int h,
 
 static inline void op_disk_a(const DrawOps *ops, float x, float y, float r,
                              uint8_t R, uint8_t G, uint8_t B, uint8_t A) {
-    if (A == 0) return;
-    if (ops->disk_a) ops->disk_a(ops->ctx, x, y, r, R, G, B, A);
-    else if (ops->disk && A >= 96) ops->disk(ops->ctx, x, y, r, R, G, B);
+    if (A == 0 || !ops->disk_a) return;
+    ops->disk_a(ops->ctx, x, y, r, R, G, B, A);
 }
 
 static inline void op_line_a(const DrawOps *ops, float x0, float y0, float x1, float y1,
                              float thick, uint8_t R, uint8_t G, uint8_t B, uint8_t A) {
-    if (A == 0) return;
-    if (ops->thick_line_a) ops->thick_line_a(ops->ctx, x0, y0, x1, y1, thick, R, G, B, A);
-    else if (ops->thick_line && A >= 96) ops->thick_line(ops->ctx, x0, y0, x1, y1, thick, R, G, B);
+    if (A == 0 || !ops->thick_line_a) return;
+    ops->thick_line_a(ops->ctx, x0, y0, x1, y1, thick, R, G, B, A);
 }
 
 static inline void op_ring_a(const DrawOps *ops, float x, float y, float rad, float frac,
                              float thick, uint8_t R, uint8_t G, uint8_t B, uint8_t A) {
-    if (A == 0 || frac <= 0.0f) return;
-    if (ops->ring_arc_a) ops->ring_arc_a(ops->ctx, x, y, rad, frac, thick, R, G, B, A);
-    else if (ops->ring_arc && A >= 96) ops->ring_arc(ops->ctx, x, y, rad, frac, thick, R, G, B);
+    if (A == 0 || frac <= 0.0f || !ops->ring_arc_a) return;
+    ops->ring_arc_a(ops->ctx, x, y, rad, frac, thick, R, G, B, A);
 }
 
 static inline void op_poly_a(const DrawOps *ops, const float *xs, const float *ys, int n,
                              uint8_t R, uint8_t G, uint8_t B, uint8_t A) {
-    if (A == 0 || n < 3) return;
-    if (ops->poly_a) ops->poly_a(ops->ctx, xs, ys, n, R, G, B, A);
+    if (A == 0 || n < 3 || !ops->poly_a) return;
+    ops->poly_a(ops->ctx, xs, ys, n, R, G, B, A);
+}
+
+void scene_draw_formation_footprint(const DrawOps *ops, float ax, float ay, float facing,
+                                    int shape, float frontage_px, float depth_px,
+                                    float line_w, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    if (!ops || a == 0) return;
+    float ffx = cosf(facing), ffy = sinf(facing);
+    float rrx = -ffy, rry = ffx;
+    float hw = 0.5f * frontage_px;
+    float hd = depth_px;
+    if (shape == FORM_WEDGE) {
+        float tipx = ax + ffx * 6.0f, tipy = ay + ffy * 6.0f;
+        float lx  = ax - ffx * hd - rrx * hw * 0.7f, ly  = ay - ffy * hd - rry * hw * 0.7f;
+        float rpx = ax - ffx * hd + rrx * hw * 0.7f, rpy = ay - ffy * hd + rry * hw * 0.7f;
+        op_line_a(ops, tipx, tipy, lx, ly, line_w, r, g, b, a);
+        op_line_a(ops, tipx, tipy, rpx, rpy, line_w, r, g, b, a);
+        op_line_a(ops, lx, ly, rpx, rpy, line_w * 0.7f, r, g, b, a);
+    } else if (shape == FORM_RING) {
+        op_ring_a(ops, ax, ay, fmaxf(18.0f, hw * 0.6f), 1.0f, line_w, r, g, b, a);
+    } else if (shape == FORM_SQUARE) {
+        float srad = fmaxf(18.0f, hw * 0.55f);
+        float c0x = ax + ffx * srad - rrx * srad, c0y = ay + ffy * srad - rry * srad;
+        float c1x = ax + ffx * srad + rrx * srad, c1y = ay + ffy * srad + rry * srad;
+        float c2x = ax - ffx * srad + rrx * srad, c2y = ay - ffy * srad + rry * srad;
+        float c3x = ax - ffx * srad - rrx * srad, c3y = ay - ffy * srad - rry * srad;
+        op_line_a(ops, c0x, c0y, c1x, c1y, line_w, r, g, b, a);
+        op_line_a(ops, c1x, c1y, c2x, c2y, line_w, r, g, b, a);
+        op_line_a(ops, c2x, c2y, c3x, c3y, line_w, r, g, b, a);
+        op_line_a(ops, c3x, c3y, c0x, c0y, line_w, r, g, b, a);
+    } else {
+        float lx  = ax - rrx * hw, ly  = ay - rry * hw;
+        float rpx = ax + rrx * hw, rpy = ay + rry * hw;
+        op_line_a(ops, lx, ly, rpx, rpy, line_w + 0.6f, r, g, b, a);
+        op_line_a(ops, lx, ly, lx - ffx * hd, ly - ffy * hd, line_w * 0.7f, r, g, b, a);
+        op_line_a(ops, rpx, rpy, rpx - ffx * hd, rpy - ffy * hd, line_w * 0.7f, r, g, b, a);
+        op_line_a(ops, ax, ay, ax + ffx * 12.0f, ay + ffy * 12.0f, line_w, 250, 215, 70, a);
+    }
+}
+
+void scene_draw_reach_arrow(const DrawOps *ops, float sx, float sy, float ex, float ey,
+                            float reach_px, float line_w, uint8_t r, uint8_t g, uint8_t b,
+                            uint8_t a_solid, uint8_t a_dash, int draw_arrowhead) {
+    if (!ops) return;
+    float dx = ex - sx, dy = ey - sy;
+    float dist = sqrtf(dx * dx + dy * dy);
+    if (dist <= 6.0f) return;
+    float ux = dx / dist, uy = dy / dist;
+    float px_v = -uy, py_v = ux;
+    float solid_end = (reach_px < dist) ? reach_px : dist;
+    if (solid_end > 2.0f) {
+        op_line_a(ops, sx, sy, sx + ux * solid_end, sy + uy * solid_end, line_w, r, g, b, a_solid);
+    }
+    int multi_turn = (dist > reach_px + 4.0f);
+    uint8_t fr = (uint8_t)((r + 178) / 2);
+    uint8_t fg = (uint8_t)((g + 176) / 2);
+    uint8_t fb = (uint8_t)((b + 170) / 2);
+    if (multi_turn) {
+        float mx = sx + ux * reach_px, my = sy + uy * reach_px;
+        if (draw_arrowhead >= 2) {
+            op_ring_a(ops, mx, my, 4.8f, 1.0f, 1.6f, r, g, b, a_solid);
+            op_line_a(ops, mx - px_v * 6.5f, my - py_v * 6.5f,
+                      mx + px_v * 6.5f, my + py_v * 6.5f, 1.8f, 250, 215, 70, a_solid);
+        }
+        float seg = 9.0f;
+        for (float t = reach_px + 4.0f; t < dist - 8.0f; t += seg * 1.85f) {
+            float t1 = t + seg;
+            if (t1 > dist - 6.0f) t1 = dist - 6.0f;
+            op_line_a(ops, sx + ux * t, sy + uy * t, sx + ux * t1, sy + uy * t1,
+                      line_w * 0.78f, fr, fg, fb, a_dash);
+        }
+    }
+    if (draw_arrowhead > 0) {
+        uint8_t ar = multi_turn ? fr : r;
+        uint8_t ag = multi_turn ? fg : g;
+        uint8_t ab = multi_turn ? fb : b;
+        uint8_t aa = multi_turn ? a_dash : a_solid;
+        op_line_a(ops, ex, ey, ex - ux * 10.0f + px_v * 5.0f, ey - uy * 10.0f + py_v * 5.0f, line_w, ar, ag, ab, aa);
+        op_line_a(ops, ex, ey, ex - ux * 10.0f - px_v * 5.0f, ey - uy * 10.0f - py_v * 5.0f, line_w, ar, ag, ab, aa);
+    }
 }
 
 static void draw_arc_a(const DrawOps *ops, float cx, float cy, float rad,
@@ -1123,7 +1241,7 @@ void scene_draw_world_ex(const DrawOps *ops, World *world, const Scenario *scena
     int use_painted = world_terrain_enabled(world) || world_combat_enabled(world);
     const uint8_t *bg_layer = NULL;
     if (use_painted) {
-        bg_layer = baked_terrain_rgb(world, w, h, bg_r, bg_g, bg_b);
+        bg_layer = scene_get_baked_terrain(world, w, h, NULL);
     }
     if (world_smoke_enabled(world)) {
         bg_layer = compose_smoke_rgb(world, w, h, bg_layer, bg_r, bg_g, bg_b);
@@ -1142,8 +1260,8 @@ void scene_draw_world_ex(const DrawOps *ops, World *world, const Scenario *scena
             float fx, fy, fr;
             int active = 0;
             if (world_fire_info(world, f, &fx, &fy, &fr, &active) && active) {
-                ops->disk(ops->ctx, fx, fy, 13.0f, 232, 92, 32);
-                ops->disk(ops->ctx, fx, fy, 7.0f, 255, 204, 64);
+                op_disk_a(ops, fx, fy, 13.0f, 232, 92, 32, 255);
+                op_disk_a(ops, fx, fy, 7.0f, 255, 204, 64, 255);
             }
         }
     }
@@ -1154,8 +1272,8 @@ void scene_draw_world_ex(const DrawOps *ops, World *world, const Scenario *scena
         float ex, ey;
         int open = 1, q = 0;
         if (world_exit_info(world, e, &ex, &ey, &open, &q)) {
-            if (open) ops->disk(ops->ctx, ex, ey, 8.0f, 46, 168, 98);
-            else      ops->disk(ops->ctx, ex, ey, 8.0f, 212, 48, 48);
+            if (open) op_disk_a(ops, ex, ey, 8.0f, 46, 168, 98, 255);
+            else      op_disk_a(ops, ex, ey, 8.0f, 212, 48, 48, 255);
         }
     }
 
@@ -1163,8 +1281,8 @@ void scene_draw_world_ex(const DrawOps *ops, World *world, const Scenario *scena
     if (!use_painted) {
         Walls *walls = world_walls(world);
         for (size_t i = 0; i < walls->count; ++i) {
-            ops->thick_line(ops->ctx, walls->x1[i], walls->y1[i], walls->x2[i], walls->y2[i],
-                            7.0f, 52, 50, 48);
+            op_line_a(ops, walls->x1[i], walls->y1[i], walls->x2[i], walls->y2[i],
+                            7.0f, 52, 50, 48, 255);
         }
     }
 
@@ -1187,8 +1305,8 @@ void scene_draw_world_ex(const DrawOps *ops, World *world, const Scenario *scena
                 float dx = swarm->x[j] - swarm->x[i];
                 float dy = swarm->y[j] - swarm->y[i];
                 if (dx * dx + dy * dy <= max_d2) {
-                    ops->thick_line(ops->ctx, swarm->x[i], swarm->y[i],
-                                    swarm->x[j], swarm->y[j], 1.5f, 70, 92, 132);
+                    op_line_a(ops, swarm->x[i], swarm->y[i],
+                                    swarm->x[j], swarm->y[j], 1.5f, 70, 92, 132, 255);
                 }
             }
         }
@@ -1283,8 +1401,8 @@ void scene_draw_world_ex(const DrawOps *ops, World *world, const Scenario *scena
                 float zg = 0.0f;
                 world_sample_terrain(world, swarm->x[i], swarm->y[i], &zg, NULL, NULL);
                 float alt = fmaxf(0.0f, swarm->z[i] - zg);
-                ops->disk(ops->ctx, swarm->x[i] + alt * 3.5f, swarm->y[i] + alt * 3.5f,
-                          swarm->r[i] * 0.7f, 60, 60, 68);
+                op_disk_a(ops, swarm->x[i] + alt * 3.5f, swarm->y[i] + alt * 3.5f,
+                          swarm->r[i] * 0.7f, 60, 60, 68, 255);
             } else if (swarm->state[i] == AGENT_FALLEN) {
                 r = 45; g = 45; b = 52;
             } else if (swarm->state[i] == AGENT_PRE_EVAC) {
@@ -1357,8 +1475,8 @@ void scene_draw_world_ex(const DrawOps *ops, World *world, const Scenario *scena
             /* Legacy evacuation silhouette (untouched) */
             float sh = rad * 0.56f;
             float rad_sh = rad * 0.62f;
-            ops->disk(ops->ctx, px - st * sh, py + ct * sh, rad_sh, r, g, b);
-            ops->disk(ops->ctx, px + st * sh, py - ct * sh, rad_sh, r, g, b);
+            op_disk_a(ops, px - st * sh, py + ct * sh, rad_sh, r, g, b, 255);
+            op_disk_a(ops, px + st * sh, py - ct * sh, rad_sh, r, g, b, 255);
         } else if (swarm->unit_type[i] == UNIT_CAVALRY) {
             /* Phase V3 Cavalry: elongated diamond/oval mount + faction caparison + rider + extended lance */
             float speed_ms = world_agent_speed(world, i) / S_px;
@@ -1405,8 +1523,8 @@ void scene_draw_world_ex(const DrawOps *ops, World *world, const Scenario *scena
                 op_poly_a(ops, cxs, cys, 4, r, g, b, 255);
             } else {
                 float ext = rad * 0.78f;
-                ops->disk(ops->ctx, px - ct * ext, py - st * ext, rad * 0.72f, mr, mg, mb);
-                ops->disk(ops->ctx, px + ct * ext, py + st * ext, rad * 0.66f, mr, mg, mb);
+                op_disk_a(ops, px - ct * ext, py - st * ext, rad * 0.72f, mr, mg, mb, 255);
+                op_disk_a(ops, px + ct * ext, py + st * ext, rad * 0.66f, mr, mg, mb, 255);
             }
             /* Extended right-hand lance + thrust jab + translucent lance wedge */
             if (swarm->state[i] == AGENT_ACTIVE) {
@@ -1445,8 +1563,8 @@ void scene_draw_world_ex(const DrawOps *ops, World *world, const Scenario *scena
             float lsy = py - ry * sh + st * sh_step;
             float rsx = px + rx * sh - ct * sh_step;
             float rsy = py + ry * sh - st * sh_step;
-            ops->disk(ops->ctx, lsx, lsy, rad_sh, r, g, b);
-            ops->disk(ops->ctx, rsx, rsy, rad_sh, r, g, b);
+            op_disk_a(ops, lsx, lsy, rad_sh, r, g, b, 255);
+            op_disk_a(ops, rsx, rsy, rad_sh, r, g, b, 255);
             op_line_a(ops, lsx, lsy, rsx, rsy, rad_sh * 1.75f, r, g, b, 255);
             /* Quiver dot on back-right */
             op_disk_a(ops, px - ct * rad * 0.55f + rx * rad * 0.35f,
@@ -1490,8 +1608,8 @@ void scene_draw_world_ex(const DrawOps *ops, World *world, const Scenario *scena
             float rsx = px + rx * sh - ct * sh_step;
             float rsy = py + ry * sh - st * sh_step;
             /* Capsule shoulders */
-            ops->disk(ops->ctx, lsx, lsy, rad_sh, r, g, b);
-            ops->disk(ops->ctx, rsx, rsy, rad_sh, r, g, b);
+            op_disk_a(ops, lsx, lsy, rad_sh, r, g, b, 255);
+            op_disk_a(ops, rsx, rsy, rad_sh, r, g, b, 255);
             op_line_a(ops, lsx, lsy, rsx, rsy, rad_sh * 1.85f, r, g, b, 255);
 
             if (swarm->state[i] == AGENT_ACTIVE) {
@@ -1593,16 +1711,16 @@ void scene_draw_world_ex(const DrawOps *ops, World *world, const Scenario *scena
             hg = (uint8_t)fminf(255.0f, (float)g * 1.12f + 16.0f);
             hb = (uint8_t)fminf(255.0f, (float)b * 1.12f + 16.0f);
         }
-        ops->disk(ops->ctx, px + ct * rad * head_off,
-                  py + st * rad * head_off, rad * head_rad, hr, hg, hb);
+        op_disk_a(ops, px + ct * rad * head_off,
+                  py + st * rad * head_off, rad * head_rad, hr, hg, hb, 255);
 
         if (is_combat && swarm->role[i] == ROLE_LEADER && swarm->state[i] == AGENT_ACTIVE) {
-            ops->ring_arc(ops->ctx, px, py, rad + 4.0f, 1.0f, 1.8f, 252, 218, 86);
+            op_ring_a(ops, px, py, rad + 4.0f, 1.0f, 1.8f, 252, 218, 86, 255);
             float lpx = px;
             float lpy = py - rad * 0.4f;
-            ops->thick_line(ops->ctx, lpx, lpy, lpx, lpy - 19.0f, 1.8f, 52, 40, 28);
-            ops->thick_line(ops->ctx, lpx + 1.0f, lpy - 18.0f, lpx + 12.0f, lpy - 14.5f, 3.6f, r, g, b);
-            ops->thick_line(ops->ctx, lpx + 1.0f, lpy - 18.0f, lpx + 12.0f, lpy - 14.5f, 1.3f, 255, 220, 92);
+            op_line_a(ops, lpx, lpy, lpx, lpy - 19.0f, 1.8f, 52, 40, 28, 255);
+            op_line_a(ops, lpx + 1.0f, lpy - 18.0f, lpx + 12.0f, lpy - 14.5f, 3.6f, r, g, b, 255);
+            op_line_a(ops, lpx + 1.0f, lpy - 18.0f, lpx + 12.0f, lpy - 14.5f, 1.3f, 255, 220, 92, 255);
         } else if (is_combat && swarm->role[i] == ROLE_KING) {
             float cap = swarm->capture[i];
             int pinned = world_king_pinned(world, swarm->faction[i]);
@@ -1610,8 +1728,8 @@ void scene_draw_world_ex(const DrawOps *ops, World *world, const Scenario *scena
                 uint8_t wr = 242;
                 uint8_t wg = (cap > 0.25f || pinned >= 2) ? 68 : 142;
                 uint8_t wb = (cap > 0.25f || pinned >= 2) ? 54 : 52;
-                ops->ring_arc(ops->ctx, px, py, rad + 5.2f, 1.0f, 2.2f, wr, wg, wb);
-                ops->ring_arc(ops->ctx, px, py, rad + 8.2f, 0.75f, 1.3f, 255, 198, 120);
+                op_ring_a(ops, px, py, rad + 5.2f, 1.0f, 2.2f, wr, wg, wb, 255);
+                op_ring_a(ops, px, py, rad + 8.2f, 0.75f, 1.3f, 255, 198, 120, 255);
                 if (pinned > 0) {
                     float br_r = rad + 10.5f;
                     float tick = 4.2f;
@@ -1625,7 +1743,7 @@ void scene_draw_world_ex(const DrawOps *ops, World *world, const Scenario *scena
                         float cyp = py + sinf(ang) * br_r;
                         float tx = -sinf(ang) * tick;
                         float ty =  cosf(ang) * tick;
-                        ops->thick_line(ops->ctx, cxp - tx, cyp - ty, cxp + tx, cyp + ty, 2.0f, pr, pg, pb);
+                        op_line_a(ops, cxp - tx, cyp - ty, cxp + tx, cyp + ty, 2.0f, pr, pg, pb, 255);
                     }
                 }
                 if (cap < 0.55f) {
@@ -1633,33 +1751,33 @@ void scene_draw_world_ex(const DrawOps *ops, World *world, const Scenario *scena
                     float kfy = py + st * rad * 0.72f;
                     float kpx = -st * rad * 0.72f;
                     float kpy =  ct * rad * 0.72f;
-                    ops->thick_line(ops->ctx, kfx - kpx, kfy - kpy, kfx + kpx, kfy + kpy, 2.0f, 224, 212, 182);
+                    op_line_a(ops, kfx - kpx, kfy - kpy, kfx + kpx, kfy + kpy, 2.0f, 224, 212, 182, 255);
                 }
             } else {
-                ops->ring_arc(ops->ctx, px, py, rad + 5.5f, 1.0f, 2.4f, 255, 204, 38);
-                ops->ring_arc(ops->ctx, px, py, rad + 8.5f, 1.0f, 1.1f, 255, 238, 145);
+                op_ring_a(ops, px, py, rad + 5.5f, 1.0f, 2.4f, 255, 204, 38, 255);
+                op_ring_a(ops, px, py, rad + 8.5f, 1.0f, 1.1f, 255, 238, 145, 255);
             }
             if (cap > 0.01f) {
-                ops->ring_arc(ops->ctx, px, py, rad + 11.5f, 1.0f, 1.5f, 44, 28, 32);
-                ops->ring_arc(ops->ctx, px, py, rad + 11.5f, cap, 3.2f + cap * 1.4f, 236, 42, 42);
+                op_ring_a(ops, px, py, rad + 11.5f, 1.0f, 1.5f, 44, 28, 32, 255);
+                op_ring_a(ops, px, py, rad + 11.5f, cap, 3.2f + cap * 1.4f, 236, 42, 42, 255);
             }
             if ((king_cornered && cap >= 0.50f) || swarm->state[i] == AGENT_CAPTURED) {
                 float sx = px + rad * 0.45f;
                 float sy = py - rad * 0.25f;
-                ops->thick_line(ops->ctx, sx, sy, sx, sy - 15.0f, 1.6f, 68, 56, 48);
-                ops->thick_line(ops->ctx, sx + 1.0f, sy - 14.0f, sx + 10.5f, sy - 11.5f, 4.2f, 248, 248, 245);
-                ops->thick_line(ops->ctx, sx + 1.0f, sy - 14.0f, sx + 10.5f, sy - 11.5f, 1.1f, 226, 62, 58);
+                op_line_a(ops, sx, sy, sx, sy - 15.0f, 1.6f, 68, 56, 48, 255);
+                op_line_a(ops, sx + 1.0f, sy - 14.0f, sx + 10.5f, sy - 11.5f, 4.2f, 248, 248, 245, 255);
+                op_line_a(ops, sx + 1.0f, sy - 14.0f, sx + 10.5f, sy - 11.5f, 1.1f, 226, 62, 58, 255);
             }
             if (swarm->state[i] == AGENT_CAPTURED) {
                 float d = rad * 1.2f;
-                ops->thick_line(ops->ctx, px - d, py - d, px + d, py + d, 2.6f, 224, 38, 38);
-                ops->thick_line(ops->ctx, px - d, py + d, px + d, py - d, 2.6f, 224, 38, 38);
+                op_line_a(ops, px - d, py - d, px + d, py + d, 2.6f, 224, 38, 38, 255);
+                op_line_a(ops, px - d, py + d, px + d, py - d, 2.6f, 224, 38, 38, 255);
             }
         }
         if (swarm->state[i] == AGENT_FALLEN) {
             float d = rad * 0.75f;
-            ops->thick_line(ops->ctx, px - d, py - d, px + d, py + d, 2.0f, 220, 40, 40);
-            ops->thick_line(ops->ctx, px - d, py + d, px + d, py - d, 2.0f, 220, 40, 40);
+            op_line_a(ops, px - d, py - d, px + d, py + d, 2.0f, 220, 40, 40, 255);
+            op_line_a(ops, px - d, py + d, px + d, py - d, 2.0f, 220, 40, 40, 255);
         }
     }
 
@@ -1794,13 +1912,13 @@ void scene_draw_world_ex(const DrawOps *ops, World *world, const Scenario *scena
             float liftf = sinf(3.14159265f * pf) * arc_h;
             float lift1 = sinf(3.14159265f * p1) * arc_h;
             op_line_a(ops, gx0, gy0, gx1, gy1, shadow_w, 72, 76, 68, 120);
-            ops->thick_line(ops->ctx, gx0, gy0 - lift0, gx1, gy1 - lift1, shaft_w, 224, 214, 188);
+            op_line_a(ops, gx0, gy0 - lift0, gx1, gy1 - lift1, shaft_w, 224, 214, 188, 255);
             /* Faction-cohesive fletching: cool sky-blue for Blue, crimson-bronze for Red */
             uint8_t fr = (fac == 1) ? 132 : 226;
             uint8_t fg = (fac == 1) ? 198 : 96;
             uint8_t fb = (fac == 1) ? 255 : 74;
-            ops->thick_line(ops->ctx, gx0, gy0 - lift0, gxf, gyf - liftf, fletch_w, fr, fg, fb);
-            ops->disk(ops->ctx, gx1, gy1 - lift1, head_r, 255, 250, 228);
+            op_line_a(ops, gx0, gy0 - lift0, gxf, gyf - liftf, fletch_w, fr, fg, fb, 255);
+            op_disk_a(ops, gx1, gy1 - lift1, head_r, 255, 250, 228, 255);
         }
         if (swarm->count >= 350) {
             BannerLayout banners[SCENE_MAX_BANNERS];
@@ -1830,25 +1948,25 @@ void scene_draw_world_ex(const DrawOps *ops, World *world, const Scenario *scena
                 } else {
                     op_line_a(ops, bx - 12.0f, by, bx + 12.0f, by, 12.0f, 18, 22, 32, 232);
                 }
-                ops->thick_line(ops->ctx, bx - 12.5f, by - 6.0f, bx + 12.5f, by - 6.0f, 1.4f, br, bg, bb);
-                ops->thick_line(ops->ctx, bx - 12.5f, by + 6.0f, bx + 12.5f, by + 6.0f, 1.4f, br, bg, bb);
-                ops->thick_line(ops->ctx, bx - 12.0f, by - 6.0f, bx - 12.0f, by + 6.0f, 2.2f, br, bg, bb);
-                ops->thick_line(ops->ctx, bx + 12.0f, by - 6.0f, bx + 12.0f, by + 6.0f, 1.4f, br, bg, bb);
+                op_line_a(ops, bx - 12.5f, by - 6.0f, bx + 12.5f, by - 6.0f, 1.4f, br, bg, bb, 255);
+                op_line_a(ops, bx - 12.5f, by + 6.0f, bx + 12.5f, by + 6.0f, 1.4f, br, bg, bb, 255);
+                op_line_a(ops, bx - 12.0f, by - 6.0f, bx - 12.0f, by + 6.0f, 2.2f, br, bg, bb, 255);
+                op_line_a(ops, bx + 12.0f, by - 6.0f, bx + 12.0f, by + 6.0f, 1.4f, br, bg, bb, 255);
 
                 /* Crisp NATO unit-type emblem inside the plate */
                 if (bl->unit_type == UNIT_CAVALRY) {
-                    ops->thick_line(ops->ctx, bx - 7.0f, by + 4.0f, bx + 7.0f, by - 4.0f, 1.6f, 240, 226, 152);
+                    op_line_a(ops, bx - 7.0f, by + 4.0f, bx + 7.0f, by - 4.0f, 1.6f, 240, 226, 152, 255);
                 } else if (bl->unit_type == UNIT_ARCHER) {
                     /* Faction-cohesive archer chevron + dot (silver-blue vs crimson-gold/bronze) */
                     uint8_t ar = (bl->faction == 1) ? 186 : 232;
                     uint8_t ag = (bl->faction == 1) ? 222 : 148;
                     uint8_t ab = (bl->faction == 1) ? 252 : 108;
-                    ops->thick_line(ops->ctx, bx - 6.5f, by + 2.5f, bx, by - 3.5f, 1.6f, ar, ag, ab);
-                    ops->thick_line(ops->ctx, bx + 6.5f, by + 2.5f, bx, by - 3.5f, 1.6f, ar, ag, ab);
-                    ops->disk(ops->ctx, bx, by + 2.5f, 1.4f, ar, ag, ab);
+                    op_line_a(ops, bx - 6.5f, by + 2.5f, bx, by - 3.5f, 1.6f, ar, ag, ab, 255);
+                    op_line_a(ops, bx + 6.5f, by + 2.5f, bx, by - 3.5f, 1.6f, ar, ag, ab, 255);
+                    op_disk_a(ops, bx, by + 2.5f, 1.4f, ar, ag, ab, 255);
                 } else {
-                    ops->thick_line(ops->ctx, bx - 6.5f, by - 3.8f, bx + 6.5f, by + 3.8f, 1.4f, 228, 236, 248);
-                    ops->thick_line(ops->ctx, bx - 6.5f, by + 3.8f, bx + 6.5f, by - 3.8f, 1.4f, 228, 236, 248);
+                    op_line_a(ops, bx - 6.5f, by - 3.8f, bx + 6.5f, by + 3.8f, 1.4f, 228, 236, 248, 255);
+                    op_line_a(ops, bx - 6.5f, by + 3.8f, bx + 6.5f, by - 3.8f, 1.4f, 228, 236, 248, 255);
                 }
 
                 /* Strength fill bar immediately below the plate */
@@ -1867,7 +1985,7 @@ void scene_draw_world_ex(const DrawOps *ops, World *world, const Scenario *scena
                         float fys[4] = { sy - 1.1f,  sy - 1.1f, sy + 1.1f, sy + 1.1f };
                         op_poly_a(ops, fxs, fys, 4, br, bg, bb, 255);
                     } else {
-                        ops->thick_line(ops->ctx, bx - 11.5f, sy, fill_x, sy, 2.2f, br, bg, bb);
+                        op_line_a(ops, bx - 11.5f, sy, fill_x, sy, 2.2f, br, bg, bb, 255);
                     }
                 }
             }
@@ -1978,99 +2096,20 @@ void scene_draw_world_ex(const DrawOps *ops, World *world, const Scenario *scena
                 gb = (uint8_t)((gb * 3 + 150 * 2) / 5);
                 lw *= 0.78f;
             }
-            uint8_t fr = (uint8_t)((gr + 178) / 2);
-            uint8_t fg = (uint8_t)((gg + 176) / 2);
-            uint8_t fb = (uint8_t)((gb + 170) / 2);
-
-            float v_eff = 0.0f;
             float reach = mob_estimate_turn_reach_px(world, o.mob_id, o.cmd_node,
                                                      o.shape, o.doctrine,
-                                                     o.persisted ? 0.0f : o.delay_s, &v_eff);
-            (void)v_eff;
-
+                                                     o.persisted ? 0.0f : o.delay_s, NULL);
             if (on > 0) {
                 ox /= (float)on;
                 oy /= (float)on;
-                float dx = o.anchor.x - ox;
-                float dy = o.anchor.y - oy;
-                float dist = sqrtf(dx * dx + dy * dy);
-                if (dist > 6.0f) {
-                    float ux = dx / dist;
-                    float uy = dy / dist;
-                    float px_v = -uy;
-                    float py_v = ux;
-                    float solid_end = (reach < dist) ? reach : dist;
-                    if (solid_end > 2.0f) {
-                        op_line_a(ops, ox, oy, ox + ux * solid_end, oy + uy * solid_end,
-                                  lw, gr, gg, gb, base_alpha);
-                    }
-                    int multi_turn = (dist > reach + 4.0f);
-                    if (multi_turn) {
-                        float mx = ox + ux * reach;
-                        float my = oy + uy * reach;
-                        if (is_focus) {
-                            op_ring_a(ops, mx, my, 4.8f, 1.0f, 1.6f, gr, gg, gb, base_alpha);
-                            op_line_a(ops, mx - px_v * 6.5f, my - py_v * 6.5f,
-                                      mx + px_v * 6.5f, my + py_v * 6.5f, 1.8f, 250, 215, 70, gold_alpha);
-                        }
-                        float seg = 9.0f;
-                        for (float t = reach + 4.0f; t < dist - 8.0f; t += seg * 1.85f) {
-                            float t1 = t + seg;
-                            if (t1 > dist - 6.0f) t1 = dist - 6.0f;
-                            op_line_a(ops, ox + ux * t, oy + uy * t,
-                                      ox + ux * t1, oy + uy * t1,
-                                      lw * 0.78f, fr, fg, fb, fade_alpha);
-                        }
-                    }
-                    float ax = o.anchor.x;
-                    float ay = o.anchor.y;
-                    uint8_t ar = multi_turn ? fr : gr;
-                    uint8_t ag = multi_turn ? fg : gg;
-                    uint8_t ab = multi_turn ? fb : gb;
-                    uint8_t aa = multi_turn ? fade_alpha : base_alpha;
-                    op_line_a(ops, ax, ay, ax - ux * 10.0f + px_v * 5.0f, ay - uy * 10.0f + py_v * 5.0f, lw, ar, ag, ab, aa);
-                    op_line_a(ops, ax, ay, ax - ux * 10.0f - px_v * 5.0f, ay - uy * 10.0f - py_v * 5.0f, lw, ar, ag, ab, aa);
-                }
+                scene_draw_reach_arrow(ops, ox, oy, o.anchor.x, o.anchor.y, reach, lw,
+                                       gr, gg, gb, base_alpha, fade_alpha, is_focus ? 2 : 1);
             }
 
-            /* Ghost formation footprint at anchor oriented along facing_rad */
-            float ffx = cosf(o.facing_rad);
-            float ffy = sinf(o.facing_rad);
-            float rrx = -ffy;
-            float rry = ffx;
-            float hw = (o.frontage_m > 1.0f ? 0.5f * o.frontage_m : 3.5f) * S;
-            float hd = (o.target_ranks > 0 ? (float)o.target_ranks * 0.65f : 2.2f) * S;
-            if (o.shape == FORM_WEDGE) {
-                float tipx = o.anchor.x + ffx * 6.0f;
-                float tipy = o.anchor.y + ffy * 6.0f;
-                float lx = o.anchor.x - ffx * hd - rrx * hw * 0.7f;
-                float ly = o.anchor.y - ffy * hd - rry * hw * 0.7f;
-                float rpx = o.anchor.x - ffx * hd + rrx * hw * 0.7f;
-                float rpy = o.anchor.y - ffy * hd + rry * hw * 0.7f;
-                op_line_a(ops, tipx, tipy, lx, ly, lw, gr, gg, gb, base_alpha);
-                op_line_a(ops, tipx, tipy, rpx, rpy, lw, gr, gg, gb, base_alpha);
-                op_line_a(ops, lx, ly, rpx, rpy, lw * 0.7f, gr, gg, gb, base_alpha);
-            } else if (o.shape == FORM_RING) {
-                op_ring_a(ops, o.anchor.x, o.anchor.y, fmaxf(18.0f, hw * 0.6f), 1.0f, lw, gr, gg, gb, base_alpha);
-            } else if (o.shape == FORM_SQUARE) {
-                float srad = fmaxf(18.0f, hw * 0.55f);
-                float c0x = o.anchor.x + ffx * srad - rrx * srad, c0y = o.anchor.y + ffy * srad - rry * srad;
-                float c1x = o.anchor.x + ffx * srad + rrx * srad, c1y = o.anchor.y + ffy * srad + rry * srad;
-                float c2x = o.anchor.x - ffx * srad + rrx * srad, c2y = o.anchor.y - ffy * srad + rry * srad;
-                float c3x = o.anchor.x - ffx * srad - rrx * srad, c3y = o.anchor.y - ffy * srad - rry * srad;
-                op_line_a(ops, c0x, c0y, c1x, c1y, lw, gr, gg, gb, base_alpha);
-                op_line_a(ops, c1x, c1y, c2x, c2y, lw, gr, gg, gb, base_alpha);
-                op_line_a(ops, c2x, c2y, c3x, c3y, lw, gr, gg, gb, base_alpha);
-                op_line_a(ops, c3x, c3y, c0x, c0y, lw, gr, gg, gb, base_alpha);
-            } else {
-                float lx = o.anchor.x - rrx * hw, ly = o.anchor.y - rry * hw;
-                float rpx = o.anchor.x + rrx * hw, rpy = o.anchor.y + rry * hw;
-                op_line_a(ops, lx, ly, rpx, rpy, lw + 0.6f, gr, gg, gb, base_alpha);
-                op_line_a(ops, lx, ly, lx - ffx * hd, ly - ffy * hd, lw * 0.7f, gr, gg, gb, base_alpha);
-                op_line_a(ops, rpx, rpy, rpx - ffx * hd, rpy - ffy * hd, lw * 0.7f, gr, gg, gb, base_alpha);
-                op_line_a(ops, o.anchor.x, o.anchor.y,
-                          o.anchor.x + ffx * 12.0f, o.anchor.y + ffy * 12.0f, lw, 250, 215, 70, gold_alpha);
-            }
+            float frontage_px = (o.frontage_m > 1.0f ? o.frontage_m : 7.0f) * S;
+            float depth_px = (o.target_ranks > 0 ? (float)o.target_ranks * 0.65f : 2.2f) * S;
+            scene_draw_formation_footprint(ops, o.anchor.x, o.anchor.y, o.facing_rad,
+                                           o.shape, frontage_px, depth_px, lw, gr, gg, gb, base_alpha);
             if (o.delay_s > 0.1f) {
                 op_ring_a(ops, o.anchor.x, o.anchor.y, 10.0f, 1.0f, 1.8f, 250, 200, 40, gold_alpha);
             }

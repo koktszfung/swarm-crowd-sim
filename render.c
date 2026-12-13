@@ -53,17 +53,9 @@ void camera_fit_world(Camera* camera, int view_w, int view_h, int top_pad, int b
     camera->y = camera->target_y;
 }
 
-void camera_snap(Camera* camera) {
-    if (!camera) return;
-    camera->x = camera->target_x;
-    camera->y = camera->target_y;
-    camera->scale = camera->target_scale;
-}
-
 void camera_update(Camera* camera, float dt) {
     if (!camera) return;
-    if (dt < 0.0f) dt = 0.0f;
-    if (dt > 0.05f) dt = 0.05f;
+    dt = clampf(dt, 0.0f, 0.05f);
     float k = 1.0f - expf(-16.0f * dt);
     camera->x += (camera->target_x - camera->x) * k;
     camera->y += (camera->target_y - camera->y) * k;
@@ -71,6 +63,29 @@ void camera_update(Camera* camera, float dt) {
     if (fabsf(camera->target_x - camera->x) < 0.05f) camera->x = camera->target_x;
     if (fabsf(camera->target_y - camera->y) < 0.05f) camera->y = camera->target_y;
     if (fabsf(camera->target_scale - camera->scale) < 1e-4f) camera->scale = camera->target_scale;
+}
+
+void camera_clamp(Camera* camera) {
+    if (!camera) return;
+    camera->target_scale = clampf(camera->target_scale, 0.35f, 6.0f);
+    camera->scale        = clampf(camera->scale,        0.35f, 6.0f);
+    camera->x        = clampf(camera->x,        0.0f, (float)WORLD_WIDTH);
+    camera->y        = clampf(camera->y,        0.0f, (float)WORLD_HEIGHT);
+    camera->target_x = clampf(camera->target_x, 0.0f, (float)WORLD_WIDTH);
+    camera->target_y = clampf(camera->target_y, 0.0f, (float)WORLD_HEIGHT);
+}
+
+void camera_zoom_at(Camera* camera, float factor, float screen_x, float screen_y) {
+    if (!camera) return;
+    float wx = camera_screen_to_world_x(camera, screen_x);
+    float wy = camera_screen_to_world_y(camera, screen_y);
+    camera->target_scale = clampf(camera->target_scale * factor, 0.35f, 6.0f);
+    camera->scale = camera->target_scale;
+    camera->target_x = wx - (screen_x - (float)camera->view_w * 0.5f) / camera->scale;
+    camera->target_y = wy - (screen_y - (float)camera->view_h * 0.5f) / camera->scale;
+    camera->x = camera->target_x;
+    camera->y = camera->target_y;
+    camera_clamp(camera);
 }
 
 /* ==================== Glyph Atlas & Typography ==================== */
@@ -200,44 +215,12 @@ int glyphatlas_measure_text(const GlyphAtlas* glyphatlas, const char* text) {
     return w;
 }
 
-void render_text(SDL_Renderer* renderer, Camera* camera, GlyphAtlas* glyphatlas,
-                 const char* text, int x, int y) {
-    if (!glyphatlas || !text) return;
-    int pen_x = x;
-    float half_w = (float)camera->view_w * 0.5f;
-    float half_h = (float)camera->view_h * 0.5f;
-    while (*text) {
-        unsigned char c = next_ui_glyph(&text);
-        if (c == ' ') {
-            pen_x += glyphatlas->glyph_width;
-            continue;
-        }
-        if (c < glyphatlas->first || c > glyphatlas->last) continue;
-        SDL_Rect src = glyphatlas->rects[c - glyphatlas->first];
-        if (src.h == 0) continue;
-        SDL_Rect dst;
-        dst.x = (int)(((float)pen_x - camera->x) * camera->scale + half_w);
-        dst.y = (int)(((float)y - camera->y) * camera->scale + half_h);
-        dst.w = (int)((float)src.w * camera->scale);
-        dst.h = (int)((float)src.h * camera->scale);
-        SDL_RenderCopy(renderer, glyphatlas->texture, &src, &dst);
-        pen_x += src.w;
-    }
-}
-
-void render_text_colored(SDL_Renderer* renderer, Camera* camera, GlyphAtlas* glyphatlas,
-                         const char* text, int x, int y, uint8_t r, uint8_t g, uint8_t b) {
+static void render_text_ui_alpha(SDL_Renderer* renderer, GlyphAtlas* glyphatlas,
+                                 const char* text, int x, int y,
+                                 uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     if (!glyphatlas || !text) return;
     SDL_SetTextureColorMod(glyphatlas->texture, r, g, b);
-    render_text(renderer, camera, glyphatlas, text, x, y);
-    SDL_SetTextureColorMod(glyphatlas->texture, 255, 255, 255);
-}
-
-void render_text_ui(SDL_Renderer* renderer, GlyphAtlas* glyphatlas,
-                    const char* text, int x, int y, uint8_t r, uint8_t g, uint8_t b) {
-    if (!glyphatlas || !text) return;
-    SDL_SetTextureColorMod(glyphatlas->texture, r, g, b);
-    SDL_SetTextureAlphaMod(glyphatlas->texture, 255);
+    SDL_SetTextureAlphaMod(glyphatlas->texture, a);
     int pen_x = x;
     while (*text) {
         unsigned char c = next_ui_glyph(&text);
@@ -253,26 +236,18 @@ void render_text_ui(SDL_Renderer* renderer, GlyphAtlas* glyphatlas,
         pen_x += src.w;
     }
     SDL_SetTextureColorMod(glyphatlas->texture, 255, 255, 255);
+    SDL_SetTextureAlphaMod(glyphatlas->texture, 255);
+}
+
+void render_text_ui(SDL_Renderer* renderer, GlyphAtlas* glyphatlas,
+                    const char* text, int x, int y, uint8_t r, uint8_t g, uint8_t b) {
+    render_text_ui_alpha(renderer, glyphatlas, text, x, y, r, g, b, 255);
 }
 
 void render_text_ui_shadow(SDL_Renderer* renderer, GlyphAtlas* glyphatlas,
                            const char* text, int x, int y, uint8_t r, uint8_t g, uint8_t b) {
-    if (!glyphatlas || !text) return;
-    SDL_SetTextureColorMod(glyphatlas->texture, 6, 8, 12);
-    SDL_SetTextureAlphaMod(glyphatlas->texture, 185);
-    int pen_x = x + 1;
-    const char *p = text;
-    while (*p) {
-        unsigned char c = next_ui_glyph(&p);
-        if (c == ' ') { pen_x += glyphatlas->glyph_width; continue; }
-        if (c < glyphatlas->first || c > glyphatlas->last) continue;
-        SDL_Rect src = glyphatlas->rects[c - glyphatlas->first];
-        if (src.h == 0) continue;
-        SDL_Rect dst = {pen_x, y + 1, src.w, src.h};
-        SDL_RenderCopy(renderer, glyphatlas->texture, &src, &dst);
-        pen_x += src.w;
-    }
-    render_text_ui(renderer, glyphatlas, text, x, y, r, g, b);
+    render_text_ui_alpha(renderer, glyphatlas, text, x + 1, y + 1, 6, 8, 12, 185);
+    render_text_ui_alpha(renderer, glyphatlas, text, x, y, r, g, b, 255);
 }
 
 /* ==================== Studio UI Primitives ==================== */
@@ -426,69 +401,49 @@ enum {
     T_CASTLE_TOWER = 35, T_CASTLE_KEEP = 36
 };
 
-static inline float clampf01(float v) {
-    return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
-}
-
-static inline float smoothstepf(float e0, float e1, float x) {
-    float t = clampf01((x - e0) / (e1 - e0));
-    return t * t * (3.0f - 2.0f * t);
-}
-
 /* Alpha-over blend onto 128x128 RGBA tile buffer */
 static inline void tile_blend(uint8_t *tile, int x, int y,
                               float r, float g, float b, float a) {
     if (x < 0 || y < 0 || x >= TILE_SZ || y >= TILE_SZ || a <= 0.001f) return;
-    if (a > 1.0f) a = 1.0f;
+    a = clamp01(a);
     uint8_t *p = tile + ((size_t)y * TILE_SZ + (size_t)x) * 4u;
     float da = (float)p[3] * (1.0f / 255.0f);
     float out_a = a + da * (1.0f - a);
     if (out_a <= 1e-4f) return;
     float inv = 1.0f / out_a;
-    float dr = (float)p[0], dg = (float)p[1], db = (float)p[2];
-    float rr = (r * a + dr * da * (1.0f - a)) * inv;
-    float rg = (g * a + dg * da * (1.0f - a)) * inv;
-    float rb = (b * a + db * da * (1.0f - a)) * inv;
-    p[0] = (uint8_t)fminf(255.0f, fmaxf(0.0f, rr));
-    p[1] = (uint8_t)fminf(255.0f, fmaxf(0.0f, rg));
-    p[2] = (uint8_t)fminf(255.0f, fmaxf(0.0f, rb));
-    p[3] = (uint8_t)fminf(255.0f, fmaxf(0.0f, out_a * 255.0f));
+    p[0] = clamp255((r * a + (float)p[0] * da * (1.0f - a)) * inv);
+    p[1] = clamp255((g * a + (float)p[1] * da * (1.0f - a)) * inv);
+    p[2] = clamp255((b * a + (float)p[2] * da * (1.0f - a)) * inv);
+    p[3] = clamp255(out_a * 255.0f);
 }
 
 /* Shaded 3D dome circle with NW golden-hour key light + rim + dark ink outline */
 static void paint_dome(uint8_t *tile, float cx, float cy, float rad,
                        float r, float g, float b, float spec_amt, float outline_px) {
-    int x0 = (int)floorf(cx - rad - outline_px - 2.0f);
-    int x1 = (int)ceilf(cx + rad + outline_px + 2.0f);
-    int y0 = (int)floorf(cy - rad - outline_px - 2.0f);
-    int y1 = (int)ceilf(cy + rad + outline_px + 2.0f);
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 >= TILE_SZ) x1 = TILE_SZ - 1;
-    if (y1 >= TILE_SZ) y1 = TILE_SZ - 1;
+    int x0 = clampi((int)floorf(cx - rad - outline_px - 2.0f), 0, TILE_SZ - 1);
+    int x1 = clampi((int)ceilf(cx + rad + outline_px + 2.0f),  0, TILE_SZ - 1);
+    int y0 = clampi((int)floorf(cy - rad - outline_px - 2.0f), 0, TILE_SZ - 1);
+    int y1 = clampi((int)ceilf(cy + rad + outline_px + 2.0f),  0, TILE_SZ - 1);
     for (int y = y0; y <= y1; ++y) {
         for (int x = x0; x <= x1; ++x) {
             float dx = (float)x + 0.5f - cx;
             float dy = (float)y + 0.5f - cy;
             float d = sqrtf(dx * dx + dy * dy);
             if (outline_px > 0.0f) {
-                float oa = clampf01((rad + outline_px + 0.6f) - d);
+                float oa = clamp01((rad + outline_px + 0.6f) - d);
                 if (oa > 0.0f) tile_blend(tile, x, y, 16.0f, 18.0f, 24.0f, oa * 0.90f);
             }
-            float cov = clampf01((rad + 0.55f) - d);
+            float cov = clamp01((rad + 0.55f) - d);
             if (cov <= 0.0f) continue;
             float nx = dx / fmaxf(1.0f, rad);
             float ny = dy / fmaxf(1.0f, rad);
-            float nz = sqrtf(fmaxf(0.05f, 1.0f - clampf01(nx * nx + ny * ny)));
-            float ndotl = clampf01(-nx * 0.58f - ny * 0.58f + nz * 0.57f);
+            float nz = sqrtf(fmaxf(0.05f, 1.0f - clamp01(nx * nx + ny * ny)));
+            float ndotl = clamp01(-nx * 0.58f - ny * 0.58f + nz * 0.57f);
             float shade = 0.48f + 0.68f * ndotl;
             /* Metallic / specular highlight */
             float hx = -0.35f, hy = -0.35f, hz = 0.87f;
-            float sp = powf(clampf01(nx * hx + ny * hy + nz * hz), 14.0f) * spec_amt;
-            float rr = r * shade + 255.0f * sp;
-            float rg = g * shade + 246.0f * sp;
-            float rb = b * shade + 225.0f * sp;
-            tile_blend(tile, x, y, rr, rg, rb, cov);
+            float sp = powf(clamp01(nx * hx + ny * hy + nz * hz), 14.0f) * spec_amt;
+            tile_blend(tile, x, y, r * shade + 255.0f * sp, g * shade + 246.0f * sp, b * shade + 225.0f * sp, cov);
         }
     }
 }
@@ -496,72 +451,50 @@ static void paint_dome(uint8_t *tile, float cx, float cy, float rad,
 /* Shaded 3D capsule segment (for shoulders, cloaks, spears, horse body, bows) */
 static void paint_capsule(uint8_t *tile, float x0, float y0, float x1, float y1,
                           float rad, float r, float g, float b, float spec_amt, float outline_px) {
-    float minx = fminf(x0, x1) - rad - outline_px - 2.0f;
-    float maxx = fmaxf(x0, x1) + rad + outline_px + 2.0f;
-    float miny = fminf(y0, y1) - rad - outline_px - 2.0f;
-    float maxy = fmaxf(y0, y1) + rad + outline_px + 2.0f;
-    int ix0 = (int)floorf(minx), ix1 = (int)ceilf(maxx);
-    int iy0 = (int)floorf(miny), iy1 = (int)ceilf(maxy);
-    if (ix0 < 0) ix0 = 0;
-    if (iy0 < 0) iy0 = 0;
-    if (ix1 >= TILE_SZ) ix1 = TILE_SZ - 1;
-    if (iy1 >= TILE_SZ) iy1 = TILE_SZ - 1;
-    float vx = x1 - x0, vy = y1 - y0;
-    float l2 = vx * vx + vy * vy;
+    int ix0 = clampi((int)floorf(fminf(x0, x1) - rad - outline_px - 2.0f), 0, TILE_SZ - 1);
+    int ix1 = clampi((int)ceilf(fmaxf(x0, x1) + rad + outline_px + 2.0f),  0, TILE_SZ - 1);
+    int iy0 = clampi((int)floorf(fminf(y0, y1) - rad - outline_px - 2.0f), 0, TILE_SZ - 1);
+    int iy1 = clampi((int)ceilf(fmaxf(y0, y1) + rad + outline_px + 2.0f),  0, TILE_SZ - 1);
     for (int y = iy0; y <= iy1; ++y) {
         for (int x = ix0; x <= ix1; ++x) {
             float px = (float)x + 0.5f, py = (float)y + 0.5f;
-            float t = (l2 > 1e-5f) ? clampf01(((px - x0) * vx + (py - y0) * vy) / l2) : 0.0f;
-            float cx = x0 + vx * t, cy = y0 + vy * t;
-            float dx = px - cx, dy = py - cy;
-            float d = sqrtf(dx * dx + dy * dy);
+            float cx = 0.0f, cy = 0.0f;
+            float d = sqrtf(point_seg_dist_sq(px, py, x0, y0, x1, y1, &cx, &cy));
             if (outline_px > 0.0f) {
-                float oa = clampf01((rad + outline_px + 0.6f) - d);
+                float oa = clamp01((rad + outline_px + 0.6f) - d);
                 if (oa > 0.0f) tile_blend(tile, x, y, 16.0f, 18.0f, 24.0f, oa * 0.88f);
             }
-            float cov = clampf01((rad + 0.55f) - d);
+            float cov = clamp01((rad + 0.55f) - d);
             if (cov <= 0.0f) continue;
-            float nx = dx / fmaxf(1.0f, rad);
-            float ny = dy / fmaxf(1.0f, rad);
-            float nz = sqrtf(fmaxf(0.08f, 1.0f - clampf01(nx * nx + ny * ny)));
-            float ndotl = clampf01(-nx * 0.58f - ny * 0.58f + nz * 0.57f);
+            float nx = (px - cx) / fmaxf(1.0f, rad);
+            float ny = (py - cy) / fmaxf(1.0f, rad);
+            float nz = sqrtf(fmaxf(0.08f, 1.0f - clamp01(nx * nx + ny * ny)));
+            float ndotl = clamp01(-nx * 0.58f - ny * 0.58f + nz * 0.57f);
             float shade = 0.52f + 0.64f * ndotl;
-            float sp = powf(clampf01(-nx * 0.35f - ny * 0.35f + nz * 0.87f), 12.0f) * spec_amt;
+            float sp = powf(clamp01(-nx * 0.35f - ny * 0.35f + nz * 0.87f), 12.0f) * spec_amt;
             tile_blend(tile, x, y, r * shade + 255.0f * sp, g * shade + 245.0f * sp, b * shade + 225.0f * sp, cov);
         }
+    }
+}
+
+static void paint_arc_capsules(uint8_t *tile, float cx, float cy, float rad,
+                               float a0, float a1, int segs, float cap_rad,
+                               float r, float g, float b, float spec_amt) {
+    for (int i = 0; i < segs; ++i) {
+        float t0 = a0 + (a1 - a0) * (float)i / (float)segs;
+        float t1 = a0 + (a1 - a0) * (float)(i + 1) / (float)segs;
+        paint_capsule(tile, cx + cosf(t0) * rad, cy + sinf(t0) * rad,
+                      cx + cosf(t1) * rad, cy + sinf(t1) * rad,
+                      cap_rad, r, g, b, spec_amt, 0.0f);
     }
 }
 
 /* Shaded curved shield arc facing +X (centered at cx, cy) */
 static void paint_shield_arc(uint8_t *tile, float cx, float cy, float rad, float half_ang,
                              float thick, float r, float g, float b, float trim_r, float trim_g, float trim_b) {
-    int segs = 14;
-    float a0 = -half_ang, a1 = half_ang;
-    /* Outer dark outline */
-    for (int i = 0; i < segs; ++i) {
-        float t0 = a0 + (a1 - a0) * (float)i / (float)segs;
-        float t1 = a0 + (a1 - a0) * (float)(i + 1) / (float)segs;
-        paint_capsule(tile, cx + cosf(t0) * rad, cy + sinf(t0) * rad,
-                      cx + cosf(t1) * rad, cy + sinf(t1) * rad,
-                      thick * 0.5f + 2.2f, 20.0f, 22.0f, 28.0f, 0.0f, 0.0f);
-    }
-    /* Gold/steel metallic shield rim */
-    for (int i = 0; i < segs; ++i) {
-        float t0 = a0 + (a1 - a0) * (float)i / (float)segs;
-        float t1 = a0 + (a1 - a0) * (float)(i + 1) / (float)segs;
-        paint_capsule(tile, cx + cosf(t0) * rad, cy + sinf(t0) * rad,
-                      cx + cosf(t1) * rad, cy + sinf(t1) * rad,
-                      thick * 0.5f + 0.8f, trim_r, trim_g, trim_b, 0.42f, 0.0f);
-    }
-    /* Painted faction shield face */
-    for (int i = 0; i < segs; ++i) {
-        float t0 = a0 + (a1 - a0) * (float)i / (float)segs;
-        float t1 = a0 + (a1 - a0) * (float)(i + 1) / (float)segs;
-        paint_capsule(tile, cx + cosf(t0) * rad, cy + sinf(t0) * rad,
-                      cx + cosf(t1) * rad, cy + sinf(t1) * rad,
-                      thick * 0.34f, r, g, b, 0.25f, 0.0f);
-    }
-    /* Metallic center shield boss */
+    paint_arc_capsules(tile, cx, cy, rad, -half_ang, half_ang, 14, thick * 0.5f + 2.2f, 20.0f, 22.0f, 28.0f, 0.0f);
+    paint_arc_capsules(tile, cx, cy, rad, -half_ang, half_ang, 14, thick * 0.5f + 0.8f, trim_r, trim_g, trim_b, 0.42f);
+    paint_arc_capsules(tile, cx, cy, rad, -half_ang, half_ang, 14, thick * 0.34f, r, g, b, 0.25f);
     paint_dome(tile, cx + rad + 0.8f, cy, thick * 0.52f, trim_r, trim_g, trim_b, 0.65f, 1.2f);
 }
 
@@ -802,7 +735,7 @@ static void paint_vfx_and_icons(uint8_t *atlas_rgba) {
             float dx = ((float)x + 0.5f - 64.0f) / 52.0f;
             float dy = ((float)y + 0.5f - 64.0f) / 48.0f;
             float r2 = dx * dx + dy * dy;
-            float a = expf(-r2 * 2.8f) * clampf01(1.0f - r2 * 0.95f);
+            float a = expf(-r2 * 2.8f) * clamp01(1.0f - r2 * 0.95f);
             tile_blend(tile, x, y, 18.0f, 22.0f, 16.0f, a * 0.85f);
         }
     }
@@ -826,7 +759,7 @@ static void paint_vfx_and_icons(uint8_t *atlas_rgba) {
                     }
                 }
                 if (acc > 0.005f) {
-                    tile_blend(tile, x, y, 255.0f, 250.0f, 240.0f, clampf01(acc));
+                    tile_blend(tile, x, y, 255.0f, 250.0f, 240.0f, clamp01(acc));
                 }
             }
         }
@@ -840,9 +773,9 @@ static void paint_vfx_and_icons(uint8_t *atlas_rgba) {
             float dy = fabsf((float)y + 0.5f - 64.0f) / 56.0f;
             float d = sqrtf(dx * dx + dy * dy);
             float core = expf(-d * d * 18.0f);
-            float ray_x = expf(-dy * 14.0f) * clampf01(1.0f - dx);
-            float ray_y = expf(-dx * 14.0f) * clampf01(1.0f - dy);
-            float a = clampf01(core + (ray_x + ray_y) * 0.72f);
+            float ray_x = expf(-dy * 14.0f) * clamp01(1.0f - dx);
+            float ray_y = expf(-dx * 14.0f) * clamp01(1.0f - dy);
+            float a = clamp01(core + (ray_x + ray_y) * 0.72f);
             if (a > 0.005f) tile_blend(tile, x, y, 255.0f, 252.0f, 236.0f, a);
         }
     }
@@ -856,9 +789,9 @@ static void paint_vfx_and_icons(uint8_t *atlas_rgba) {
             float d = sqrtf(dx * dx + dy * dy);
             float ang = atan2f(dy, dx);
             float ring = expf(-powf((d - 36.0f) / 7.5f, 2.0f));
-            float ang_m = clampf01(1.0f - fabsf(ang) / 1.15f);
+            float ang_m = clamp01(1.0f - fabsf(ang) / 1.15f);
             float a = ring * ang_m * ang_m;
-            if (a > 0.005f) tile_blend(tile, x, y, 255.0f, 240.0f, 195.0f, clampf01(a * 1.15f));
+            if (a > 0.005f) tile_blend(tile, x, y, 255.0f, 240.0f, 195.0f, clamp01(a * 1.15f));
         }
     }
     COMMIT_TILE(3, 2);
@@ -871,7 +804,7 @@ static void paint_vfx_and_icons(uint8_t *atlas_rgba) {
             float d = sqrtf(dx * dx + dy * dy);
             float ang = atan2f(dy, dx);
             float ring = expf(-powf((d - 44.0f) / 9.5f, 2.0f));
-            float ang_m = clampf01(1.0f - fabsf(ang) / 1.05f);
+            float ang_m = clamp01(1.0f - fabsf(ang) / 1.05f);
             float a = ring * ang_m * 0.92f;
             if (a > 0.005f) tile_blend(tile, x, y, 255.0f, 250.0f, 230.0f, a);
         }
@@ -893,7 +826,7 @@ static void paint_vfx_and_icons(uint8_t *atlas_rgba) {
                     if (d2 < 1.0f) acc += (1.0f - d2) * 0.65f;
                 }
                 if (acc > 0.02f) {
-                    float c = clampf01(acc);
+                    float c = clamp01(acc);
                     tile_blend(tile, x, y, 92.0f, 24.0f, 20.0f, c * 0.85f);
                 }
             }
@@ -933,7 +866,7 @@ static void paint_vfx_and_icons(uint8_t *atlas_rgba) {
             float r_inner = smoothstepf(38.0f, 36.2f, d) * smoothstepf(33.2f, 35.0f, d);
             float tick = (fabsf(sinf(ang * 4.0f)) < 0.14f && d >= 44.0f && d <= 58.0f) ? 0.9f : 0.0f;
             float glow = expf(-powf((d - 48.0f) / 9.0f, 2.0f)) * 0.28f;
-            float a = clampf01(fmaxf(fmaxf(r_outer, r_inner * 0.72f), fmaxf(tick, glow)));
+            float a = clamp01(fmaxf(fmaxf(r_outer, r_inner * 0.72f), fmaxf(tick, glow)));
             if (a > 0.01f) tile_blend(tile, x, y, 246.0f, 208.0f, 108.0f, a);
         }
     }
@@ -949,7 +882,7 @@ static void paint_vfx_and_icons(uint8_t *atlas_rgba) {
             float dash = sinf(ang * 12.0f) > -0.25f ? 1.0f : 0.18f;
             float ring = smoothstepf(56.0f, 53.0f, d) * smoothstepf(47.0f, 50.0f, d);
             float halo = expf(-powf((d - 51.5f) / 7.0f, 2.0f)) * 0.24f;
-            float a = clampf01(ring * dash + halo);
+            float a = clamp01(ring * dash + halo);
             if (a > 0.01f) tile_blend(tile, x, y, 255.0f, 255.0f, 255.0f, a);
         }
     }
@@ -967,7 +900,7 @@ static void paint_vfx_and_icons(uint8_t *atlas_rgba) {
             if (sd < 0.08f) {
                 float fill_a = smoothstepf(0.03f, -0.02f, sd);
                 float edge_b = smoothstepf(0.05f, -0.01f, sd) * smoothstepf(-0.14f, -0.06f, sd);
-                float g = 1.0f - clampf01((ny + 1.0f) * 0.5f);
+                float g = 1.0f - clamp01((ny + 1.0f) * 0.5f);
                 float r = 20.0f + g * 18.0f;
                 float gr = 24.0f + g * 20.0f;
                 float b = 34.0f + g * 26.0f;
@@ -1042,7 +975,7 @@ static void paint_vfx_and_icons(uint8_t *atlas_rgba) {
                 if (d > 1.02f) continue;
                 float cov = smoothstepf(1.02f, 0.84f, d);
                 float clump = 0.5f + 0.5f * sinf(dx * 9.0f + sinf(dy * 7.0f) * 1.4f) * cosf(dy * 9.0f);
-                float lit = clampf01(0.56f - dx * 0.44f - dy * 0.42f + (1.0f - d) * 0.25f + clump * 0.22f);
+                float lit = clamp01(0.56f - dx * 0.44f - dy * 0.42f + (1.0f - d) * 0.25f + clump * 0.22f);
                 float rr = 34.0f + lit * 82.0f;
                 float rg = 64.0f + lit * 98.0f;
                 float rb = 28.0f + lit * 44.0f;
@@ -1065,7 +998,7 @@ static void paint_vfx_and_icons(uint8_t *atlas_rgba) {
                 if (d > 1.0f) continue;
                 float cov = smoothstepf(1.0f, 0.82f, d);
                 float tier = 0.5f + 0.5f * sinf(d * 18.0f);
-                float lit = clampf01(0.46f - dx * 0.42f - dy * 0.40f + (1.0f - d) * 0.34f + tier * 0.14f);
+                float lit = clamp01(0.46f - dx * 0.42f - dy * 0.40f + (1.0f - d) * 0.34f + tier * 0.14f);
                 float rr = 22.0f + lit * 56.0f;
                 float rg = 50.0f + lit * 78.0f;
                 float rb = 30.0f + lit * 42.0f;
@@ -1087,7 +1020,7 @@ static void paint_vfx_and_icons(uint8_t *atlas_rgba) {
                 if (d > 1.02f) continue;
                 float cov = smoothstepf(1.02f, 0.84f, d);
                 float clump = 0.5f + 0.5f * sinf(dx * 8.5f + dy * 6.5f);
-                float lit = clampf01(0.54f - dx * 0.44f - dy * 0.42f + (1.0f - d) * 0.28f + clump * 0.20f);
+                float lit = clamp01(0.54f - dx * 0.44f - dy * 0.42f + (1.0f - d) * 0.28f + clump * 0.20f);
                 float rr = 96.0f + lit * 124.0f;
                 float rg = 52.0f + lit * 102.0f;
                 float rb = 22.0f + lit * 42.0f;
@@ -1384,11 +1317,33 @@ void studio_renderer_destroy(StudioRenderer *sr) {
 /* ==================== Studio World Renderer (~3 GPU Draw Calls) ==================== */
 
 static inline float w2s_x(const Camera *cam, float wx, float shake_x) {
-    return (wx - (cam->x + shake_x)) * cam->scale + (float)cam->view_w * 0.5f;
+    return camera_world_to_screen_x(cam, wx - shake_x);
 }
 
 static inline float w2s_y(const Camera *cam, float wy, float shake_y) {
-    return (wy - (cam->y + shake_y)) * cam->scale + (float)cam->view_h * 0.5f;
+    return camera_world_to_screen_y(cam, wy - shake_y);
+}
+
+typedef struct {
+    GeomBatch *batch;
+    const Camera *cam;
+    float shx, shy;
+} BatchOverlayCtx;
+
+static void batch_overlay_line_a(void *v, float x0, float y0, float x1, float y1,
+                                 float thick, uint8_t R, uint8_t G, uint8_t B, uint8_t A) {
+    BatchOverlayCtx *c = (BatchOverlayCtx *)v;
+    float lw = fmaxf(1.2f, thick * c->cam->scale);
+    batch_line(c->batch, w2s_x(c->cam, x0, c->shx), w2s_y(c->cam, y0, c->shy),
+               w2s_x(c->cam, x1, c->shx), w2s_y(c->cam, y1, c->shy), lw, R, G, B, A);
+}
+
+static void batch_overlay_ring_a(void *v, float x, float y, float rad, float frac,
+                                 float thick, uint8_t R, uint8_t G, uint8_t B, uint8_t A) {
+    BatchOverlayCtx *c = (BatchOverlayCtx *)v;
+    float lw = fmaxf(1.2f, thick * c->cam->scale);
+    batch_ring_arc(c->batch, w2s_x(c->cam, x, c->shx), w2s_y(c->cam, y, c->shy),
+                   rad * c->cam->scale, frac, lw, R, G, B, A);
 }
 
 void studio_render_world(StudioRenderer *sr, SDL_Renderer *renderer, const Camera *camera,
@@ -1586,7 +1541,7 @@ void studio_render_world(StudioRenderer *sr, SDL_Renderer *renderer, const Camer
             float u = p->age / fmaxf(0.01f, p->life);
             float fade = (1.0f - u);
             fade = (p->kind == VFX_DUST) ? (sinf(fminf(1.0f, u * 4.0f) * 1.5707963f) * fade) : fade;
-            uint8_t a = (uint8_t)((float)p->a * clampf01(fade));
+            uint8_t a = (uint8_t)((float)p->a * clamp01(fade));
             float sx = w2s_x(camera, p->x, shx);
             float sy = w2s_y(camera, p->y, shy);
             float hs = p->size * sc;
@@ -1809,7 +1764,7 @@ void studio_render_world(StudioRenderer *sr, SDL_Renderer *renderer, const Camer
             if (p->kind == VFX_DUST || p->kind == VFX_BLOOD) continue;
             float u = p->age / fmaxf(0.01f, p->life);
             float fade = 1.0f - u;
-            uint8_t a = (uint8_t)((float)p->a * clampf01(fade));
+            uint8_t a = (uint8_t)((float)p->a * clamp01(fade));
             float sx = w2s_x(camera, p->x, shx);
             float sy = w2s_y(camera, p->y, shy);
             float hs = p->size * sc;
@@ -1875,82 +1830,22 @@ void studio_render_world(StudioRenderer *sr, SDL_Renderer *renderer, const Camer
             uint8_t gr = (o.faction == 1) ? 94  : 238;
             uint8_t gg = (o.faction == 1) ? 176 : 92;
             uint8_t gb = (o.faction == 1) ? 255 : 82;
-            float lw = fmaxf(1.4f, (is_focus ? 2.4f : 1.5f) * sc);
-
-            float v_eff = 0.0f;
+            float lw_w = is_focus ? 2.4f : 1.5f;
             float reach = mob_estimate_turn_reach_px(world, o.mob_id, o.cmd_node,
                                                      o.shape, o.doctrine,
-                                                     o.persisted ? 0.0f : o.delay_s, &v_eff);
-            (void)v_eff;
+                                                     o.persisted ? 0.0f : o.delay_s, NULL);
+            BatchOverlayCtx octx = { ab, camera, shx, shy };
+            DrawOps oops = { &octx, NULL, NULL, NULL, batch_overlay_line_a, batch_overlay_ring_a, NULL };
             if (has_o) {
-                float dx = o.anchor.x - ox, dy = o.anchor.y - oy;
-                float dist = sqrtf(dx * dx + dy * dy);
-                if (dist > 6.0f) {
-                    float ux = dx / dist, uy = dy / dist;
-                    float px_v = -uy, py_v = ux;
-                    float solid_end = fminf(reach, dist);
-                    if (solid_end > 2.0f) {
-                        batch_line(ab, w2s_x(camera, ox, shx), w2s_y(camera, oy, shy),
-                                   w2s_x(camera, ox + ux * solid_end, shx), w2s_y(camera, oy + uy * solid_end, shy),
-                                   lw, gr, gg, gb, base_a);
-                    }
-                    int multi = (dist > reach + 4.0f);
-                    if (multi) {
-                        if (is_focus) {
-                            float mx = w2s_x(camera, ox + ux * reach, shx);
-                            float my = w2s_y(camera, oy + uy * reach, shy);
-                            batch_line(ab, mx - px_v * 6.5f * sc, my - py_v * 6.5f * sc,
-                                       mx + px_v * 6.5f * sc, my + py_v * 6.5f * sc,
-                                       lw, 246, 212, 108, base_a);
-                        }
-                        for (float t = reach + 4.0f; t < dist - 8.0f; t += 16.0f) {
-                            float t1 = fminf(dist - 6.0f, t + 8.5f);
-                            batch_line(ab, w2s_x(camera, ox + ux * t, shx), w2s_y(camera, oy + uy * t, shy),
-                                       w2s_x(camera, ox + ux * t1, shx), w2s_y(camera, oy + uy * t1, shy),
-                                       lw * 0.78f, gr, gg, gb, fade_a);
-                        }
-                    }
-                    /* Crisp directional arrowhead */
-                    float ax = w2s_x(camera, o.anchor.x, shx);
-                    float ay = w2s_y(camera, o.anchor.y, shy);
-                    uint8_t aa = multi ? fade_a : base_a;
-                    batch_line(ab, ax, ay, ax + (-ux * 9.5f + px_v * 4.8f) * sc, ay + (-uy * 9.5f + py_v * 4.8f) * sc, lw, gr, gg, gb, aa);
-                    batch_line(ab, ax, ay, ax + (-ux * 9.5f - px_v * 4.8f) * sc, ay + (-uy * 9.5f - py_v * 4.8f) * sc, lw, gr, gg, gb, aa);
-                }
+                scene_draw_reach_arrow(&oops, ox, oy, o.anchor.x, o.anchor.y, reach, lw_w,
+                                       gr, gg, gb, base_a, fade_a, is_focus ? 2 : 1);
             }
-            /* Ghost formation bracket at destination */
-            float ffx = cosf(o.facing_rad), ffy = sinf(o.facing_rad);
-            float rrx = -ffy, rry = ffx;
-            float hw = (o.frontage_m > 1.0f ? 0.5f * o.frontage_m : 3.5f) * S;
-            float hd = (o.target_ranks > 0 ? (float)o.target_ranks * 0.65f : 2.2f) * S;
-            float acx = w2s_x(camera, o.anchor.x, shx);
-            float acy = w2s_y(camera, o.anchor.y, shy);
-            if (o.shape == FORM_RING) {
-                batch_ring_arc(ab, acx, acy, fmaxf(16.0f, hw * 0.6f) * sc, 1.0f, lw, gr, gg, gb, base_a);
-            } else if (o.shape == FORM_WEDGE) {
-                float tx = acx + ffx * 6.0f * sc, ty = acy + ffy * 6.0f * sc;
-                float lx = acx + (-ffx * hd - rrx * hw * 0.7f) * sc, ly = acy + (-ffy * hd - rry * hw * 0.7f) * sc;
-                float rx = acx + (-ffx * hd + rrx * hw * 0.7f) * sc, ry = acy + (-ffy * hd + rry * hw * 0.7f) * sc;
-                batch_line(ab, tx, ty, lx, ly, lw, gr, gg, gb, base_a);
-                batch_line(ab, tx, ty, rx, ry, lw, gr, gg, gb, base_a);
-                batch_line(ab, lx, ly, rx, ry, lw * 0.7f, gr, gg, gb, fade_a);
-            } else if (o.shape == FORM_SQUARE) {
-                float srad = fmaxf(16.0f, hw * 0.55f) * sc;
-                float x0 = acx + (ffx - rrx) * srad, y0 = acy + (ffy - rry) * srad;
-                float x1 = acx + (ffx + rrx) * srad, y1 = acy + (ffy + rry) * srad;
-                float x2 = acx + (-ffx + rrx) * srad, y2 = acy + (-ffy + rry) * srad;
-                float x3 = acx + (-ffx - rrx) * srad, y3 = acy + (-ffy - rry) * srad;
-                batch_line(ab, x0, y0, x1, y1, lw, gr, gg, gb, base_a);
-                batch_line(ab, x1, y1, x2, y2, lw, gr, gg, gb, base_a);
-                batch_line(ab, x2, y2, x3, y3, lw, gr, gg, gb, base_a);
-                batch_line(ab, x3, y3, x0, y0, lw, gr, gg, gb, base_a);
-            } else {
-                float lx = acx - rrx * hw * sc, ly = acy - rry * hw * sc;
-                float rx = acx + rrx * hw * sc, ry = acy + rry * hw * sc;
-                batch_line(ab, lx, ly, rx, ry, lw * 1.25f, gr, gg, gb, base_a);
-                batch_line(ab, lx, ly, lx - ffx * hd * sc, ly - ffy * hd * sc, lw * 0.7f, gr, gg, gb, fade_a);
-                batch_line(ab, rx, ry, rx - ffx * hd * sc, ry - ffy * hd * sc, lw * 0.7f, gr, gg, gb, fade_a);
-                batch_line(ab, acx, acy, acx + ffx * 11.0f * sc, acy + ffy * 11.0f * sc, lw, 246, 212, 108, base_a);
+            float frontage_px = (o.frontage_m > 1.0f ? o.frontage_m : 7.0f) * S;
+            float depth_px = (o.target_ranks > 0 ? (float)o.target_ranks * 0.65f : 2.2f) * S;
+            scene_draw_formation_footprint(&oops, o.anchor.x, o.anchor.y, o.facing_rad,
+                                           o.shape, frontage_px, depth_px, lw_w, gr, gg, gb, base_a);
+            if (o.delay_s > 0.1f) {
+                batch_overlay_ring_a(&octx, o.anchor.x, o.anchor.y, 10.0f, 1.0f, 1.8f, 250, 200, 40, base_a);
             }
         }
     }
@@ -1962,7 +1857,7 @@ void studio_render_world(StudioRenderer *sr, SDL_Renderer *renderer, const Camer
         float b_sc = fminf(1.35f, fmaxf(0.85f, sc));
         for (int b = 0; b < bn; ++b) {
             const BannerLayout *bl = &banners[b];
-            float frac = bl->initial_n > 0 ? clampf01((float)bl->alive_n / (float)bl->initial_n) : 1.0f;
+            float frac = bl->initial_n > 0 ? clamp01((float)bl->alive_n / (float)bl->initial_n) : 1.0f;
             int is_sel = (ui && bl->mob_id >= 0 && bl->mob_id < 64 &&
                           ((ui->selected_mask & (1ULL << bl->mob_id)) != 0));
             int is_hov = (ui && ui->hovered_mob == bl->mob_id);
@@ -2052,117 +1947,6 @@ void studio_draw_unit_icon(StudioRenderer *sr, SDL_Renderer *renderer,
 
 /* ==================== Cached Offscreen Portrait Texture Backend ==================== */
 
-typedef struct {
-    uint8_t *rgba;
-    int w, h;
-} SoftPortraitCtx;
-
-static inline void soft_pt_blend(SoftPortraitCtx *c, int x, int y,
-                                 uint8_t r, uint8_t g, uint8_t b, float a) {
-    if (x < 0 || y < 0 || x >= c->w || y >= c->h || a <= 0.001f) return;
-    if (a > 1.0f) a = 1.0f;
-    uint8_t *p = c->rgba + ((size_t)y * (size_t)c->w + (size_t)x) * 4u;
-    float da = (float)p[3] * (1.0f / 255.0f);
-    float oa = a + da * (1.0f - a);
-    if (oa <= 1e-4f) return;
-    float inv = 1.0f / oa;
-    p[0] = (uint8_t)fminf(255.0f, ((float)r * a + (float)p[0] * da * (1.0f - a)) * inv);
-    p[1] = (uint8_t)fminf(255.0f, ((float)g * a + (float)p[1] * da * (1.0f - a)) * inv);
-    p[2] = (uint8_t)fminf(255.0f, ((float)b * a + (float)p[2] * da * (1.0f - a)) * inv);
-    p[3] = (uint8_t)fminf(255.0f, oa * 255.0f);
-}
-
-static int pt_in_poly_f(float sx, float sy, const float *xs, const float *ys, int n) {
-    int inside = 0;
-    for (int i = 0, j = n - 1; i < n; j = i++) {
-        float yi = ys[i], yj = ys[j];
-        if (((yi > sy) != (yj > sy)) &&
-            (sx < (xs[j] - xs[i]) * (sy - yi) / (yj - yi + 1e-12f) + xs[i])) {
-            inside = !inside;
-        }
-    }
-    return inside;
-}
-
-static void soft_pt_fill_poly(void *v, const float *xs, const float *ys, int n,
-                              uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-    SoftPortraitCtx *c = (SoftPortraitCtx *)v;
-    if (!xs || !ys || n < 3 || a == 0) return;
-    float minx = xs[0], maxx = xs[0], miny = ys[0], maxy = ys[0];
-    for (int i = 1; i < n; ++i) {
-        if (xs[i] < minx) minx = xs[i];
-        if (xs[i] > maxx) maxx = xs[i];
-        if (ys[i] < miny) miny = ys[i];
-        if (ys[i] > maxy) maxy = ys[i];
-    }
-    int x0 = (int)floorf(minx) - 1, x1 = (int)ceilf(maxx) + 1;
-    int y0 = (int)floorf(miny) - 1, y1 = (int)ceilf(maxy) + 1;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 >= c->w) x1 = c->w - 1;
-    if (y1 >= c->h) y1 = c->h - 1;
-    float af = (float)a * (1.0f / 255.0f);
-    for (int y = y0; y <= y1; ++y) {
-        for (int x = x0; x <= x1; ++x) {
-            /* 2x2 supersampled anti-aliasing for silky-smooth portrait vector edges */
-            int hits = 0;
-            hits += pt_in_poly_f((float)x + 0.25f, (float)y + 0.25f, xs, ys, n);
-            hits += pt_in_poly_f((float)x + 0.75f, (float)y + 0.25f, xs, ys, n);
-            hits += pt_in_poly_f((float)x + 0.25f, (float)y + 0.75f, xs, ys, n);
-            hits += pt_in_poly_f((float)x + 0.75f, (float)y + 0.75f, xs, ys, n);
-            if (hits > 0) soft_pt_blend(c, x, y, r, g, b, af * ((float)hits * 0.25f));
-        }
-    }
-}
-
-static void soft_pt_fill_rect(void *v, float x, float y, float w, float h,
-                              uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-    SoftPortraitCtx *c = (SoftPortraitCtx *)v;
-    if (w <= 0.0f || h <= 0.0f || a == 0) return;
-    int x0 = (int)floorf(x), x1 = (int)ceilf(x + w);
-    int y0 = (int)floorf(y), y1 = (int)ceilf(y + h);
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > c->w) x1 = c->w;
-    if (y1 > c->h) y1 = c->h;
-    float af = (float)a * (1.0f / 255.0f);
-    for (int py = y0; py < y1; ++py) {
-        for (int px = x0; px < x1; ++px) {
-            soft_pt_blend(c, px, py, r, g, b, af);
-        }
-    }
-}
-
-static void soft_pt_stroke_rect(void *v, float x, float y, float w, float h, float thick,
-                                uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-    if (w <= 0.0f || h <= 0.0f || thick <= 0.0f || a == 0) return;
-    soft_pt_fill_rect(v, x, y, w, thick, r, g, b, a);
-    soft_pt_fill_rect(v, x, y + h - thick, w, thick, r, g, b, a);
-    soft_pt_fill_rect(v, x, y + thick, thick, fmaxf(0.0f, h - 2.0f * thick), r, g, b, a);
-    soft_pt_fill_rect(v, x + w - thick, y + thick, thick, fmaxf(0.0f, h - 2.0f * thick), r, g, b, a);
-}
-
-static void soft_pt_fill_circle(void *v, float cx, float cy, float rad,
-                                uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-    SoftPortraitCtx *c = (SoftPortraitCtx *)v;
-    if (rad <= 0.1f || a == 0) return;
-    int x0 = (int)floorf(cx - rad - 1.0f), x1 = (int)ceilf(cx + rad + 1.0f);
-    int y0 = (int)floorf(cy - rad - 1.0f), y1 = (int)ceilf(cy + rad + 1.0f);
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 >= c->w) x1 = c->w - 1;
-    if (y1 >= c->h) y1 = c->h - 1;
-    float af = (float)a * (1.0f / 255.0f);
-    for (int py = y0; py <= y1; ++py) {
-        for (int px = x0; px <= x1; ++px) {
-            float dx = (float)px + 0.5f - cx;
-            float dy = (float)py + 0.5f - cy;
-            float cov = clampf01(rad + 0.55f - sqrtf(dx * dx + dy * dy));
-            if (cov > 0.0f) soft_pt_blend(c, px, py, r, g, b, af * cov);
-        }
-    }
-}
-
 void studio_render_portrait(StudioRenderer *sr, SDL_Renderer *renderer,
                             int slot, float x, float y, float w, float h,
                             uint8_t faction, PortraitArchetype archetype,
@@ -2175,10 +1959,8 @@ void studio_render_portrait(StudioRenderer *sr, SDL_Renderer *renderer,
         sr->portrait_fac[slot]  != (int)faction) {
         uint8_t *buf = calloc((size_t)PSIZE * (size_t)PSIZE * 4u, 1);
         if (buf) {
-            SoftPortraitCtx pctx = { buf, PSIZE, PSIZE };
-            PortraitDrawOps pops = {
-                &pctx, soft_pt_fill_poly, soft_pt_fill_rect, soft_pt_stroke_rect, soft_pt_fill_circle
-            };
+            SoftCanvas pctx = { buf, PSIZE, PSIZE, 4 };
+            PortraitDrawOps pops = soft_canvas_portrait_ops(&pctx);
             portrait_draw_general(&pops, 0.0f, 0.0f, (float)PSIZE, (float)PSIZE,
                                   faction, archetype, mood, 0.0f);
             if (!sr->portrait_tex[slot]) {
@@ -2225,113 +2007,26 @@ void studio_render_portrait(StudioRenderer *sr, SDL_Renderer *renderer,
     }
 }
 
-/* ==================== Legacy Compatibility Helpers (for --bench & rings) ==================== */
-
-SDL_Texture *disc_texture_create(SDL_Renderer *renderer) {
-    const int n = 32;
-    SDL_Surface *surf = SDL_CreateRGBSurfaceWithFormat(0, n, n, 32, SDL_PIXELFORMAT_RGBA32);
-    if (!surf) return NULL;
-    SDL_FillRect(surf, NULL, SDL_MapRGBA(surf->format, 0, 0, 0, 0));
-    SDL_LockSurface(surf);
-    uint8_t *px = surf->pixels;
-    float c = (n - 1) * 0.5f;
-    float rad = n * 0.5f - 1.5f;
-    for (int y = 0; y < n; ++y) {
-        for (int x = 0; x < n; ++x) {
-            float dx = (float)x - c, dy = (float)y - c;
-            float a = clampf01(rad + 0.5f - sqrtf(dx * dx + dy * dy));
-            uint8_t *p = px + y * surf->pitch + x * 4;
-            p[0] = p[1] = p[2] = 255;
-            p[3] = (uint8_t)(a * 255.0f + 0.5f);
-        }
-    }
-    SDL_UnlockSurface(surf);
-    SDL_Texture *tex = SDL_CreateTextureFromSurface(renderer, surf);
-    SDL_FreeSurface(surf);
-    if (tex) SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
-    return tex;
-}
+/* ==================== Overlay Ring & Segment Helpers ==================== */
 
 void render_segment(SDL_Renderer* renderer, Camera* camera, float x1, float y1, float x2, float y2) {
-    float half_w = (float)camera->view_w * 0.5f;
-    float half_h = (float)camera->view_h * 0.5f;
-    float sx1 = (x1 - camera->x) * camera->scale + half_w;
-    float sy1 = (y1 - camera->y) * camera->scale + half_h;
-    float sx2 = (x2 - camera->x) * camera->scale + half_w;
-    float sy2 = (y2 - camera->y) * camera->scale + half_h;
-    SDL_RenderDrawLineF(renderer, sx1, sy1, sx2, sy2);
+    SDL_RenderDrawLineF(renderer,
+                        camera_world_to_screen_x(camera, x1), camera_world_to_screen_y(camera, y1),
+                        camera_world_to_screen_x(camera, x2), camera_world_to_screen_y(camera, y2));
 }
 
-typedef struct {
-    SDL_Renderer *renderer;
-    const Camera *camera;
-    SDL_Texture *disc;
-    SDL_Texture **bg_tex;
-} SdlDrawCtx;
-
-static inline float sdl_sx(const Camera *cam, float wx) {
-    return (wx - cam->x) * cam->scale + (float)cam->view_w * 0.5f;
-}
-static inline float sdl_sy(const Camera *cam, float wy) {
-    return (wy - cam->y) * cam->scale + (float)cam->view_h * 0.5f;
-}
-
-static void sdl_fill_bg(void *v, uint8_t r, uint8_t g, uint8_t b) {
-    SdlDrawCtx *c = (SdlDrawCtx *)v;
-    SDL_SetRenderDrawColor(c->renderer, 11, 14, 20, 255);
-    SDL_RenderClear(c->renderer);
-    SDL_FRect world_rc = {
-        sdl_sx(c->camera, 0.0f), sdl_sy(c->camera, 0.0f),
-        (float)WORLD_WIDTH * c->camera->scale, (float)WORLD_HEIGHT * c->camera->scale
-    };
-    SDL_SetRenderDrawColor(c->renderer, r, g, b, 255);
-    SDL_RenderFillRectF(c->renderer, &world_rc);
-}
-
-static void sdl_blit_rgb(void *v, const uint8_t *rgb, int w, int h) {
-    SdlDrawCtx *c = (SdlDrawCtx *)v;
-    if (!rgb || !c->bg_tex) return;
-    if (!*c->bg_tex) {
-        *c->bg_tex = SDL_CreateTexture(c->renderer, SDL_PIXELFORMAT_RGB24,
-                                       SDL_TEXTUREACCESS_STREAMING, w, h);
-    }
-    if (!*c->bg_tex) return;
-    SDL_UpdateTexture(*c->bg_tex, NULL, rgb, w * 3);
-    SDL_FRect dst = {
-        sdl_sx(c->camera, 0.0f), sdl_sy(c->camera, 0.0f),
-        (float)w * c->camera->scale, (float)h * c->camera->scale
-    };
-    SDL_RenderCopyF(c->renderer, *c->bg_tex, NULL, &dst);
-}
-
-static void sdl_disk_a(void *v, float x, float y, float r,
-                       uint8_t R, uint8_t G, uint8_t B, uint8_t A) {
-    SdlDrawCtx *c = (SdlDrawCtx *)v;
-    if (!c->disc || r <= 0.05f || A == 0) return;
-    float sx = sdl_sx(c->camera, x), sy = sdl_sy(c->camera, y);
-    float sr = r * c->camera->scale;
-    if (sx + sr < 0.0f || sx - sr > (float)c->camera->view_w ||
-        sy + sr < 0.0f || sy - sr > (float)c->camera->view_h) return;
-    SDL_SetTextureColorMod(c->disc, R, G, B);
-    SDL_SetTextureAlphaMod(c->disc, A);
-    SDL_FRect dst = { sx - sr, sy - sr, sr * 2.0f, sr * 2.0f };
-    SDL_RenderCopyF(c->renderer, c->disc, NULL, &dst);
-}
-
-static void sdl_disk(void *v, float x, float y, float r, uint8_t R, uint8_t G, uint8_t B) {
-    sdl_disk_a(v, x, y, r, R, G, B, 255);
-}
-
-static void sdl_thick_line_a(void *v, float x0, float y0, float x1, float y1, float thick,
-                             uint8_t R, uint8_t G, uint8_t B, uint8_t A) {
-    SdlDrawCtx *c = (SdlDrawCtx *)v;
-    if (A == 0) return;
-    float sx0 = sdl_sx(c->camera, x0), sy0 = sdl_sy(c->camera, y0);
-    float sx1 = sdl_sx(c->camera, x1), sy1 = sdl_sy(c->camera, y1);
+void render_thick_line_sdl(SDL_Renderer *renderer, const Camera *camera,
+                           float x0, float y0, float x1, float y1, float thick,
+                           uint8_t R, uint8_t G, uint8_t B, uint8_t A) {
+    if (!renderer || !camera || A == 0) return;
+    float sx0 = camera_world_to_screen_x(camera, x0);
+    float sy0 = camera_world_to_screen_y(camera, y0);
+    float sx1 = camera_world_to_screen_x(camera, x1);
+    float sy1 = camera_world_to_screen_y(camera, y1);
     float dx = sx1 - sx0, dy = sy1 - sy0;
     float len = sqrtf(dx * dx + dy * dy);
     if (len < 1e-3f) return;
-    float half = fmaxf(0.5f, 0.5f * thick * c->camera->scale);
+    float half = fmaxf(0.5f, 0.5f * thick * camera->scale);
     float px = -dy / len * half, py = dx / len * half;
     SDL_Color col = { R, G, B, A };
     SDL_Vertex verts[4] = {
@@ -2341,114 +2036,34 @@ static void sdl_thick_line_a(void *v, float x0, float y0, float x1, float y1, fl
         { { sx1 - px, sy1 - py }, col, { 0, 0 } }
     };
     static const int idxs[6] = { 0, 1, 2, 0, 2, 3 };
-    SDL_RenderGeometry(c->renderer, NULL, verts, 4, idxs, 6);
-}
-
-static void sdl_thick_line(void *v, float x0, float y0, float x1, float y1, float thick,
-                           uint8_t R, uint8_t G, uint8_t B) {
-    sdl_thick_line_a(v, x0, y0, x1, y1, thick, R, G, B, 255);
-}
-
-static void sdl_ring_arc_a(void *v, float x, float y, float rad, float frac, float thick,
-                           uint8_t R, uint8_t G, uint8_t B, uint8_t A) {
-    if (frac <= 0.0f || A == 0) return;
-    if (frac > 1.0f) frac = 1.0f;
-    int segs = (int)(frac * 28.0f);
-    if (segs < 4) segs = 4;
-    float a0 = -1.5707963f;
-    float da = (6.2831853f * frac) / (float)segs;
-    float px = x + cosf(a0) * rad, py = y + sinf(a0) * rad;
-    for (int i = 1; i <= segs; ++i) {
-        float ang = a0 + da * (float)i;
-        float nx = x + cosf(ang) * rad, ny = y + sinf(ang) * rad;
-        sdl_thick_line_a(v, px, py, nx, ny, thick, R, G, B, A);
-        px = nx; py = ny;
-    }
-}
-
-static void sdl_ring_arc(void *v, float x, float y, float rad, float frac, float thick,
-                         uint8_t R, uint8_t G, uint8_t B) {
-    sdl_ring_arc_a(v, x, y, rad, frac, thick, R, G, B, 255);
-}
-
-static void sdl_poly_a(void *v, const float *xs, const float *ys, int n,
-                       uint8_t R, uint8_t G, uint8_t B, uint8_t A) {
-    SdlDrawCtx *c = (SdlDrawCtx *)v;
-    if (!xs || !ys || n < 3 || n > 16 || A == 0) return;
-    SDL_Color col = { R, G, B, A };
-    SDL_Vertex verts[16];
-    int idxs[48];
-    for (int i = 0; i < n; ++i) {
-        verts[i].position.x = sdl_sx(c->camera, xs[i]);
-        verts[i].position.y = sdl_sy(c->camera, ys[i]);
-        verts[i].color = col;
-        verts[i].tex_coord.x = 0.0f;
-        verts[i].tex_coord.y = 0.0f;
-    }
-    int ni = 0;
-    for (int i = 1; i + 1 < n; ++i) {
-        idxs[ni++] = 0; idxs[ni++] = i; idxs[ni++] = i + 1;
-    }
-    SDL_RenderGeometry(c->renderer, NULL, verts, n, idxs, ni);
+    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+    SDL_RenderGeometry(renderer, NULL, verts, 4, idxs, 6);
 }
 
 void render_ring_sdl(SDL_Renderer *renderer, const Camera *camera, float x, float y,
                      float rad, float thick, uint8_t r, uint8_t g, uint8_t b) {
-    SdlDrawCtx ctx = { renderer, camera, NULL, NULL };
-    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-    sdl_ring_arc_a(&ctx, x, y, rad, 1.0f, thick, r, g, b, 255);
+    if (!renderer || !camera || rad <= 0.5f) return;
+    const int segs = 28;
+    float a0 = -PI_F * 0.5f;
+    float da = TWO_PI_F / (float)segs;
+    float px = x + cosf(a0) * rad, py = y + sinf(a0) * rad;
+    for (int i = 1; i <= segs; ++i) {
+        float ang = a0 + da * (float)i;
+        float nx = x + cosf(ang) * rad, ny = y + sinf(ang) * rad;
+        render_thick_line_sdl(renderer, camera, px, py, nx, ny, thick, r, g, b, 255);
+        px = nx; py = ny;
+    }
 }
 
 void render_dashed_ring_sdl(SDL_Renderer *renderer, const Camera *camera, float x, float y,
                             float rad, float thick, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     if (!renderer || !camera || rad <= 0.5f || a == 0) return;
-    SdlDrawCtx ctx = { renderer, camera, NULL, NULL };
-    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-    float circ = 6.2831853f * rad;
-    int dashes = (int)(circ / 14.0f);
-    if (dashes < 14) dashes = 14;
-    if (dashes > 48) dashes = 48;
-    float step = 6.2831853f / (float)dashes;
+    int dashes = clampi((int)(TWO_PI_F * rad / 14.0f), 14, 48);
+    float step = TWO_PI_F / (float)dashes;
     float dash_span = step * 0.56f;
     for (int i = 0; i < dashes; ++i) {
         float a0 = (float)i * step, a1 = a0 + dash_span;
-        sdl_thick_line_a(&ctx, x + cosf(a0) * rad, y + sinf(a0) * rad,
-                         x + cosf(a1) * rad, y + sinf(a1) * rad, thick, r, g, b, a);
-    }
-}
-
-void render_world_sdl_ex(SDL_Renderer *renderer, const Camera *camera, SDL_Texture *disc,
-                         SDL_Texture **bg_tex, World *world, const Scenario *scenario,
-                         int colour_mode, const SceneUiState *ui) {
-    SdlDrawCtx ctx = { renderer, camera, disc, bg_tex };
-    DrawOps ops = {
-        &ctx, sdl_fill_bg, sdl_blit_rgb, sdl_disk, sdl_thick_line, sdl_ring_arc,
-        sdl_disk_a, sdl_thick_line_a, sdl_ring_arc_a, sdl_poly_a
-    };
-    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-    scene_draw_world_ex(&ops, world, scenario, colour_mode, ui);
-    if (disc) {
-        SDL_SetTextureColorMod(disc, 255, 255, 255);
-        SDL_SetTextureAlphaMod(disc, 255);
-    }
-}
-
-void render_world_sdl(SDL_Renderer *renderer, const Camera *camera, SDL_Texture *disc,
-                      SDL_Texture **bg_tex, World *world, const Scenario *scenario,
-                      int colour_mode) {
-    render_world_sdl_ex(renderer, camera, disc, bg_tex, world, scenario, colour_mode, NULL);
-}
-
-void render_portrait_sdl(SDL_Renderer *renderer, SDL_Texture *disc,
-                         float x, float y, float w, float h,
-                         uint8_t faction, PortraitArchetype archetype,
-                         PortraitMood mood, float pulse_t) {
-    UNUSED(disc);
-    if (!renderer) return;
-    /* Fallback immediate portrait draw if needed */
-    StudioRenderer *tmp = studio_renderer_create(renderer);
-    if (tmp) {
-        studio_render_portrait(tmp, renderer, 0, x, y, w, h, faction, archetype, mood, pulse_t);
-        studio_renderer_destroy(tmp);
+        render_thick_line_sdl(renderer, camera, x + cosf(a0) * rad, y + sinf(a0) * rad,
+                              x + cosf(a1) * rad, y + sinf(a1) * rad, thick, r, g, b, a);
     }
 }

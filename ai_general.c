@@ -7,8 +7,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define PI_F 3.14159265f
-
 typedef enum {
     AI_PLAY_NONE = 0,
     AI_PLAY_KING_CAP,
@@ -60,7 +58,6 @@ typedef struct {
     float px, py;        /* unit lateral (frontage) vector */
     float half_depth_px; /* half-extent along forward axis */
     float half_front_px; /* half-extent along frontage axis */
-    float bound_r_px;    /* conservative effective radius */
 } MobIntel;
 
 typedef struct {
@@ -72,29 +69,17 @@ typedef struct {
     int alloc_kind;
 } AiPlay;
 
-static float clampf_val(float v, float lo, float hi) {
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return v;
-}
-
-static int clampi_val(int v, int lo, int hi) {
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return v;
-}
-
 /* Smoothly map value `v` in [lo, hi] onto normalized [0, 1]. */
 static float norm01(float v, float lo, float hi) {
     if (hi <= lo) return (v >= hi) ? 1.0f : 0.0f;
-    return clampf_val((v - lo) / (hi - lo), 0.0f, 1.0f);
+    return clampf((v - lo) / (hi - lo), 0.0f, 1.0f);
 }
 
 static Vec2 clamp_map(float x, float y) {
     float mx = fminf(48.0f, 0.12f * (float)WIN_WIDTH);
     float my = fminf(48.0f, 0.12f * (float)WIN_HEIGHT);
-    return vec2(clampf_val(x, mx, (float)WIN_WIDTH - mx),
-                clampf_val(y, my, (float)WIN_HEIGHT - my));
+    return vec2(clampf(x, mx, (float)WIN_WIDTH - mx),
+                clampf(y, my, (float)WIN_HEIGHT - my));
 }
 
 static Vec2 clamp_zone(float x, float y, Region z) {
@@ -105,7 +90,7 @@ static Vec2 clamp_zone(float x, float y, Region z) {
     float y1 = z.y + z.h - pad;
     if (x0 > x1) { x0 = z.x; x1 = z.x + z.w; }
     if (y0 > y1) { y0 = z.y; y1 = z.y + z.h; }
-    return vec2(clampf_val(x, x0, x1), clampf_val(y, y0, y1));
+    return vec2(clampf(x, x0, x1), clampf(y, y0, y1));
 }
 
 /* Derive fallback King coordinates from the faction's deploy zone & map size. */
@@ -116,6 +101,45 @@ static Vec2 fallback_king_pos(const World *w, uint8_t faction) {
     float x = (faction == 1) ? (z.x + inset) : (z.x + z.w - inset);
     float y = z.y + 0.5f * z.h;
     return clamp_map(x, y);
+}
+
+static int get_king_pos(World *w, uint8_t faction, int *out_agent, Vec2 *out_pos) {
+    Swarm *s = world_swarm(w);
+    int king_a = world_king_agent(w, faction);
+    int has_king = (s && king_a >= 0 && (size_t)king_a < s->count &&
+                    s->state[(size_t)king_a] == AGENT_ACTIVE);
+    if (out_agent) *out_agent = king_a;
+    if (out_pos) {
+        *out_pos = has_king ? vec2(s->x[(size_t)king_a], s->y[(size_t)king_a])
+                            : fallback_king_pos(w, faction);
+    }
+    return has_king;
+}
+
+static void apply_role_posture(const World *w, uint8_t faction, const GeneralGenome *g,
+                               float *w_agg, float *w_def) {
+    *w_agg = g->w_agg;
+    *w_def = g->w_def;
+    int fac_role = world_faction_role(w, faction);
+    if (fac_role == FACTION_ROLE_DEFENDER) {
+        *w_def = clampf(*w_def + g->defender_posture_shift, 0.35f, 2.40f);
+        *w_agg = clampf(*w_agg - 0.45f * g->defender_posture_shift, 0.35f, 2.40f);
+    } else if (fac_role == FACTION_ROLE_ATTACKER) {
+        *w_agg = clampf(*w_agg + 0.65f * g->defender_posture_shift, 0.35f, 2.40f);
+        *w_def = clampf(*w_def - 0.35f * g->defender_posture_shift, 0.35f, 2.40f);
+    }
+}
+
+static int push_ai_play(AiPlay *plays, int *np, float score, float flex_m,
+                        int play_type, MobId target_mob, int alloc_kind, WegoOrder order) {
+    int idx = (*np)++;
+    plays[idx].score = score;
+    plays[idx].flex_m = flex_m;
+    plays[idx].play_type = play_type;
+    plays[idx].target_mob = target_mob;
+    plays[idx].alloc_kind = alloc_kind;
+    plays[idx].order = order;
+    return idx;
 }
 
 /* Oriented half-extent of mob `m` along unit vector (ux, uy), in pixels. */
@@ -173,6 +197,31 @@ static void add_waypoint_cand(Vec2 *cands, int *n_cands, int max_cands,
     cands[(*n_cands)++] = p;
 }
 
+static void scan_gap_line(const World *w, Vec2 *cands, int *n_cands, int max_cands,
+                          int horizontal, float fixed_coord, float pad, float span_dim,
+                          float wall_clr) {
+    const int SAMPLES = 40;
+    int in_gap = 0;
+    float gap_start = 0.0f;
+    for (int i = 0; i <= SAMPLES; ++i) {
+        float c = pad + (span_dim - 2.0f * pad) * ((float)i / (float)SAMPLES);
+        float x = horizontal ? c : fixed_coord;
+        float y = horizontal ? fixed_coord : c;
+        int clear = (i < SAMPLES) && !world_point_impassable(w, x, y, wall_clr);
+        if (clear && !in_gap) {
+            in_gap = 1;
+            gap_start = c;
+        } else if (!clear && in_gap) {
+            float prev_c = pad + (span_dim - 2.0f * pad) * ((float)(i - 1) / (float)SAMPLES);
+            float mid_c = 0.5f * (gap_start + prev_c);
+            add_waypoint_cand(cands, n_cands, max_cands, w,
+                              horizontal ? mid_c : fixed_coord,
+                              horizontal ? fixed_coord : mid_c, wall_clr);
+            in_gap = 0;
+        }
+    }
+}
+
 /* Wall/lake/choke-aware waypointing: when direct LOS from `from` to `to` is blocked
    by walls, towers, or deep lakes, steer toward the best clear gap/gate/causeway portal. */
 static Vec2 ai_route_around_walls(World *w, Vec2 from, Vec2 to, float S, float *io_facing) {
@@ -196,39 +245,11 @@ static Vec2 ai_route_around_walls(World *w, Vec2 from, Vec2 to, float S, float *
     float mid_y = 0.5f * (from.y + to.y);
     float pad_x = fminf(44.0f, 0.08f * (float)WIN_WIDTH);
     float pad_y = fminf(44.0f, 0.08f * (float)WIN_HEIGHT);
-    const int SAMPLES = 40;
 
     /* Vertical scan at mid_x (catches vertical gorge bastions, castle gates, and central lakes) */
-    int in_gap = 0;
-    float gap_start = 0.0f;
-    for (int i = 0; i <= SAMPLES; ++i) {
-        float y = pad_y + ((float)WIN_HEIGHT - 2.0f * pad_y) * ((float)i / (float)SAMPLES);
-        int clear = (i < SAMPLES) && !world_point_impassable(w, mid_x, y, wall_clr);
-        if (clear && !in_gap) {
-            in_gap = 1;
-            gap_start = y;
-        } else if (!clear && in_gap) {
-            float prev_y = pad_y + ((float)WIN_HEIGHT - 2.0f * pad_y) * ((float)(i - 1) / (float)SAMPLES);
-            add_waypoint_cand(cands, &n_cands, 64, w, mid_x, 0.5f * (gap_start + prev_y), wall_clr);
-            in_gap = 0;
-        }
-    }
-
+    scan_gap_line(w, cands, &n_cands, 64, 0, mid_x, pad_y, (float)WIN_HEIGHT, wall_clr);
     /* Horizontal scan at mid_y (catches horizontal wall dividers and lakes) */
-    in_gap = 0;
-    gap_start = 0.0f;
-    for (int i = 0; i <= SAMPLES; ++i) {
-        float x = pad_x + ((float)WIN_WIDTH - 2.0f * pad_x) * ((float)i / (float)SAMPLES);
-        int clear = (i < SAMPLES) && !world_point_impassable(w, x, mid_y, wall_clr);
-        if (clear && !in_gap) {
-            in_gap = 1;
-            gap_start = x;
-        } else if (!clear && in_gap) {
-            float prev_x = pad_x + ((float)WIN_WIDTH - 2.0f * pad_x) * ((float)(i - 1) / (float)SAMPLES);
-            add_waypoint_cand(cands, &n_cands, 64, w, 0.5f * (gap_start + prev_x), mid_y, wall_clr);
-            in_gap = 0;
-        }
-    }
+    scan_gap_line(w, cands, &n_cands, 64, 1, mid_y, pad_x, (float)WIN_WIDTH, wall_clr);
 
     /* 2. Wall-endpoint clearance portals (handles thick box bastions and castle walls) */
     if (walls) {
@@ -320,49 +341,112 @@ int ai_general_parse_style(const char *name, GeneralStyle *out) {
     return 0;
 }
 
+#define GENE_F(field, lo, hi)       { #field, offsetof(GeneralGenome, field), 0, 1, (lo), (hi) }
+#define GENE_I(field, lo, hi)       { #field, offsetof(GeneralGenome, field), 1, 1, (lo), (hi) }
+#define GENE_FIXED_F(field, lo, hi) { #field, offsetof(GeneralGenome, field), 0, 0, (lo), (hi) }
+
+static const GeneralGeneSpec GENES[] = {
+    GENE_F(w_agg,                  0.40f,  2.00f),
+    GENE_F(w_def,                  0.40f,  2.00f),
+    GENE_F(w_tac,                  0.40f,  2.00f),
+    GENE_FIXED_F(randomness,       0.00f,  0.60f),
+
+    GENE_F(wing_asymmetry,        -1.00f,  1.00f),
+    GENE_F(reserve_frac,           0.00f,  0.45f),
+    GENE_F(crest_affinity,         0.00f,  2.00f),
+
+    GENE_F(inf_frontage_m,         7.00f, 18.00f),
+    GENE_I(inf_ranks,              2.00f,  6.00f),
+    GENE_F(elastic_flex_m,         0.00f,  8.00f),
+    GENE_F(brace_bias,             0.00f,  1.00f),
+    GENE_F(rotate_stamina_thresh,  0.50f,  0.95f),
+
+    GENE_F(cav_delay_prob,         0.00f,  1.00f),
+    GENE_F(cav_delay_s,            0.00f,  3.00f),
+    GENE_F(cleanup_broken_frac,    0.10f,  0.50f),
+    GENE_F(king_guard_radius_m,    4.00f, 12.00f),
+    GENE_F(retreat_panic_thresh,   0.25f,  0.85f),
+
+    GENE_F(archer_standoff_m,     14.00f, 24.00f),
+    GENE_F(kite_dist_m,            8.00f, 16.00f),
+    GENE_F(split_flank_thresh,     0.00f,  1.00f),
+    GENE_F(merge_depleted_frac,    0.00f,  0.50f),
+
+    GENE_I(cmd_squad_size,         5.00f, 25.00f),
+    GENE_I(cmd_group_by,           1.00f,  6.00f),
+    GENE_FIXED_F(cmd_hop_delay_s,  0.20f,  1.20f),
+
+    GENE_F(defender_posture_shift,-0.50f,  0.80f),
+    GENE_F(inf_wedge_bias,         0.00f,  1.00f),
+    GENE_F(focus_fire_bias,        0.00f,  1.00f),
+    GENE_F(split_echelon_bias,     0.00f,  1.00f),
+    GENE_F(order_delay_s,          0.00f,  2.00f)
+};
+
+int ai_general_gene_count(void) {
+    return (int)ARRAY_COUNT(GENES);
+}
+
+const GeneralGeneSpec *ai_general_gene_spec(int idx) {
+    if (idx < 0 || idx >= (int)ARRAY_COUNT(GENES)) return NULL;
+    return &GENES[idx];
+}
+
+float ai_general_gene_get(const GeneralGenome *genome, int idx) {
+    if (!genome || idx < 0 || idx >= (int)ARRAY_COUNT(GENES)) return 0.0f;
+    const unsigned char *base = (const unsigned char *)genome;
+    if (GENES[idx].is_int) {
+        int v = 0;
+        memcpy(&v, base + GENES[idx].offset, sizeof(int));
+        return (float)v;
+    }
+    float v = 0.0f;
+    memcpy(&v, base + GENES[idx].offset, sizeof(float));
+    return v;
+}
+
+void ai_general_gene_set(GeneralGenome *genome, int idx, float val) {
+    if (!genome || idx < 0 || idx >= (int)ARRAY_COUNT(GENES)) return;
+    unsigned char *base = (unsigned char *)genome;
+    val = clampf(val, GENES[idx].lo, GENES[idx].hi);
+    if (GENES[idx].is_int) {
+        int iv = (int)lroundf(val);
+        memcpy(base + GENES[idx].offset, &iv, sizeof(int));
+    } else {
+        memcpy(base + GENES[idx].offset, &val, sizeof(float));
+    }
+}
+
+void ai_general_print_genome(FILE *fp, const GeneralGenome *genome, const char *var_name) {
+    if (!fp || !genome) return;
+    const char *name = (var_name && var_name[0]) ? var_name : "GENOME";
+    int n = (int)ARRAY_COUNT(GENES);
+    fprintf(fp, "static const GeneralGenome %s = {\n", name);
+    for (int i = 0; i < n; ++i) {
+        if (GENES[i].is_int) {
+            fprintf(fp, "    .%-22s = %d%s\n", GENES[i].name,
+                    (int)lroundf(ai_general_gene_get(genome, i)),
+                    (i + 1 < n) ? "," : "");
+        } else {
+            fprintf(fp, "    .%-22s = %.3ff%s\n", GENES[i].name,
+                    ai_general_gene_get(genome, i),
+                    (i + 1 < n) ? "," : "");
+        }
+    }
+    fprintf(fp, "};\n");
+}
+
 void ai_general_clamp_genome(GeneralGenome *g) {
     if (!g) return;
-    g->w_agg                 = clampf_val(g->w_agg, 0.40f, 2.00f);
-    g->w_def                 = clampf_val(g->w_def, 0.40f, 2.00f);
-    g->w_tac                 = clampf_val(g->w_tac, 0.40f, 2.00f);
-    g->randomness            = clampf_val(g->randomness, 0.00f, 0.60f);
-
-    g->wing_asymmetry        = clampf_val(g->wing_asymmetry, -1.00f, 1.00f);
-    g->reserve_frac          = clampf_val(g->reserve_frac, 0.00f, 0.45f);
-    g->crest_affinity        = clampf_val(g->crest_affinity, 0.00f, 2.00f);
-
-    g->inf_frontage_m        = clampf_val(g->inf_frontage_m, 7.0f, 18.0f);
-    g->inf_ranks             = clampi_val(g->inf_ranks, 2, 6);
-    g->elastic_flex_m        = clampf_val(g->elastic_flex_m, 0.0f, 8.0f);
-    g->brace_bias            = clampf_val(g->brace_bias, 0.00f, 1.00f);
-    g->rotate_stamina_thresh = clampf_val(g->rotate_stamina_thresh, 0.50f, 0.95f);
-
-    g->cav_delay_prob        = clampf_val(g->cav_delay_prob, 0.00f, 1.00f);
-    g->cav_delay_s           = clampf_val(g->cav_delay_s, 0.0f, 3.0f);
-    g->cleanup_broken_frac   = clampf_val(g->cleanup_broken_frac, 0.10f, 0.50f);
-    g->king_guard_radius_m   = clampf_val(g->king_guard_radius_m, 4.0f, 12.0f);
-    g->retreat_panic_thresh  = clampf_val(g->retreat_panic_thresh, 0.25f, 0.85f);
-
-    g->archer_standoff_m     = clampf_val(g->archer_standoff_m, 14.0f, 24.0f);
-    g->kite_dist_m           = clampf_val(g->kite_dist_m, 8.0f, 16.0f);
-    g->split_flank_thresh    = clampf_val(g->split_flank_thresh, 0.00f, 1.00f);
-    g->merge_depleted_frac   = clampf_val(g->merge_depleted_frac, 0.00f, 0.50f);
-
-    g->cmd_squad_size        = clampi_val(g->cmd_squad_size, 5, 25);
-    g->cmd_group_by          = clampi_val(g->cmd_group_by, 1, 6);
-    g->cmd_hop_delay_s       = clampf_val(g->cmd_hop_delay_s, 0.20f, 1.20f);
-
-    g->defender_posture_shift= clampf_val(g->defender_posture_shift, -0.50f, 0.80f);
-    g->inf_wedge_bias        = clampf_val(g->inf_wedge_bias, 0.00f, 1.00f);
-    g->focus_fire_bias       = clampf_val(g->focus_fire_bias, 0.00f, 1.00f);
-    g->split_echelon_bias    = clampf_val(g->split_echelon_bias, 0.00f, 1.00f);
-    g->order_delay_s         = clampf_val(g->order_delay_s, 0.00f, 2.00f);
+    for (int i = 0; i < (int)ARRAY_COUNT(GENES); ++i) {
+        ai_general_gene_set(g, i, ai_general_gene_get(g, i));
+    }
 }
 
 void ai_general_apply_difficulty(GeneralGenome *g, float randomness, float cmd_hop_delay_s) {
     if (!g) return;
-    if (randomness >= 0.0f)      g->randomness      = clampf_val(randomness, 0.00f, 0.60f);
-    if (cmd_hop_delay_s >= 0.0f) g->cmd_hop_delay_s = clampf_val(cmd_hop_delay_s, 0.20f, 1.20f);
+    if (randomness >= 0.0f)      g->randomness      = clampf(randomness, 0.00f, 0.60f);
+    if (cmd_hop_delay_s >= 0.0f) g->cmd_hop_delay_s = clampf(cmd_hop_delay_s, 0.20f, 1.20f);
 }
 
 GeneralGenome ai_general_preset(GeneralStyle style) {
@@ -534,39 +618,13 @@ int ai_general_load_genome(const char *path, GeneralGenome *out) {
         float val = strtof(p, &endp);
         if (endp == p) continue;
 
-        int matched = 1;
-        if      (strcmp(key, "w_agg") == 0)                  g.w_agg = val;
-        else if (strcmp(key, "w_def") == 0)                  g.w_def = val;
-        else if (strcmp(key, "w_tac") == 0)                  g.w_tac = val;
-        else if (strcmp(key, "randomness") == 0)             g.randomness = val;
-        else if (strcmp(key, "wing_asymmetry") == 0)         g.wing_asymmetry = val;
-        else if (strcmp(key, "reserve_frac") == 0)           g.reserve_frac = val;
-        else if (strcmp(key, "crest_affinity") == 0)         g.crest_affinity = val;
-        else if (strcmp(key, "inf_frontage_m") == 0)         g.inf_frontage_m = val;
-        else if (strcmp(key, "inf_ranks") == 0)              g.inf_ranks = (int)lroundf(val);
-        else if (strcmp(key, "elastic_flex_m") == 0)         g.elastic_flex_m = val;
-        else if (strcmp(key, "brace_bias") == 0)             g.brace_bias = val;
-        else if (strcmp(key, "rotate_stamina_thresh") == 0)  g.rotate_stamina_thresh = val;
-        else if (strcmp(key, "cav_delay_prob") == 0)         g.cav_delay_prob = val;
-        else if (strcmp(key, "cav_delay_s") == 0)            g.cav_delay_s = val;
-        else if (strcmp(key, "cleanup_broken_frac") == 0)    g.cleanup_broken_frac = val;
-        else if (strcmp(key, "king_guard_radius_m") == 0)    g.king_guard_radius_m = val;
-        else if (strcmp(key, "retreat_panic_thresh") == 0)   g.retreat_panic_thresh = val;
-        else if (strcmp(key, "archer_standoff_m") == 0)      g.archer_standoff_m = val;
-        else if (strcmp(key, "kite_dist_m") == 0)            g.kite_dist_m = val;
-        else if (strcmp(key, "split_flank_thresh") == 0)     g.split_flank_thresh = val;
-        else if (strcmp(key, "merge_depleted_frac") == 0)    g.merge_depleted_frac = val;
-        else if (strcmp(key, "cmd_squad_size") == 0)         g.cmd_squad_size = (int)lroundf(val);
-        else if (strcmp(key, "cmd_group_by") == 0)           g.cmd_group_by = (int)lroundf(val);
-        else if (strcmp(key, "cmd_hop_delay_s") == 0)        g.cmd_hop_delay_s = val;
-        else if (strcmp(key, "defender_posture_shift") == 0) g.defender_posture_shift = val;
-        else if (strcmp(key, "inf_wedge_bias") == 0)         g.inf_wedge_bias = val;
-        else if (strcmp(key, "focus_fire_bias") == 0)        g.focus_fire_bias = val;
-        else if (strcmp(key, "split_echelon_bias") == 0)     g.split_echelon_bias = val;
-        else if (strcmp(key, "order_delay_s") == 0)          g.order_delay_s = val;
-        else matched = 0;
-
-        if (matched) parsed++;
+        for (int i = 0; i < (int)ARRAY_COUNT(GENES); ++i) {
+            if (strcmp(key, GENES[i].name) == 0) {
+                ai_general_gene_set(&g, i, val);
+                parsed++;
+                break;
+            }
+        }
     }
     fclose(fp);
     if (parsed == 0) return 0;
@@ -578,24 +636,11 @@ int ai_general_load_genome(const char *path, GeneralGenome *out) {
 static WegoOrder make_ai_order_margin(const World *w, uint8_t fac, MobId mob, Vec2 anchor, float facing,
                                       int shape, float frontage_m, int ranks, int drill, float delay_s,
                                       float edge_margin_m) {
-    WegoOrder o;
-    memset(&o, 0, sizeof(o));
-    o.active = 1;
-    o.faction = fac;
     int cn = world_cmd_find_mob(w, mob);
-    o.cmd_node = cn;
-    o.mob_id = mob;
     float sp = (shape == FORM_WEDGE) ? 1.00f : 0.80f;
-    o.anchor = world_clamp_formation_anchor(w, mob, anchor, facing, shape, frontage_m, ranks, sp, edge_margin_m);
-    o.facing_rad = facing;
-    o.shape = shape;
-    o.frontage_m = frontage_m;
-    o.target_ranks = ranks;
-    o.spacing_m = sp;
-    o.doctrine = drill;
+    Vec2 clamped = world_clamp_formation_anchor(w, mob, anchor, facing, shape, frontage_m, ranks, sp, edge_margin_m);
     float relay_s = (cn != CMD_NONE) ? world_cmd_node_relay_delay(w, cn) : 0.0f;
-    o.delay_s = delay_s + relay_s;
-    return o;
+    return wego_order_make(fac, cn, mob, clamped, facing, shape, frontage_m, ranks, sp, drill, delay_s + relay_s);
 }
 
 static WegoOrder make_ai_order(const World *w, uint8_t fac, MobId mob, Vec2 anchor, float facing,
@@ -765,13 +810,12 @@ static int gather_mob_intel(World *w, MobIntel info[64], int *out_slots) {
             info[i].half_depth_px = avg_r;
             info[i].half_front_px = avg_r;
         }
-        info[i].bound_r_px = hypotf(info[i].half_depth_px, info[i].half_front_px);
     }
     if (out_slots) *out_slots = slots;
     return 1;
 }
 
-static int is_royal_guard_or_king(const World *w, const MobIntel *mi, float S,
+static int is_royal_guard_or_king(const MobIntel *mi, float S,
                                   int has_king, float kx, float ky, float guard_r_m) {
     if (!mi || !mi->alive) return 1;
     if (mi->alive_n <= 2) return 1;
@@ -779,7 +823,6 @@ static int is_royal_guard_or_king(const World *w, const MobIntel *mi, float S,
         hypotf(mi->cx - kx, mi->cy - ky) / S < guard_r_m) {
         return 1;
     }
-    (void)w;
     return 0;
 }
 
@@ -798,18 +841,15 @@ int world_wego_ai_build_hierarchy_genome(World *w, uint8_t faction, const Genera
     int slots = 0;
     if (!gather_mob_intel(w, info, &slots)) return CMD_NONE;
 
-    int king_a = world_king_agent(w, faction);
-    int has_king = (king_a >= 0 && (size_t)king_a < s->count && s->state[(size_t)king_a] == AGENT_ACTIVE);
-    Vec2 fb_k = fallback_king_pos(w, faction);
-    float kx = has_king ? s->x[(size_t)king_a] : fb_k.x;
-    float ky = has_king ? s->y[(size_t)king_a] : fb_k.y;
+    Vec2 kpos;
+    int has_king = get_king_pos(w, faction, NULL, &kpos);
 
     MobId combat_mobs[64];
     int n_mobs = 0;
     for (int i = 0; i < slots; ++i) {
         const MobIntel *mi = &info[i];
         if (!mi->alive || mi->faction != faction) continue;
-        if (is_royal_guard_or_king(w, mi, S, has_king, kx, ky, g.king_guard_radius_m)) continue;
+        if (is_royal_guard_or_king(mi, S, has_king, kpos.x, kpos.y, g.king_guard_radius_m)) continue;
         combat_mobs[n_mobs++] = mi->id;
     }
     if (n_mobs == 0) return CMD_NONE;
@@ -869,11 +909,9 @@ void world_wego_ai_deploy_genome(World *w, uint8_t faction, const GeneralGenome 
     int slots = 0;
     if (!gather_mob_intel(w, info, &slots)) return;
 
-    int king_a = world_king_agent(w, faction);
-    int has_king = (king_a >= 0 && (size_t)king_a < s->count && s->state[(size_t)king_a] == AGENT_ACTIVE);
-    Vec2 fb_k = fallback_king_pos(w, faction);
-    float kx = has_king ? s->x[(size_t)king_a] : fb_k.x;
-    float ky = has_king ? s->y[(size_t)king_a] : fb_k.y;
+    int king_a = -1;
+    Vec2 king_pos;
+    int has_king = get_king_pos(w, faction, &king_a, &king_pos);
 
     /* Optional pre-battle WEGO_DEPLOY split for high-initiative splitting generals */
     if (g.split_flank_thresh >= 0.78f) {
@@ -883,7 +921,7 @@ void world_wego_ai_deploy_genome(World *w, uint8_t faction, const GeneralGenome 
         for (int i = 0; i < slots; ++i) {
             const MobIntel *mi = &info[i];
             if (!mi->alive || mi->faction != faction) continue;
-            if (is_royal_guard_or_king(w, mi, S, has_king, kx, ky, g.king_guard_radius_m)) continue;
+            if (is_royal_guard_or_king(mi, S, has_king, king_pos.x, king_pos.y, g.king_guard_radius_m)) continue;
             f_combat++;
             int min_pre = (mi->unit_type == UNIT_CAVALRY) ? 70 : (mi->unit_type == UNIT_INFANTRY ? 120 : 9999);
             if (mi->alive_n >= min_pre && mi->alive_n > best_n && mob_can_split(w, mi->id)) {
@@ -906,7 +944,7 @@ void world_wego_ai_deploy_genome(World *w, uint8_t faction, const GeneralGenome 
     for (int i = 0; i < slots; ++i) {
         const MobIntel *mi = &info[i];
         if (!mi->alive || mi->faction != faction) continue;
-        if (is_royal_guard_or_king(w, mi, S, has_king, kx, ky, g.king_guard_radius_m)) continue;
+        if (is_royal_guard_or_king(mi, S, has_king, king_pos.x, king_pos.y, g.king_guard_radius_m)) continue;
         tot_combat += mi->alive_n;
         if (mi->unit_type == UNIT_ARCHER)       arch_mobs[n_arch++] = mi->id;
         else if (mi->unit_type == UNIT_CAVALRY) cav_mobs[n_cav++]   = mi->id;
@@ -925,16 +963,8 @@ void world_wego_ai_deploy_genome(World *w, uint8_t faction, const GeneralGenome 
     }
 
     /* Role-aware posture shift on asymmetric scenarios (zero shift on FACTION_ROLE_SYMMETRIC) */
-    int fac_role = world_faction_role(w, faction);
-    float eff_agg = g.w_agg;
-    float eff_def = g.w_def;
-    if (fac_role == FACTION_ROLE_DEFENDER) {
-        eff_def = clampf_val(eff_def + g.defender_posture_shift, 0.35f, 2.40f);
-        eff_agg = clampf_val(eff_agg - 0.45f * g.defender_posture_shift, 0.35f, 2.40f);
-    } else if (fac_role == FACTION_ROLE_ATTACKER) {
-        eff_agg = clampf_val(eff_agg + 0.65f * g.defender_posture_shift, 0.35f, 2.40f);
-        eff_def = clampf_val(eff_def - 0.35f * g.defender_posture_shift, 0.35f, 2.40f);
-    }
+    float eff_agg, eff_def;
+    apply_role_posture(w, faction, &g, &eff_agg, &eff_def);
 
     /* Zone depth bands & vertical center */
     float zone_cy = zone.y + 0.5f * zone.h;
@@ -952,7 +982,7 @@ void world_wego_ai_deploy_genome(World *w, uint8_t faction, const GeneralGenome 
 
     float wing_shift_y = g.wing_asymmetry * fminf(0.12f * (float)WIN_HEIGHT, zone.h * 0.16f); /* -North / +South */
     float overload_fwd = fabsf(g.wing_asymmetry) * fminf(28.0f, zone.w * 0.10f);
-    float crest_blend  = clampf_val(g.crest_affinity * 0.50f, 0.0f, 1.0f);
+    float crest_blend  = clampf(g.crest_affinity * 0.50f, 0.0f, 1.0f);
 
     Vec2 placed[64];
     int n_placed = 0;
@@ -1005,7 +1035,7 @@ void world_wego_ai_deploy_genome(World *w, uint8_t faction, const GeneralGenome 
             float ax = rear_x;
             float ay = zone_cy - wing_shift_y * 0.35f;
             anchor = clamp_zone(ax, ay, zone);
-            front_m = clampf_val(g.inf_frontage_m * 0.85f, 7.0f, 18.0f);
+            front_m = clampf(g.inf_frontage_m * 0.85f, 7.0f, 18.0f);
             doc = DRILL_ELASTIC_HOLD;
             mob_set_tactical_ai(w, mid, AI_RESERVE);
         } else {
@@ -1016,7 +1046,7 @@ void world_wego_ai_deploy_genome(World *w, uint8_t faction, const GeneralGenome 
             float ax = front_x - fwd * 14.0f + fwd * overload_fwd * 0.55f;
             float ay = zone_cy + side * (fminf(0.21f * (float)WIN_HEIGHT, zone.h * 0.28f) + fabsf(g.wing_asymmetry) * 30.0f);
             anchor = clamp_zone(ax, ay, zone);
-            front_m = clampf_val(g.inf_frontage_m * 0.90f, 7.0f, 18.0f);
+            front_m = clampf(g.inf_frontage_m * 0.90f, 7.0f, 18.0f);
             doc = (g.w_agg >= 1.15f) ? DRILL_PUSH : DRILL_ELASTIC_HOLD;
             mob_set_tactical_ai(w, mid, AI_HOLD_COUNTER);
         }
@@ -1054,7 +1084,7 @@ void world_wego_ai_deploy_genome(World *w, uint8_t faction, const GeneralGenome 
             }
             find_zone_crest(w, scan_zone, anchor.x, anchor.y, 0.0f, &cx, &cy, &cz);
             if (cz > z0 + 0.15f || cz > 0.8f) {
-                float w_c = clampf_val(g.crest_affinity * 0.65f, 0.0f, 1.0f);
+                float w_c = clampf(g.crest_affinity * 0.65f, 0.0f, 1.0f);
                 anchor = clamp_zone(anchor.x + (cx - anchor.x) * w_c,
                                     anchor.y + (cy - anchor.y) * w_c, zone);
             }
@@ -1105,8 +1135,8 @@ void world_wego_ai_deploy_genome(World *w, uint8_t faction, const GeneralGenome 
             cmy /= (float)n_placed;
             float kpad = fmaxf(9.0f * S, 0.14f * (float)WIN_HEIGHT);
             if (kpad > 0.32f * (float)WIN_HEIGHT) kpad = 0.32f * (float)WIN_HEIGHT;
-            Vec2 kpos = vec2(clampf_val(cmx - fwd * 12.0f * S, kpad, (float)WIN_WIDTH - kpad),
-                             clampf_val(cmy, kpad, (float)WIN_HEIGHT - kpad));
+            Vec2 kpos = vec2(clampf(cmx - fwd * 12.0f * S, kpad, (float)WIN_WIDTH - kpad),
+                             clampf(cmy, kpad, (float)WIN_HEIGHT - kpad));
             /* Find Royal Guard ring mob if attached so its full ring footprint stays in-zone & wall-clear */
             MobId gmob = MOB_NONE;
             for (int i = 0; i < slots; ++i) {
@@ -1164,7 +1194,7 @@ static int ai_try_dynamic_reorg(World *w, uint8_t faction, uint8_t enemy_fac,
         for (int i = 0; i < slots; ++i) {
             const MobIntel *mi = &info[i];
             if (!mi->alive || mi->faction != faction) continue;
-            if (is_royal_guard_or_king(w, mi, S, has_my_king, my_kx, my_ky, g->king_guard_radius_m)) continue;
+            if (is_royal_guard_or_king(mi, S, has_my_king, my_kx, my_ky, g->king_guard_radius_m)) continue;
             int init_i = mob_initial_count(w, mi->id);
             float frac_i = (init_i > 0) ? ((float)mi->alive_n / (float)init_i) : 1.0f;
             if (frac_i > g->merge_depleted_frac + 0.20f) continue;
@@ -1172,7 +1202,7 @@ static int ai_try_dynamic_reorg(World *w, uint8_t faction, uint8_t enemy_fac,
             for (int j = i + 1; j < slots; ++j) {
                 const MobIntel *mj = &info[j];
                 if (!mj->alive || mj->faction != faction || mj->unit_type != mi->unit_type) continue;
-                if (is_royal_guard_or_king(w, mj, S, has_my_king, my_kx, my_ky, g->king_guard_radius_m)) continue;
+                if (is_royal_guard_or_king(mj, S, has_my_king, my_kx, my_ky, g->king_guard_radius_m)) continue;
                 int init_j = mob_initial_count(w, mj->id);
                 float frac_j = (init_j > 0) ? ((float)mj->alive_n / (float)init_j) : 1.0f;
 
@@ -1205,7 +1235,7 @@ static int ai_try_dynamic_reorg(World *w, uint8_t faction, uint8_t enemy_fac,
         for (int i = 0; i < slots; ++i) {
             const MobIntel *al = &info[i];
             if (!al->alive || al->faction != faction) continue;
-            if (is_royal_guard_or_king(w, al, S, has_my_king, my_kx, my_ky, g->king_guard_radius_m)) continue;
+            if (is_royal_guard_or_king(al, S, has_my_king, my_kx, my_ky, g->king_guard_radius_m)) continue;
             friendly_combat++;
         }
         if (friendly_combat >= 8) return 0;
@@ -1222,7 +1252,7 @@ static int ai_try_dynamic_reorg(World *w, uint8_t faction, uint8_t enemy_fac,
             const MobIntel *me = &info[i];
             if (!me->alive || me->faction != faction) continue;
             if (me->unit_type != UNIT_INFANTRY && me->unit_type != UNIT_CAVALRY) continue;
-            if (is_royal_guard_or_king(w, me, S, has_my_king, my_kx, my_ky, g->king_guard_radius_m)) continue;
+            if (is_royal_guard_or_king(me, S, has_my_king, my_kx, my_ky, g->king_guard_radius_m)) continue;
             int min_n = (me->unit_type == UNIT_CAVALRY) ? cav_min_n : inf_min_n;
             if (me->alive_n < min_n || me->mean_panic >= 0.25f || me->avg_stamina < 0.55f) continue;
             if (!mob_can_split(w, me->id)) continue;
@@ -1306,7 +1336,7 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
 
     float S = world_px_per_meter(w);
     if (S < 1.0f) S = 18.0f;
-    float rand_amt = clampf_val(randomness_override >= 0.0f ? randomness_override : g.randomness, 0.0f, 1.0f);
+    float rand_amt = clampf(randomness_override >= 0.0f ? randomness_override : g.randomness, 0.0f, 1.0f);
     uint8_t enemy_fac = (faction == 1) ? 2 : 1;
     int cur_turn = world_wego_turn(w);
 
@@ -1317,25 +1347,17 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
 
     int en_active_combat = 0;
     int en_total_combat = 0;
-    for (size_t a = 0; a < s->count; ++a) {
-        if (s->faction[a] == enemy_fac && s->role[a] != ROLE_KING) {
-            en_total_combat++;
-            if (s->state[a] == AGENT_ACTIVE) en_active_combat++;
-        }
-    }
+    world_faction_combat_count(w, enemy_fac, &en_active_combat, &en_total_combat);
 
     /* Army-level King awareness (map-size & deploy-zone derived fallbacks) */
-    int my_king_a = world_king_agent(w, faction);
-    int has_my_king = (my_king_a >= 0 && (size_t)my_king_a < s->count && s->state[(size_t)my_king_a] == AGENT_ACTIVE);
-    Vec2 my_fb_k = fallback_king_pos(w, faction);
-    float my_kx = has_my_king ? s->x[(size_t)my_king_a] : my_fb_k.x;
-    float my_ky = has_my_king ? s->y[(size_t)my_king_a] : my_fb_k.y;
+    int my_king_a = -1;
+    Vec2 my_kpos;
+    int has_my_king = get_king_pos(w, faction, &my_king_a, &my_kpos);
+    float my_kx = my_kpos.x, my_ky = my_kpos.y;
 
-    int en_king_a = world_king_agent(w, enemy_fac);
-    int has_en_king = (en_king_a >= 0 && (size_t)en_king_a < s->count && s->state[(size_t)en_king_a] == AGENT_ACTIVE);
-    Vec2 en_fb_k = fallback_king_pos(w, enemy_fac);
-    float en_kx = has_en_king ? s->x[(size_t)en_king_a] : en_fb_k.x;
-    float en_ky = has_en_king ? s->y[(size_t)en_king_a] : en_fb_k.y;
+    Vec2 en_kpos;
+    int has_en_king = get_king_pos(w, enemy_fac, NULL, &en_kpos);
+    float en_kx = en_kpos.x, en_ky = en_kpos.y;
     int en_king_uncaptured = has_en_king && !world_king_captured(w, enemy_fac) &&
                              world_king_capture(w, enemy_fac) < 1.0f;
     float en_strength_frac = (en_total_combat > 0) ? ((float)en_active_combat / (float)en_total_combat) : 0.0f;
@@ -1360,7 +1382,7 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
     for (int i = 0; i < slots; ++i) {
         const MobIntel *al = &info[i];
         if (!al->alive || al->faction != faction) continue;
-        if (is_royal_guard_or_king(w, al, S, has_my_king, my_kx, my_ky, g.king_guard_radius_m)) continue;
+        if (is_royal_guard_or_king(al, S, has_my_king, my_kx, my_ky, g.king_guard_radius_m)) continue;
         friendly_combat_mobs++;
         army_cm_x += al->cx * (float)al->alive_n;
         army_cm_y += al->cy * (float)al->alive_n;
@@ -1456,7 +1478,7 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
     for (int i = 0; i < slots; ++i) {
         const MobIntel *me = &info[i];
         if (!me->alive || me->faction != faction) continue;
-        if (is_royal_guard_or_king(w, me, S, has_my_king, my_kx, my_ky, g.king_guard_radius_m)) continue;
+        if (is_royal_guard_or_king(me, S, has_my_king, my_kx, my_ky, g.king_guard_radius_m)) continue;
         float min_d = 1e9f;
         for (int j = 0; j < slots; ++j) {
             const MobIntel *en = &info[j];
@@ -1472,19 +1494,9 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
     }
     qsort(plan_order, (size_t)n_plan, sizeof(PlanOrderEntry), cmp_plan_order);
 
-    float w_agg = g.w_agg;
-    float w_def = g.w_def;
+    float w_agg, w_def;
+    apply_role_posture(w, faction, &g, &w_agg, &w_def);
     float w_tac = g.w_tac;
-    {
-        int fac_role = world_faction_role(w, faction);
-        if (fac_role == FACTION_ROLE_DEFENDER) {
-            w_def = clampf_val(w_def + g.defender_posture_shift, 0.35f, 2.40f);
-            w_agg = clampf_val(w_agg - 0.45f * g.defender_posture_shift, 0.35f, 2.40f);
-        } else if (fac_role == FACTION_ROLE_ATTACKER) {
-            w_agg = clampf_val(w_agg + 0.65f * g.defender_posture_shift, 0.35f, 2.40f);
-            w_def = clampf_val(w_def - 0.35f * g.defender_posture_shift, 0.35f, 2.40f);
-        }
-    }
     float king_rescue_r = 16.5f + g.king_guard_radius_m; /* ~24.0 m at default 7.5 m */
     float fwd = (faction == 1) ? 1.0f : -1.0f;
 
@@ -1494,7 +1506,7 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
         if (kmob != MOB_NONE) {
             float kpad = fmaxf(9.0f * S, 0.14f * (float)WIN_HEIGHT);
             if (kpad > 0.32f * (float)WIN_HEIGHT) kpad = 0.32f * (float)WIN_HEIGHT;
-            float stand_m = clampf_val(12.5f + (g.w_def - g.w_agg) * 2.0f, 10.0f, 15.0f);
+            float stand_m = clampf(12.5f + (g.w_def - g.w_agg) * 2.0f, 10.0f, 15.0f);
             float tx = army_cm_x - fwd * stand_m * S;
             float ty = army_cm_y;
             /* Sidestep away from nearby enemy threat without retreating into a corner */
@@ -1508,11 +1520,11 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                     ty += (ey / ed) * 4.5f * S;
                 }
             }
-            tx = clampf_val(tx, kpad, (float)WIN_WIDTH - kpad);
-            ty = clampf_val(ty, kpad, (float)WIN_HEIGHT - kpad);
+            tx = clampf(tx, kpad, (float)WIN_WIDTH - kpad);
+            ty = clampf(ty, kpad, (float)WIN_HEIGHT - kpad);
             Vec2 kgoal = ai_route_around_walls(w, vec2(my_kx, my_ky), vec2(tx, ty), S, NULL);
-            kgoal.x = clampf_val(kgoal.x, kpad, (float)WIN_WIDTH - kpad);
-            kgoal.y = clampf_val(kgoal.y, kpad, (float)WIN_HEIGHT - kpad);
+            kgoal.x = clampf(kgoal.x, kpad, (float)WIN_WIDTH - kpad);
+            kgoal.y = clampf(kgoal.y, kpad, (float)WIN_HEIGHT - kpad);
             mob_set_goal(w, kmob, kgoal);
             mob_set_retreat(w, kmob, kgoal);
         }
@@ -1655,16 +1667,11 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
             /* Play 0 (opportunistic): Spotted Enemy King Capture Assault */
             if (en_king_spotted) {
                 float kface = atan2f(en_ky - me->cy, en_kx - me->cx);
-                float u = clampf_val(0.86f + 0.14f * norm01(16.0f - d_en_king, 0.0f, 16.0f), 0.05f, 1.00f);
-                king_cap_play = np;
-                plays[np].score = u * w_agg;
-                plays[np].flex_m = 0.0f;
-                plays[np].play_type = AI_PLAY_KING_CAP;
-                plays[np].target_mob = MOB_NONE;
-                plays[np].alloc_kind = AI_ALLOC_NONE;
-                plays[np].order = make_ai_order_margin(w, faction, me->id, vec2(en_kx, en_ky), kface,
-                                                       FORM_WEDGE, 0.0f, 0, DRILL_PUSH, 0.0f, 1.5f);
-                np++;
+                float u = clampf(0.86f + 0.14f * norm01(16.0f - d_en_king, 0.0f, 16.0f), 0.05f, 1.00f);
+                king_cap_play = push_ai_play(plays, &np, u * w_agg, 0.0f, AI_PLAY_KING_CAP,
+                                             MOB_NONE, AI_ALLOC_NONE,
+                                             make_ai_order_margin(w, faction, me->id, vec2(en_kx, en_ky), kface,
+                                                                  FORM_WEDGE, 0.0f, 0, DRILL_PUSH, 0.0f, 1.5f));
             }
 
             /* Play 1: King Rescue Intercept (protect threatened King!) */
@@ -1677,17 +1684,12 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                 int kshape = (kt->unit_type == UNIT_CAVALRY && mob_edge_dist_m(me, kt, S) < 10.5f)
                              ? FORM_SQUARE : FORM_LINE;
                 int kdrill = (kshape == FORM_SQUARE) ? DRILL_BRACE : DRILL_PUSH;
-                float u = clampf_val(0.90f + 0.10f * norm01(king_rescue_r - d_king_threat, 0.0f, king_rescue_r),
-                                     0.05f, 1.00f);
-                king_rescue_play = np;
-                plays[np].score = u * w_def;
-                plays[np].flex_m = 0.0f;
-                plays[np].play_type = AI_PLAY_KING_RESCUE;
-                plays[np].target_mob = kt->id;
-                plays[np].alloc_kind = AI_ALLOC_MELEE;
-                plays[np].order = make_ai_order(w, faction, me->id, vec2(ix, iy), kface,
-                                                kshape, g.inf_frontage_m, g.inf_ranks, kdrill, 0.0f);
-                np++;
+                float u = clampf(0.90f + 0.10f * norm01(king_rescue_r - d_king_threat, 0.0f, king_rescue_r),
+                                 0.05f, 1.00f);
+                king_rescue_play = push_ai_play(plays, &np, u * w_def, 0.0f, AI_PLAY_KING_RESCUE,
+                                                kt->id, AI_ALLOC_MELEE,
+                                                make_ai_order(w, faction, me->id, vec2(ix, iy), kface,
+                                                              kshape, g.inf_frontage_m, g.inf_ranks, kdrill, 0.0f));
             }
 
             /* Play 2: Anti-Cavalry Hollow Square (edge-to-edge cav distance) */
@@ -1696,17 +1698,13 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                 float f_prox = norm01(10.5f - d_cav, 0.0f, 10.5f);
                 float f_close = norm01(cav_closing, 0.5f, 3.0f);
                 float f_arch_risk = (e_arch >= 0 && d_arch < 24.0f && d_cav > 7.5f) ? 0.22f : 0.0f;
-                float u = clampf_val(0.68f + 0.24f * f_prox + 0.20f * f_close - f_arch_risk, 0.05f, 1.00f);
+                float u = clampf(0.68f + 0.24f * f_prox + 0.20f * f_close - f_arch_risk, 0.05f, 1.00f);
                 sq_score = u * w_def;
             }
-            plays[np].score = sq_score;
-            plays[np].flex_m = 0.0f;
-            plays[np].play_type = AI_PLAY_INF_SQUARE;
-            plays[np].target_mob = (e_cav >= 0) ? info[e_cav].id : MOB_NONE;
-            plays[np].alloc_kind = AI_ALLOC_NONE;
-            plays[np].order = make_ai_order(w, faction, me->id, vec2(me->cx, me->cy), face_nearest,
-                                            FORM_SQUARE, 0.0f, 3, DRILL_BRACE, 0.0f);
-            np++;
+            push_ai_play(plays, &np, sq_score, 0.0f, AI_PLAY_INF_SQUARE,
+                         (e_cav >= 0) ? info[e_cav].id : MOB_NONE, AI_ALLOC_NONE,
+                         make_ai_order(w, faction, me->id, vec2(me->cx, me->cy), face_nearest,
+                                       FORM_SQUARE, 0.0f, 3, DRILL_BRACE, 0.0f));
 
             /* Play 3: Hammer & Anvil Flank Swing around an already-pinned enemy infantry (saturation-aware) */
             int flank_tgt = -1;
@@ -1740,22 +1738,18 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                 Vec2 fl_pt = vec2(ft->cx + px * side * lat_off + ax * rear_off,
                                   ft->cy + py * side * lat_off + ay * rear_off);
                 float fl_face = atan2f(ft->cy - fl_pt.y, ft->cx - fl_pt.x);
-                int fl_ranks = clampi_val(g.inf_ranks - 1, 2, 5);
+                int fl_ranks = clampi(g.inf_ranks - 1, 2, 5);
                 float fl_delay = (me->ai_mode == AI_RESERVE && g.order_delay_s >= 0.15f && best_fd > 9.0f)
                                  ? g.order_delay_s : 0.0f;
                 float f_prox = norm01(36.0f - best_fd, 0.0f, 26.0f);
                 float f_fl_sat = (assigned_flank[flank_tgt] > 0)
-                                 ? clampf_val(0.22f * (float)assigned_flank[flank_tgt], 0.0f, 0.45f) : 0.0f;
-                float u = clampf_val(0.68f + 0.20f * f_prox - f_fl_sat, 0.05f, 1.00f);
-                plays[np].score = u * w_tac;
-                plays[np].flex_m = 0.0f;
-                plays[np].play_type = AI_PLAY_INF_FLANK;
-                plays[np].target_mob = ft->id;
-                plays[np].alloc_kind = AI_ALLOC_FLANK;
-                plays[np].order = make_ai_order(w, faction, me->id, fl_pt, fl_face,
-                                                FORM_LINE, clampf_val(g.inf_frontage_m * 0.92f, 7.0f, 18.0f),
-                                                fl_ranks, DRILL_PUSH, fl_delay);
-                np++;
+                                 ? clampf(0.22f * (float)assigned_flank[flank_tgt], 0.0f, 0.45f) : 0.0f;
+                float u = clampf(0.68f + 0.20f * f_prox - f_fl_sat, 0.05f, 1.00f);
+                push_ai_play(plays, &np, u * w_tac, 0.0f, AI_PLAY_INF_FLANK,
+                             ft->id, AI_ALLOC_FLANK,
+                             make_ai_order(w, faction, me->id, fl_pt, fl_face,
+                                           FORM_LINE, clampf(g.inf_frontage_m * 0.92f, 7.0f, 18.0f),
+                                           fl_ranks, DRILL_PUSH, fl_delay));
             }
 
             /* Play 4: Disciplined Counter-Line (BRACE/ELASTIC vs PUSH, ROTATE vs sustained lines) */
@@ -1777,19 +1771,16 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
             {
                 float f_outnum  = 0.18f * norm01(1.15f - force_ratio, 0.0f, 0.55f);
                 float f_push    = enemy_pushing ? 0.10f : 0.0f;
-                float f_crest   = take_crest ? (0.14f * clampf_val(g.crest_affinity * 0.50f, 0.0f, 1.0f)) : 0.0f;
+                float f_crest   = take_crest ? (0.14f * clampf(g.crest_affinity * 0.50f, 0.0f, 1.0f)) : 0.0f;
                 float f_fatigue = 0.14f * norm01(0.80f - me->avg_stamina, 0.0f, 0.45f);
-                float u = clampf_val(0.52f + f_outnum + f_push + f_crest + f_fatigue - 0.12f * sat_pen_norm,
-                                     0.05f, 1.00f);
-                plays[np].score = u * w_def;
+                float u = clampf(0.52f + f_outnum + f_push + f_crest + f_fatigue - 0.12f * sat_pen_norm,
+                                 0.05f, 1.00f);
+                push_ai_play(plays, &np, u * w_def,
+                             (def_drill == DRILL_ELASTIC_HOLD) ? g.elastic_flex_m : 0.0f,
+                             AI_PLAY_INF_COUNTER, target->id, AI_ALLOC_MELEE,
+                             make_ai_order(w, faction, me->id, y_pt, face_enemy,
+                                           FORM_LINE, g.inf_frontage_m, g.inf_ranks, def_drill, 0.0f));
             }
-            plays[np].flex_m = (def_drill == DRILL_ELASTIC_HOLD) ? g.elastic_flex_m : 0.0f;
-            plays[np].play_type = AI_PLAY_INF_COUNTER;
-            plays[np].target_mob = target->id;
-            plays[np].alloc_kind = AI_ALLOC_MELEE;
-            plays[np].order = make_ai_order(w, faction, me->id, y_pt, face_enemy,
-                                            FORM_LINE, g.inf_frontage_m, g.inf_ranks, def_drill, 0.0f);
-            np++;
 
             /* Play 5: Aggressive Shock Push (breakthrough when outnumbering or Aggressive general) */
             float push_cap = (d_primary > 18.0f) ? 16.0f : 8.5f;
@@ -1798,34 +1789,26 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
             {
                 float f_adv  = 0.24f * norm01(force_ratio, 0.85f, 1.45f);
                 float f_stam = 0.14f * norm01(me->avg_stamina, 0.35f, 0.90f);
-                float u = clampf_val(0.48f + f_adv + f_stam - 0.20f * sat_pen_norm, 0.05f, 1.00f);
-                plays[np].score = u * w_agg;
+                float u = clampf(0.48f + f_adv + f_stam - 0.20f * sat_pen_norm, 0.05f, 1.00f);
+                push_ai_play(plays, &np, u * w_agg, 0.0f, AI_PLAY_INF_PUSH,
+                             target->id, AI_ALLOC_MELEE,
+                             make_ai_order(w, faction, me->id, push_pt, face_enemy,
+                                           FORM_LINE, clampf(g.inf_frontage_m * 0.96f, 7.0f, 18.0f),
+                                           g.inf_ranks, DRILL_PUSH, 0.0f));
             }
-            plays[np].flex_m = 0.0f;
-            plays[np].play_type = AI_PLAY_INF_PUSH;
-            plays[np].target_mob = target->id;
-            plays[np].alloc_kind = AI_ALLOC_MELEE;
-            plays[np].order = make_ai_order(w, faction, me->id, push_pt, face_enemy,
-                                            FORM_LINE, clampf_val(g.inf_frontage_m * 0.96f, 7.0f, 18.0f),
-                                            g.inf_ranks, DRILL_PUSH, 0.0f);
-            np++;
 
             /* Play 6: Testudo Shield Circle Last-Stand (only when actively surrounded at close range) */
             float ring_score = 0.08f;
             if (nearby_enemies >= 2 && d_any < 4.5f && force_ratio < 0.70f) {
                 float f_surr = 0.14f * norm01((float)nearby_enemies, 2.0f, 4.0f);
                 float f_out  = 0.12f * norm01(0.70f - force_ratio, 0.0f, 0.40f);
-                float u = clampf_val(0.66f + f_surr + f_out, 0.05f, 1.00f);
+                float u = clampf(0.66f + f_surr + f_out, 0.05f, 1.00f);
                 ring_score = u * w_def;
             }
-            plays[np].score = ring_score;
-            plays[np].flex_m = 0.0f;
-            plays[np].play_type = AI_PLAY_INF_RING;
-            plays[np].target_mob = MOB_NONE;
-            plays[np].alloc_kind = AI_ALLOC_NONE;
-            plays[np].order = make_ai_order(w, faction, me->id, vec2(me->cx, me->cy), face_nearest,
-                                            FORM_RING, 0.0f, 3, DRILL_BRACE, 0.0f);
-            np++;
+            push_ai_play(plays, &np, ring_score, 0.0f, AI_PLAY_INF_RING,
+                         MOB_NONE, AI_ALLOC_NONE,
+                         make_ai_order(w, faction, me->id, vec2(me->cx, me->cy), face_nearest,
+                                       FORM_RING, 0.0f, 3, DRILL_BRACE, 0.0f));
 
             /* Play 7 (conditional): Pull Back Battered Mob behind fresh lines when panic exceeds threshold */
             if (me->mean_panic >= g.retreat_panic_thresh && d_any < 11.0f &&
@@ -1836,31 +1819,23 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                 float rux = (rd > 1e-3f) ? (rx / rd) : (-fwd);
                 float ruy = (rd > 1e-3f) ? (ry / rd) : 0.0f;
                 Vec2 ret_pt = vec2(me->cx + rux * 8.0f * S, me->cy + ruy * 8.0f * S);
-                float u = clampf_val(0.70f + 0.30f * norm01(me->mean_panic, g.retreat_panic_thresh, 1.0f),
-                                     0.05f, 1.00f);
-                plays[np].score = u * w_def;
-                plays[np].flex_m = g.elastic_flex_m;
-                plays[np].play_type = AI_PLAY_INF_RETREAT;
-                plays[np].target_mob = MOB_NONE;
-                plays[np].alloc_kind = AI_ALLOC_NONE;
-                plays[np].order = make_ai_order(w, faction, me->id, ret_pt, face_nearest,
-                                                FORM_LINE, g.inf_frontage_m, g.inf_ranks, DRILL_ELASTIC_HOLD, 0.0f);
-                np++;
+                float u = clampf(0.70f + 0.30f * norm01(me->mean_panic, g.retreat_panic_thresh, 1.0f),
+                                 0.05f, 1.00f);
+                push_ai_play(plays, &np, u * w_def, g.elastic_flex_m, AI_PLAY_INF_RETREAT,
+                             MOB_NONE, AI_ALLOC_NONE,
+                             make_ai_order(w, faction, me->id, ret_pt, face_nearest,
+                                           FORM_LINE, g.inf_frontage_m, g.inf_ranks, DRILL_ELASTIC_HOLD, 0.0f));
             }
 
             /* Play 8 (conditional): Reserve Hold behind vanguard before main engagement */
             if (me->ai_mode == AI_RESERVE && g.reserve_frac >= 0.12f && !my_engaged && d_any > 14.0f && my_line_n > 0) {
                 Vec2 rpt = vec2(my_line_cx - fwd * 8.5f * S, my_line_cy);
-                float u = clampf_val(0.62f + 0.28f * norm01(g.reserve_frac, 0.12f, 0.45f), 0.05f, 1.00f);
-                plays[np].score = u * (0.5f * w_def + 0.5f * w_tac);
-                plays[np].flex_m = g.elastic_flex_m;
-                plays[np].play_type = AI_PLAY_INF_RESERVE;
-                plays[np].target_mob = MOB_NONE;
-                plays[np].alloc_kind = AI_ALLOC_NONE;
-                plays[np].order = make_ai_order(w, faction, me->id, rpt, face_enemy,
-                                                FORM_LINE, clampf_val(g.inf_frontage_m * 0.90f, 7.0f, 18.0f),
-                                                g.inf_ranks, DRILL_ELASTIC_HOLD, 0.0f);
-                np++;
+                float u = clampf(0.62f + 0.28f * norm01(g.reserve_frac, 0.12f, 0.45f), 0.05f, 1.00f);
+                push_ai_play(plays, &np, u * (0.5f * w_def + 0.5f * w_tac), g.elastic_flex_m, AI_PLAY_INF_RESERVE,
+                             MOB_NONE, AI_ALLOC_NONE,
+                             make_ai_order(w, faction, me->id, rpt, face_enemy,
+                                           FORM_LINE, clampf(g.inf_frontage_m * 0.90f, 7.0f, 18.0f),
+                                           g.inf_ranks, DRILL_ELASTIC_HOLD, 0.0f));
             }
 
             /* Play 9 (conditional): Infantry Shock Wedge Breakthrough (chokes / thin lines) */
@@ -1873,61 +1848,43 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                 float f_bias = 0.36f * g.inf_wedge_bias;
                 float f_adv  = 0.16f * norm01(force_ratio, 0.90f, 1.50f);
                 float f_soft = (target->unit_type == UNIT_ARCHER) ? 0.16f : 0.0f;
-                float u = clampf_val(0.42f + f_bias + f_adv + f_soft - 0.20f * sat_pen_norm, 0.05f, 1.00f);
-                plays[np].score = u * w_agg;
-                plays[np].flex_m = 0.0f;
-                plays[np].play_type = AI_PLAY_INF_WEDGE;
-                plays[np].target_mob = target->id;
-                plays[np].alloc_kind = AI_ALLOC_MELEE;
-                plays[np].order = make_ai_order(w, faction, me->id, w_pt, face_enemy,
-                                                FORM_WEDGE, 0.0f, 0, DRILL_PUSH, w_delay);
-                np++;
+                float u = clampf(0.42f + f_bias + f_adv + f_soft - 0.20f * sat_pen_norm, 0.05f, 1.00f);
+                push_ai_play(plays, &np, u * w_agg, 0.0f, AI_PLAY_INF_WEDGE,
+                             target->id, AI_ALLOC_MELEE,
+                             make_ai_order(w, faction, me->id, w_pt, face_enemy,
+                                           FORM_WEDGE, 0.0f, 0, DRILL_PUSH, w_delay));
             }
         } else if (me->unit_type == UNIT_CAVALRY) {
             /* Play 0 (opportunistic): Spotted Enemy King Capture Charge */
             if (en_king_spotted) {
                 float kface = atan2f(en_ky - me->cy, en_kx - me->cx);
-                float u = clampf_val(0.90f + 0.10f * norm01(16.0f - d_en_king, 0.0f, 16.0f), 0.05f, 1.00f);
-                king_cap_play = np;
-                plays[np].score = u * w_agg;
-                plays[np].flex_m = 0.0f;
-                plays[np].play_type = AI_PLAY_KING_CAP;
-                plays[np].target_mob = MOB_NONE;
-                plays[np].alloc_kind = AI_ALLOC_NONE;
-                plays[np].order = make_ai_order_margin(w, faction, me->id, vec2(en_kx, en_ky), kface,
-                                                       FORM_WEDGE, 0.0f, 0, DRILL_PUSH, 0.0f, 1.5f);
-                np++;
+                float u = clampf(0.90f + 0.10f * norm01(16.0f - d_en_king, 0.0f, 16.0f), 0.05f, 1.00f);
+                king_cap_play = push_ai_play(plays, &np, u * w_agg, 0.0f, AI_PLAY_KING_CAP,
+                                             MOB_NONE, AI_ALLOC_NONE,
+                                             make_ai_order_margin(w, faction, me->id, vec2(en_kx, en_ky), kface,
+                                                                  FORM_WEDGE, 0.0f, 0, DRILL_PUSH, 0.0f, 1.5f));
             }
 
             /* Play 1: King Rescue Counter-Charge */
             if (king_threat >= 0 && d_king_threat < (king_rescue_r - 2.0f) && !king_rescuer_assigned) {
                 const MobIntel *kt = &info[king_threat];
                 float kface = atan2f(kt->cy - me->cy, kt->cx - me->cx);
-                float u = clampf_val(0.90f + 0.10f * norm01((king_rescue_r - 2.0f) - d_king_threat,
-                                                            0.0f, king_rescue_r), 0.05f, 1.00f);
-                king_rescue_play = np;
-                plays[np].score = u * w_def;
-                plays[np].flex_m = 0.0f;
-                plays[np].play_type = AI_PLAY_KING_RESCUE;
-                plays[np].target_mob = kt->id;
-                plays[np].alloc_kind = AI_ALLOC_MELEE;
-                plays[np].order = make_ai_order(w, faction, me->id, vec2(kt->cx, kt->cy), kface,
-                                                FORM_WEDGE, 0.0f, 0, DRILL_PUSH, 0.0f);
-                np++;
+                float u = clampf(0.90f + 0.10f * norm01((king_rescue_r - 2.0f) - d_king_threat,
+                                                        0.0f, king_rescue_r), 0.05f, 1.00f);
+                king_rescue_play = push_ai_play(plays, &np, u * w_def, 0.0f, AI_PLAY_KING_RESCUE,
+                                                kt->id, AI_ALLOC_MELEE,
+                                                make_ai_order(w, faction, me->id, vec2(kt->cx, kt->cy), kface,
+                                                              FORM_WEDGE, 0.0f, 0, DRILL_PUSH, 0.0f));
             }
 
             /* Play 2: Cycle-Charge Disengage if stalled in static frontal melee against infantry */
             if (e_inf >= 0 && d_inf < 2.8f && my_spd < 1.35f) {
                 Vec2 pull_pt = vec2(me->cx - nux * 12.0f * S, me->cy - nuy * 12.0f * S);
-                float u = clampf_val(0.76f + (info[e_inf].shape == FORM_SQUARE ? 0.24f : 0.0f), 0.05f, 1.00f);
-                plays[np].score = u * w_tac;
-                plays[np].flex_m = 0.0f;
-                plays[np].play_type = AI_PLAY_CAV_DISENGAGE;
-                plays[np].target_mob = MOB_NONE;
-                plays[np].alloc_kind = AI_ALLOC_NONE;
-                plays[np].order = make_ai_order(w, faction, me->id, pull_pt, face_nearest,
-                                                FORM_WEDGE, 0.0f, 0, DRILL_NONE, 0.0f);
-                np++;
+                float u = clampf(0.76f + (info[e_inf].shape == FORM_SQUARE ? 0.24f : 0.0f), 0.05f, 1.00f);
+                push_ai_play(plays, &np, u * w_tac, 0.0f, AI_PLAY_CAV_DISENGAGE,
+                             MOB_NONE, AI_ALLOC_NONE,
+                             make_ai_order(w, faction, me->id, pull_pt, face_nearest,
+                                           FORM_WEDGE, 0.0f, 0, DRILL_NONE, 0.0f));
             }
 
             /* Play 3: Archer / Rear / Fleeing Hunter Wedge (normalized [0,1] target value, Hammer & Anvil delay) */
@@ -1988,19 +1945,14 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                 float delay = (anvil_closing && g.cav_delay_prob > 0.01f && g.cav_delay_s > 0.01f &&
                                world_randf(w) < g.cav_delay_prob) ? g.cav_delay_s : 0.0f;
 
-                float u = clampf_val(best_val, 0.05f, 0.98f);
-                plays[np].score = u * w_tac;
-                plays[np].flex_m = 0.0f;
-                plays[np].play_type = AI_PLAY_CAV_HUNTER;
-                plays[np].target_mob = bt->id;
-                plays[np].alloc_kind = AI_ALLOC_FLANK;
-                plays[np].order = make_ai_order(w, faction, me->id, vec2(btx + fux * off, bty + fuy * off),
-                                                atan2f(fuy, fux), FORM_WEDGE, 0.0f, 0, DRILL_PUSH, delay);
+                float u = clampf(best_val, 0.05f, 0.98f);
+                WegoOrder ord = make_ai_order(w, faction, me->id, vec2(btx + fux * off, bty + fuy * off),
+                                              atan2f(fuy, fux), FORM_WEDGE, 0.0f, 0, DRILL_PUSH, delay);
                 if (best_tgt_routing || (g.focus_fire_bias >= 0.70f && delay <= 0.01f)) {
-                    plays[np].order.has_target_mob = 1;
-                    plays[np].order.target_mob = bt->id;
+                    ord.has_target_mob = 1;
+                    ord.target_mob = bt->id;
                 }
-                np++;
+                push_ai_play(plays, &np, u * w_tac, 0.0f, AI_PLAY_CAV_HUNTER, bt->id, AI_ALLOC_FLANK, ord);
             }
 
             /* Play 4: Wide Flank Arc toward enemy rear / King (map-height derived bounds) */
@@ -2009,54 +1961,42 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
             if (swing_margin_y > 0.35f * (float)WIN_HEIGHT) swing_margin_y = 0.35f * (float)WIN_HEIGHT;
             float side = (me->cy < map_mid_y) ? -1.0f : 1.0f;
             Vec2 swing_pt = vec2(me->cx + fwd * 11.0f * S,
-                                 clampf_val(me->cy + side * 8.0f * S,
-                                            swing_margin_y, (float)WIN_HEIGHT - swing_margin_y));
+                                 clampf(me->cy + side * 8.0f * S,
+                                        swing_margin_y, (float)WIN_HEIGHT - swing_margin_y));
             if (has_en_king && mob_point_edge_dist_m(me, en_kx, en_ky, S) < 30.0f) {
                 swing_pt = vec2(en_kx, en_ky);
             }
             {
-                float u = clampf_val(0.46f + (nearest->shape == FORM_SQUARE ? 0.36f : 0.0f) +
-                                     (nearest->doctrine == DRILL_BRACE ? 0.24f : 0.0f), 0.05f, 0.96f);
-                plays[np].score = u * w_tac;
+                float u = clampf(0.46f + (nearest->shape == FORM_SQUARE ? 0.36f : 0.0f) +
+                                 (nearest->doctrine == DRILL_BRACE ? 0.24f : 0.0f), 0.05f, 0.96f);
+                push_ai_play(plays, &np, u * w_tac, 0.0f, AI_PLAY_CAV_SWING,
+                             MOB_NONE, AI_ALLOC_NONE,
+                             make_ai_order(w, faction, me->id, swing_pt,
+                                           atan2f(swing_pt.y - me->cy, swing_pt.x - me->cx),
+                                           FORM_WEDGE, 0.0f, 0, DRILL_NONE, 0.0f));
             }
-            plays[np].flex_m = 0.0f;
-            plays[np].play_type = AI_PLAY_CAV_SWING;
-            plays[np].target_mob = MOB_NONE;
-            plays[np].alloc_kind = AI_ALLOC_NONE;
-            plays[np].order = make_ai_order(w, faction, me->id, swing_pt,
-                                            atan2f(swing_pt.y - me->cy, swing_pt.x - me->cx),
-                                            FORM_WEDGE, 0.0f, 0, DRILL_NONE, 0.0f);
-            np++;
 
             /* Play 5: Direct Heavy Wedge Charge (Aggressive style) */
             {
                 float chg_mod = (target->shape == FORM_SQUARE) ? -0.51f :
                                 (target->doctrine == DRILL_BRACE ? -0.34f : 0.14f);
-                float u = clampf_val(0.56f + chg_mod - 0.18f * sat_pen_norm, 0.05f, 0.92f);
-                plays[np].score = u * w_agg;
+                float u = clampf(0.56f + chg_mod - 0.18f * sat_pen_norm, 0.05f, 0.92f);
+                push_ai_play(plays, &np, u * w_agg, 0.0f, AI_PLAY_CAV_CHARGE,
+                             target->id, AI_ALLOC_MELEE,
+                             make_ai_order(w, faction, me->id, vec2(target->cx, target->cy),
+                                           face_enemy, FORM_WEDGE, 0.0f, 0, DRILL_PUSH, 0.0f));
             }
-            plays[np].flex_m = 0.0f;
-            plays[np].play_type = AI_PLAY_CAV_CHARGE;
-            plays[np].target_mob = target->id;
-            plays[np].alloc_kind = AI_ALLOC_MELEE;
-            plays[np].order = make_ai_order(w, faction, me->id, vec2(target->cx, target->cy),
-                                            face_enemy, FORM_WEDGE, 0.0f, 0, DRILL_PUSH, 0.0f);
-            np++;
 
             /* Play 6 (conditional): Rally & Disengage if battered cavalry exceeds panic threshold */
             if (me->mean_panic >= g.retreat_panic_thresh && d_any < 11.0f &&
                 friendly_combat_mobs >= 2 && room_to_retreat) {
                 Vec2 ret_pt = vec2(me->cx - nux * 11.0f * S, me->cy - nuy * 11.0f * S);
-                float u = clampf_val(0.72f + 0.28f * norm01(me->mean_panic, g.retreat_panic_thresh, 1.0f),
-                                     0.05f, 1.00f);
-                plays[np].score = u * w_def;
-                plays[np].flex_m = 0.0f;
-                plays[np].play_type = AI_PLAY_CAV_RETREAT;
-                plays[np].target_mob = MOB_NONE;
-                plays[np].alloc_kind = AI_ALLOC_NONE;
-                plays[np].order = make_ai_order(w, faction, me->id, ret_pt, face_nearest,
-                                                FORM_WEDGE, 0.0f, 0, DRILL_NONE, 0.0f);
-                np++;
+                float u = clampf(0.72f + 0.28f * norm01(me->mean_panic, g.retreat_panic_thresh, 1.0f),
+                                 0.05f, 1.00f);
+                push_ai_play(plays, &np, u * w_def, 0.0f, AI_PLAY_CAV_RETREAT,
+                             MOB_NONE, AI_ALLOC_NONE,
+                             make_ai_order(w, faction, me->id, ret_pt, face_nearest,
+                                           FORM_WEDGE, 0.0f, 0, DRILL_NONE, 0.0f));
             }
         } else {
             /* UNIT_ARCHER */
@@ -2079,42 +2019,30 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                 }
                 if (fn > 0 && !near_edge) {
                     Vec2 safe_pt = vec2(fx_sum / (float)fn - fwd * 9.0f * S, fy_sum / (float)fn);
-                    plays[np].score = 1.00f;
-                    plays[np].flex_m = 0.0f;
-                    plays[np].play_type = AI_PLAY_ARCH_NOAMMO;
-                    plays[np].target_mob = MOB_NONE;
-                    plays[np].alloc_kind = AI_ALLOC_NONE;
-                    plays[np].order = make_ai_order(w, faction, me->id, safe_pt, face_nearest,
-                                                    FORM_SKIRMISH, 10.0f, 2, DRILL_SKIRMISH, 0.0f);
-                    np++;
+                    push_ai_play(plays, &np, 1.00f, 0.0f, AI_PLAY_ARCH_NOAMMO,
+                                 MOB_NONE, AI_ALLOC_NONE,
+                                 make_ai_order(w, faction, me->id, safe_pt, face_nearest,
+                                               FORM_SKIRMISH, 10.0f, 2, DRILL_SKIRMISH, 0.0f));
                 } else {
-                    plays[np].score = 1.00f;
-                    plays[np].flex_m = 0.0f;
-                    plays[np].play_type = AI_PLAY_ARCH_NOAMMO;
-                    plays[np].target_mob = target->id;
-                    plays[np].alloc_kind = AI_ALLOC_MELEE;
-                    plays[np].order = make_ai_order(w, faction, me->id, vec2(target->cx, target->cy), face_enemy,
-                                                    FORM_LINE, 0.0f, 3, DRILL_NONE, 0.0f);
-                    np++;
+                    push_ai_play(plays, &np, 1.00f, 0.0f, AI_PLAY_ARCH_NOAMMO,
+                                 target->id, AI_ALLOC_MELEE,
+                                 make_ai_order(w, faction, me->id, vec2(target->cx, target->cy), face_enemy,
+                                               FORM_LINE, 0.0f, 3, DRILL_NONE, 0.0f));
                 }
             } else {
                 /* Play 1: Kite & Screen when enemy front closes within kite_dist_m (edge-to-edge) */
                 int urgent_kite = !near_edge && ((d_any < g.kite_dist_m) || (e_cav >= 0 && d_cav < g.kite_dist_m + 3.5f));
                 float kite_score = 0.12f;
                 if (urgent_kite) {
-                    float u = clampf_val(0.88f + 0.12f * norm01(g.kite_dist_m - d_any, 0.0f, g.kite_dist_m),
-                                         0.05f, 1.00f);
+                    float u = clampf(0.88f + 0.12f * norm01(g.kite_dist_m - d_any, 0.0f, g.kite_dist_m),
+                                     0.05f, 1.00f);
                     kite_score = u * fmaxf(1.0f, w_def);
                 }
                 Vec2 back_pt = vec2(me->cx - nux * 7.5f * S, me->cy - nuy * 7.5f * S);
-                plays[np].score = kite_score;
-                plays[np].flex_m = 0.0f;
-                plays[np].play_type = AI_PLAY_ARCH_KITE;
-                plays[np].target_mob = MOB_NONE;
-                plays[np].alloc_kind = AI_ALLOC_NONE;
-                plays[np].order = make_ai_order(w, faction, me->id, back_pt, face_nearest,
-                                                FORM_SKIRMISH, 12.0f, 2, DRILL_SKIRMISH, 0.0f);
-                np++;
+                push_ai_play(plays, &np, kite_score, 0.0f, AI_PLAY_ARCH_KITE,
+                             MOB_NONE, AI_ALLOC_NONE,
+                             make_ai_order(w, faction, me->id, back_pt, face_nearest,
+                                           FORM_SKIRMISH, 12.0f, 2, DRILL_SKIRMISH, 0.0f));
 
                 /* Play 2: Hold High Ground firing line (saturation-aware ranged priority) */
                 int prio_t = e_any;
@@ -2152,45 +2080,38 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
                 int fac_role_a = world_faction_role(w, faction);
                 {
                     float f_crest = (crest_z > my_z + 0.20f)
-                                    ? (0.18f * clampf_val(g.crest_affinity * 0.50f, 0.0f, 1.0f)) : 0.0f;
+                                    ? (0.18f * clampf(g.crest_affinity * 0.50f, 0.0f, 1.0f)) : 0.0f;
                     float f_duel  = (e_arch >= 0 && d_arch < 28.0f) ? 0.12f : 0.0f;
                     float out_of_range_pen = (d_any > 32.0f && fac_role_a != FACTION_ROLE_DEFENDER)
                                              ? (0.36f * norm01(d_any, 30.0f, 52.0f)) : 0.0f;
-                    float u = clampf_val(0.58f + f_crest + f_duel - out_of_range_pen, 0.05f, 0.96f);
-                    plays[np].score = u * w_def;
+                    float u = clampf(0.58f + f_crest + f_duel - out_of_range_pen, 0.05f, 0.96f);
+                    WegoOrder ord = make_ai_order(w, faction, me->id, vec2(crest_x, crest_y), prio_face,
+                                                  FORM_SKIRMISH, 12.0f, 2, DRILL_SKIRMISH, 0.0f);
+                    if (g.focus_fire_bias >= 0.35f && prio_d <= 21.5f) {
+                        ord.has_target_mob = 1;
+                        ord.target_mob = info[prio_t].id;
+                    }
+                    push_ai_play(plays, &np, u * w_def, 0.0f, AI_PLAY_ARCH_HOLD_CREST,
+                                 info[prio_t].id, AI_ALLOC_RANGED, ord);
                 }
-                plays[np].flex_m = 0.0f;
-                plays[np].play_type = AI_PLAY_ARCH_HOLD_CREST;
-                plays[np].target_mob = info[prio_t].id;
-                plays[np].alloc_kind = AI_ALLOC_RANGED;
-                plays[np].order = make_ai_order(w, faction, me->id, vec2(crest_x, crest_y), prio_face,
-                                                FORM_SKIRMISH, 12.0f, 2, DRILL_SKIRMISH, 0.0f);
-                if (g.focus_fire_bias >= 0.35f && prio_d <= 21.5f) {
-                    plays[np].order.has_target_mob = 1;
-                    plays[np].order.target_mob = info[prio_t].id;
-                }
-                np++;
 
                 /* Play 3: Advance into preferred volley standoff (archer_standoff_m, edge-to-edge) */
                 float max_step_m = (d_any > 34.0f) ? 16.0f : 9.0f;
                 float move_m = (d_any > g.archer_standoff_m + 1.5f) ? fminf(max_step_m, d_any - g.archer_standoff_m) : 0.0f;
                 {
-                    float u = clampf_val(0.26f + 0.62f * norm01(d_any - g.archer_standoff_m, 0.5f, 6.0f),
-                                         0.05f, 0.94f);
-                    plays[np].score = u * fmaxf(w_agg, (d_any > 36.0f && fac_role_a != FACTION_ROLE_DEFENDER) ? 1.15f : w_agg);
+                    float u = clampf(0.26f + 0.62f * norm01(d_any - g.archer_standoff_m, 0.5f, 6.0f),
+                                     0.05f, 0.94f);
+                    float adv_w = fmaxf(w_agg, (d_any > 36.0f && fac_role_a != FACTION_ROLE_DEFENDER) ? 1.15f : w_agg);
+                    WegoOrder ord = make_ai_order(w, faction, me->id,
+                                                  vec2(me->cx + nux * move_m * S, me->cy + nuy * move_m * S),
+                                                  face_nearest, FORM_SKIRMISH, 12.0f, 2, DRILL_SKIRMISH, 0.0f);
+                    if (g.focus_fire_bias >= 0.35f && prio_t >= 0 && prio_d <= 21.5f) {
+                        ord.has_target_mob = 1;
+                        ord.target_mob = info[prio_t].id;
+                    }
+                    push_ai_play(plays, &np, u * adv_w, 0.0f, AI_PLAY_ARCH_ADVANCE,
+                                 info[prio_t].id, AI_ALLOC_RANGED, ord);
                 }
-                plays[np].flex_m = 0.0f;
-                plays[np].play_type = AI_PLAY_ARCH_ADVANCE;
-                plays[np].target_mob = info[prio_t].id;
-                plays[np].alloc_kind = AI_ALLOC_RANGED;
-                plays[np].order = make_ai_order(w, faction, me->id,
-                                                vec2(me->cx + nux * move_m * S, me->cy + nuy * move_m * S),
-                                                face_nearest, FORM_SKIRMISH, 12.0f, 2, DRILL_SKIRMISH, 0.0f);
-                if (g.focus_fire_bias >= 0.35f && prio_t >= 0 && prio_d <= 21.5f) {
-                    plays[np].order.has_target_mob = 1;
-                    plays[np].order.target_mob = info[prio_t].id;
-                }
-                np++;
             }
         }
 
@@ -2268,4 +2189,17 @@ void world_wego_ai_plan_genome(World *w, uint8_t faction, const GeneralGenome *g
 void world_wego_ai_plan(World *w, uint8_t faction, GeneralStyle style, float randomness) {
     GeneralGenome g = ai_general_preset(style);
     world_wego_ai_plan_genome(w, faction, &g, randomness);
+}
+
+void world_wego_plan_turn_genomes(World *world, int turn, int turn_steps,
+                                  const GeneralGenome *blue_g, float blue_rand,
+                                  const GeneralGenome *red_g, float red_rand) {
+    if (!world) return;
+    world_wego_clear_orders(world, 0);
+    world_wego_set_phase(world, WEGO_PLAN_BLUE, turn, turn_steps);
+    world_wego_ai_plan_genome(world, 1, blue_g, blue_rand);
+    world_wego_set_phase(world, WEGO_PLAN_RED, turn, turn_steps);
+    world_wego_ai_plan_genome(world, 2, red_g, red_rand);
+    world_wego_commit(world);
+    world_wego_set_phase(world, WEGO_RESOLVE, turn, turn_steps);
 }
